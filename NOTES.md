@@ -140,3 +140,19 @@
   `FINGERPRINT-REDACTED`。
 - 待办：重建 1.1.2 exe（含 app.py / 迁移 / ops 修复）、恢复 relay 与 keepalive、
   按 1.1 节点配对重新接入 M1K、配自启动与旧面板退役。
+### 2026-11-15 · 本机转正式生产 + M1K 预演实例
+
+- 本机生产实例 `Mozunitor-prod`：新 exe（含 app.py / 迁移 / ops 修复）+ 真实配置，
+  local `127.0.0.1:8090`、network `***REMOVED***:8443`、转发 8102–8105；
+  管理员口令已由用户设置，证书指纹
+  `FINGERPRINT-REDACTED`。
+- 启动项：开始菜单启动快捷方式 `Mozunitor.lnk` 已从存档树 `start-monitor-hidden.vbs`
+  改指 `Mozunitor-prod\start-mozunitor.cmd`。旧计划任务 `Mozunitor-Backup` 仍指向存档树。
+- relay 与 keepalive 已恢复：5 条中继（11434/11435/8000/18090/19387）全部建立隧道并纳入保活；
+  `m1k-bonsai`、`m1k-campus` 也在保活列表。上游服务没起时探测如实显示 down。
+- M1K 预演实例：exe 与配置已上传 `***REMOVED***`（旧面板 `D:\Mozunitor` 未动），
+  暂用 local 8092 / tailnet `***REMOVED***:8444`，13 个服务加载正常，
+  证书指纹 `FINGERPRINT-REDACTED`，
+  初始化口令待用户在浏览器完成。
+- 下一步：M1K 完成初始化 → 双向节点配对 → 停旧面板、换到 8090/8443、恢复 relay 监听、
+  配自启动；再重建 1.1.2 发布（APK 待手机恢复后补）。
