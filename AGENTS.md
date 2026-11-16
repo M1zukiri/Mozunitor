@@ -9,30 +9,36 @@ domains: -
 contexts: -
 -->
 
-Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，已配对节点互读状态，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.1.6**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点：1.1.5、1.1.6…）。
+Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.2.0**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.2.0 新增：账号互联、mesh 隧道、服务 interface 契约。
 
 全局基线见 `~/.dsh/AGENTS.md`（第 0 节 profile 取用协议）。本文件只记本项目硬约束与坑；使用说明见 `README.md`，设计依据与实测见 `docs/SPEC.md`，进度见 `NOTES.md`。
 
 ## 架构
 
-- 后端 `monitor_server.py` + `mozunitor/`（`security/` 身份与鉴权、`net/listeners.py` 监听面、`tls.py` 证书），只用标准库；唯一外部依赖 `cryptography`（TLS 与密钥）。
+- 后端 `monitor_server.py` + `mozunitor/`（`security/` 身份与鉴权、`net/listeners.py` 监听面、`tls.py` 证书、`mesh/` 发现与客户端隧道、`services/contract.py` 服务契约），只用标准库；唯一外部依赖 `cryptography`（TLS 与密钥）。
+- 1.2.0 身份：每节点首启创建「用户名 + 口令」账号，`security/account.py` 用 PBKDF2 派生读/控制密钥；节点间 `POST /api/mesh/challenge` + `authenticate` 挑战应答，签 `mozm_` 会话（`security/mesh.py`）。1.1 的配对码/设备配对/SSH 中继保留，可并行。
+- mesh：`mozunitor/mesh/discovery.py` 负责 LAN UDP 广播（38090）+ Tailnet 枚举；`client.py` 做挑战应答与字节流隧道；`tunnel.py` 在 `127.0.0.1` 为对端 exposed 服务建本地端口并做映射持久化。
 - 入口 `app.py`：`pywebview` + `pystray` + `pillow`，后端同进程。Session 0 / SSH 等无交互桌面场景自动跳过窗口与托盘，只跑后端与对等互联（`has_interactive_desktop()` 的 `restype` 必须显式声明，否则判据静默失效）。
-- 前端无构建：`static/app.js` 入口，`static/js/` 按职责拆 ES modules（服务图标在 `icons.js`，可被 `services.json` 的 `icon` 覆盖）；`theme.css` 是 industrial-pixel-ui 主题原样副本，不直接改；皮肤都由 `themes.css` 按 `html[data-theme]` 重映射 token（`themes.js` 管选择与本设备记忆），`style.css` 只写本页布局。
+- 前端无构建：`static/app.js` 入口，`static/js/` 按职责拆 ES modules（`mesh.js` 管账号与节点面板；服务图标在 `icons.js`，可被 `services.json` 的 `icon` 覆盖）；`theme.css` 是 industrial-pixel-ui 主题原样副本，不直接改；皮肤都由 `themes.css` 按 `html[data-theme]` 重映射 token（`themes.js` 管选择与本设备记忆），`style.css` 只写本页布局。
 - 部署形态：单文件 exe（PyInstaller onefile）。代码与静态资源在 `_MEIPASS`，可写状态（`services.json`、`.state/`、`logs/`）落 exe 旁边；`ROOT` 是安装目录，`BUNDLE_DIR` 是解包目录，两者不可混用。
 
 ## 安全（1.1 起）
 
 - 零隐式信任：回环也认证。所有 `/api/*` 走同一管线：listener 判定 → Host 校验 → 路由匹配 → 认证 → 授权（`read < write < admin`）→ CSRF → Content-Type → 限流 → 审计 → 安全响应头。
-- 三套身份彼此独立：本地（launch token / 管理员口令 / `.state/local-token`）、设备（`mozd_`）、节点（`mozn_`）。
-- 网络入口必须显式开启：`lan` 或 `tailnet`，绑具体地址 + CIDR 白名单，不用 `0.0.0.0`；网络类别为 Public 时拒绝开启。TLS 自签证书指纹可在安全页查看并被对端/客户端钉住。
-- 初始化只设管理员口令（1.1.4 起没有 setup code）；完成后拒绝再次初始化。初始化与登录都按来源地址限流。
+- 三套既有身份彼此独立：本地（launch token / 管理员口令 / `.state/local-token`）、设备（`mozd_`）、节点（`mozn_`）；1.2 增加 mesh 会话（`mozm_`，挑战应答签发，只读=同用户名、控制=同口令）。
+- mesh 认证只在网络入口暴露：`/api/mesh/announce|challenge|authenticate` 公开但按来源限流；`/api/mesh/services` 需读权限，`/api/mesh/tunnel` 需写权限；隧道目标只接受服务声明的回环地址。审计事件 `mesh_auth_ok/failed`、`mesh_tunnel_open/close`。
+- 账号：用户名派生只读密钥、口令派生控制密钥，两者只以派生值落盘；秘密不上网（HMAC 挑战应答）。用户名按秘密对待，文档与 UI 必须提示。
+- 网络入口必须显式开启：`lan` 或 `tailnet`，绑具体地址 + CIDR 白名单，不用 `0.0.0.0`；网络类别为 Public 时拒绝开启。TLS 自签证书指纹可在安全页查看并被对端/客户端钉住（mesh 首次认证后 TOFU，指纹变化拒绝）。
+- 初始化创建账号（用户名 + 口令，1.1.4 起没有 setup code）；完成后拒绝再次初始化。登录与 mesh 挑战都按来源地址限流。
 - 口令只存 `scrypt` 哈希；token 只存哈希；`.state/`、`logs/`、真实 `services.json` 不入库。旧 `?token=`、`/api/auth`、`/api/credentials` 一律 410，不做兼容层。
 - forwards 用短 TTL ticket（60 s、限次、绑服务/目标端口/来源 CIDR）；转发代理只绑网络入口 IP，ticket 核销后下发 HttpOnly Cookie 供子资源复用。
 
 ## 配置与只读边界
 
 - `services.json` 是唯一配置入口；仓库只放 `services.example.json`，真实配置不入库。
-- 被监控服务默认只读。唯一例外：服务在 `services.json` 里显式声明的 `settings` 白名单参数，经 `/api/service-settings` 写入（写前确认 + `actions.jsonl` 审计）。
+- 1.2 服务接入契约：`services[].interface`（version 1）声明 lifecycle 四类（status/start/restart/stop；不能执行写 `unsupported` + 原因）、`mesh.expose` 与 `advanced.panels/settings/actions`。加载与写回都走 `mozunitor/services/contract.py` 校验，错误带 `services[i]...` 路径，面板逐条展示；离线用 `python tools\validate_services.py [--config ...]`。无 `interface` 的旧服务按旧字段回落并在面板标「未声明接口」。
+- 被监控服务默认只读。唯一例外：服务在 `services.json` 里显式声明的 `settings` 或 `interface.advanced.settings` 白名单参数，经 `/api/service-settings` 写入（写前确认 + 审计）；`advanced.actions` 与旧 `ops` 走 `/api/op`，只有 `level: "write"` 持重启锁。
+- mesh 服务通路：`interface.mesh.expose=true` 且 `target` 为回环地址的服务才进目录；对端以 `127.0.0.1:<端口>` 出现（默认沿用声明端口、冲突顺延、面板可覆盖），端口映射落 `.state/mesh/ports.json`。服务自身配置由 Agent 按 `docs/SERVICE-INTERFACE.md`/`docs/MESH-TUNNEL.md` 改，不引入中间层。
 - `<LLMDEPLOY>` 的 `rag_server.py` 只经 `ast` 解析取字面量；`<SILLYTAVERN>` 只读白名单标量与连接视图；被监控服务的自启动项与配置文件不读不改。
 - `logs` 白名单不得包含会原文回显 token 的日志（如 DSH 的 `web-*.log`、面板自己的 `panel.out/app.out`）。
 
@@ -55,7 +61,8 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 
 - 保活参数：`KEEPALIVE_DOWN_STREAK=3`、`KEEPALIVE_BACKOFF_S=(60,120,300)`、`KEEPALIVE_MAX_FAILS=5`；「已恢复」的判定必须在「已暂停」之前；状态经 `/api/state` 的 `item["keepalive"]` 暴露，`max_fails` 由后端下发，前端不写死。
 - 中继：本机 → `ssh -L` → 对端回环 listener → 服务；远端 listener 只绑 `127.0.0.1`，探针必须经中继（HTTP），不能只看本地 TCP（`ssh -L` 会先接受连接再失败）。
-- 节点互联：一次性配对码 → `mozn_` token → 双方证书指纹互钉；`peers.list` 只负责轮询清单，不承担鉴权。
+- 节点互联（1.1）：一次性配对码 → `mozn_` token → 双方证书指纹互钉；`peers.list` 只负责轮询清单，不承担鉴权。
+- 节点互联（1.2）：`mesh` 段 + 账号挑战应答 + `/api/mesh/tunnel`；发现靠 LAN 广播/Tailnet 枚举，认证失败不进入节点列表；隧道端口由 `TunnelManager` 巡检维护。
 
 ## 构建与发布
 
@@ -67,9 +74,13 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 
 ## 测试与验收
 
-- 提交前必跑：`python tools\security_selftest.py`、`python tools\security_http_selftest.py` 都必须 exit 0；改过 `.ps1` 再跑 `python tools\check_bom.py`。
+- 提交前必跑（全部 exit 0）：`python tools\security_selftest.py`、`python tools\security_http_selftest.py`、
+  `python tools\mesh_selftest.py`、`python tools\service_interface_selftest.py`；改过 `.ps1` 再跑
+  `python tools\check_bom.py`。前端改动跑 `python tools\ui_mesh_check.py`（Playwright/Edge，
+  含 1440×900 与 1280×720 无横向溢出断言）。
 - 回归用隔离实例：`MOZU_CONFIG` / `MOZU_STATE_DIR` / `MOZU_ACTION_LOG` 指向 `temp/`（已 gitignore），独立端口；不碰真实 `services.json`、不写真实运维日志。
-- 前端改动用 Playwright（本机 Edge）截图 1440×900 与 1280×720 对比，并检查无横向溢出。
+- mesh 双实例测试必须显式配不同 `mesh.discovery.port` 或关闭发现（同一 UDP 端口会冲突）。
+- 契约改动先跑 `python tools\validate_services.py --config services.example.json`，再跑两个 selftest。
 
 ## 平台坑
 
@@ -80,4 +91,6 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 
 ## 文档分工
 
-`README.md` 管使用；`docs/SPEC.md` 管设计依据与实测记录；`docs/MIGRATION-1.1.md` 管 1.0 → 1.1 升级；`NOTES.md` 按日期追加进度与历史；本文件管硬约束与坑。
+`README.md` 管使用；`docs/SPEC.md` 管设计依据与实测记录；`docs/SPEC-1.2.md` 管 1.2 节点互联与服务接入；
+`docs/SERVICE-INTERFACE.md` 管服务 interface 契约与示例；`docs/MESH-TUNNEL.md` 管 mesh 隧道使用与排查；
+`docs/MIGRATION-1.1.md` 管 1.0 → 1.1 升级；`NOTES.md` 按日期追加进度与历史；本文件管硬约束与坑。

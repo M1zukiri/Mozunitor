@@ -1,8 +1,9 @@
 // Mozunitor 设置页：按频率分组（常用 / 服务与分级 / 采集与保活）。
 // 显示偏好与置顶存本设备 localStorage；面板配置走 /api/settings（命令字段仅回环可改）。
 import { esc } from './format.js';
-import { authFetch, authHeaders } from './api.js';
+import { authFetch, authHeaders, isReadOnly } from './api.js';
 import { toast } from './modal.js';
+import { meshSection } from './mesh.js';
 import {
   DATA, TIERS, TIER_ORDER, CARD_FIELDS, pins, itemByKey, unpin,
   globalCardPrefs, setGlobalCardPref, resetGlobalCardPrefs,
@@ -14,6 +15,16 @@ const $ = (s) => document.querySelector(s);
 let PANEL = null;
 let SEC = null;
 let SEC_ERR = '';
+
+/* 只读会话下要禁用的写类控件；本设备偏好（主题、置顶、卡片字段）不受影响。 */
+const RO_CONTROLS = [
+  '[data-save-panel]', '[data-save-commands]', '[data-save-password]', '[data-save-network]',
+  '[data-rotate-cert]', '[data-start-pair]', '[data-pair-node]', '[data-node-pair-start]',
+  '[data-revoke-device]', '[data-revoke-node]', '[data-service-tier]', '[data-service-keepalive]',
+  '[data-cmd]', '[data-net]', '[data-pw]', '[data-node-url]', '[data-node-code]',
+].join(',');
+
+const RO_TEXT = '只读会话：重新以管理员身份登录后可操作';
 
 const INTERVALS = [
   ["probe_local_ms", "探测间隔"],
@@ -376,6 +387,9 @@ export function renderSettings() {
   const body = $('#settings-body');
   if (!body || !DATA) return;
   body.innerHTML = `
+    ${isReadOnly()
+      ? `<p class="warnrow bad">只读会话：${esc(RO_TEXT)}。用用户名 + 口令重新登录即可恢复写操作。</p>`
+      : ''}
     <section class="settings-sec">
       <h2>常用</h2>
       <h3 class="sec">卡片显示</h3>
@@ -402,9 +416,19 @@ export function renderSettings() {
         : '<div class="empty">设置快照载入中…</div>')}
     </section>
     <section class="settings-sec">
+      <h2>账号与节点</h2>
+      ${meshSection()}
+    </section>
+    <section class="settings-sec">
       <h2>安全</h2>
       ${securitySection()}
     </section>`;
+  if (isReadOnly()) {
+    body.querySelectorAll(RO_CONTROLS).forEach((el) => {
+      el.disabled = true;
+      el.title = RO_TEXT;
+    });
+  }
 }
 
 export async function openSettings() {

@@ -1,10 +1,10 @@
 // 详情侧边栏：指标头 → 操作区 → 下属 → 卡片显示 → 服务声明的面板 → 动作历史。
 // 骨架只在选中项变化时重建；其余时候只刷新轻量部分，滚动位置与面板内容不会被轮询冲掉。
 import { esc, fmtMB, fmtMs, fmtPct, fmtDur, agoIso } from './format.js';
-import { authFetch, authHeaders, IS_LOOPBACK } from './api.js';
+import { authFetch, authHeaders, IS_LOOPBACK, isReadOnly } from './api.js';
 import {
   SEL, SEL_KEY, INFLIGHT, CARD_FIELDS, currentItem, childrenOf, effectiveCard,
-  setSel, setSelKey, nextPaneSeq, findAnyItem,
+  setSel, setSelKey, nextPaneSeq, findAnyItem, interfaceInvalid, interfaceErrors,
 } from './state.js';
 import {
   renderSections, isPaneOp, isActionOp, opUrl, loadPane, tickCountdowns, opHiddenNote,
@@ -87,10 +87,39 @@ function sideMetrics(it) {
   return `<div class="metrics smetrics">${bits.join('')}</div>${extra}`;
 }
 
-/* 操作区：link 开地址，run 与写类脚本执行。对端服务只出能转发的（where 声明），
-   其余在下面列一行原因。 */
+/* 写操作禁用原因：只读会话 / interface 校验失败；空串表示可以点。 */
+function blockReason(it) {
+  if (isReadOnly()) return '只读会话：写操作已禁用';
+  if (interfaceInvalid(it)) {
+    return `interface 校验失败：${interfaceErrors(it)[0] || '见接口诊断'}`;
+  }
+  return '';
+}
+
+/* 接口诊断：声明了 interface 才判有效性；旧服务（无声明）如实标「未声明接口」。
+   校验失败时列出全部错误（后端一次给全，前端不截断）。 */
+function sideInterface(it) {
+  const f = it && it.interface;
+  if (!f) return '';
+  const head = '<h3 class="sec">接口诊断</h3>';
+  if (!f.declared) {
+    return head + '<div class="noterow">未声明 interface：按旧字段推断，动作照旧可用。</div>';
+  }
+  if (f.valid) {
+    return head + '<div class="noterow">interface 声明有效：生命周期、mesh 与高级面板均通过校验。</div>';
+  }
+  const errs = interfaceErrors(it);
+  return head + '<div class="warnrow bad">interface 校验失败，动作已禁用：</div>'
+    + (errs.length
+      ? errs.map((e) => `<div class="warnrow bad">${esc(e)}</div>`).join('')
+      : '<div class="warnrow bad">未给出错误详情；请核对 services.json 的 interface 块。</div>');
+}
+
+/* 操作区：写类按钮在只读会话或接口无效时置灰并给出原因（不给「点了没反应」）。 */
 function sideOps(it) {
   const remote = !!SEL.node;
+  const why = blockReason(it);
+  const dis = why ? ' disabled' : '';
   const buttons = [];
   const hidden = [];
   if (!remote && it.fwd_port && !IS_LOOPBACK) {
@@ -111,13 +140,13 @@ function sideOps(it) {
     const busy = INFLIGHT.has(key);
     buttons.push(`<button${op.danger ? ' class="danger"' : ''} data-op="${esc(op.id)}"`
       + ` data-svc="${esc(it.id)}" data-action="1"${SEL.node ? ` data-node="${esc(SEL.node)}"` : ''}`
-      + (busy ? ' disabled' : '')
-      + ` title="${esc(op.note || op.label || '')}"`
+      + (busy || why ? ' disabled' : '')
+      + ` title="${esc(why || op.note || op.label || '')}"`
       + `>${esc(busy ? '等待响应…' : (op.label || op.id))}</button>`);
   }
   if (it.stoppable && !it.keepalive) {
-    buttons.push(`<button class="danger stop" data-stop="${esc(it.id)}" data-name="${esc(it.name)}"`
-      + `${SEL.node ? ` data-node="${esc(SEL.node)}"` : ''}>终止</button>`);
+    buttons.push(`<button class="danger stop" data-stop="${esc(it.id)}" data-name="${esc(it.name)}"${SEL.node ? ` data-node="${esc(SEL.node)}"` : ''}`
+      + `${dis} title="${esc(why || '终止该服务')}">终止</button>`);
   }
   let kaNote = '';
   if (it.keepalive && it.stoppable) {
@@ -128,12 +157,13 @@ function sideOps(it) {
     kaNote += `<div class="noterow">不可重启：${esc(it.restart_why)}</div>`;
   }
   if (it.restart_kind && it.restart_kind !== 'none') {
-    buttons.push(`<button class="danger" data-restart="${esc(it.id)}" data-name="${esc(it.name)}"`
-      + `${SEL.node ? ` data-node="${esc(SEL.node)}"` : ''}>重启</button>`);
+    buttons.push(`<button class="danger" data-restart="${esc(it.id)}" data-name="${esc(it.name)}"${SEL.node ? ` data-node="${esc(SEL.node)}"` : ''}`
+      + `${dis} title="${esc(why || '按服务声明的启动链重启')}">重启</button>`);
   }
-  const why = hidden.map((op) => `<div class="noterow">`
+  const why2 = hidden.map((op) => `<div class="noterow">`
     + `${esc(op.label || op.id)} 未显示：${esc(opHiddenNote(it, op))}</div>`).join('');
-  return `<h3 class="sec">操作</h3><div class="sideops">${buttons.join('') || '<span class="empty">没有可用操作</span>'}</div>${kaNote}${why}`;
+  const blocked = why ? `<div class="warnrow bad">${esc(why)}</div>` : '';
+  return `<h3 class="sec">操作</h3><div class="sideops">${buttons.join('') || '<span class="empty">没有可用操作</span>'}</div>${blocked}${kaNote}${why2}`;
 }
 
 /* 宿主详情里的「下属」区。子条目没有自己的卡片，但仍然可以点开详情。 */
@@ -167,7 +197,8 @@ function sideCardPrefs(it, node) {
     + `<button class="ghost" type="button" data-card-reset="1">恢复默认</button></div>`;
 }
 
-/* 服务参数：声明在 services.json 的 settings 里，当前值由适配器读。 */
+/* 服务参数：声明在 services.json 的 settings 里，当前值由适配器读。
+   字段类型取 interface 的 FIELD_TYPES：int/float/bool/choice/string/text。 */
 function paramInput(f) {
   const id = esc(f.id);
   const val = f.value == null ? '' : f.value;
@@ -179,8 +210,11 @@ function paramInput(f) {
   if (f.type === 'bool') {
     return `<input type="checkbox" data-param="${id}"${val ? ' checked' : ''}>`;
   }
+  if (f.type === 'text') {
+    return `<textarea data-param="${id}" rows="3">${esc(val)}</textarea>`;
+  }
   const type = f.type === 'int' || f.type === 'float' ? 'number' : 'text';
-  const step = f.step != null ? ` step="${esc(f.step)}"` : '';
+  const step = f.step != null ? ` step="${esc(f.step)}"` : (f.type === 'float' ? ' step="any"' : '');
   const min = f.min != null ? ` min="${esc(f.min)}"` : '';
   const max = f.max != null ? ` max="${esc(f.max)}"` : '';
   return `<input type="${type}" data-param="${id}" value="${esc(val)}"${step}${min}${max}>`;
@@ -205,8 +239,10 @@ function renderParams() {
       + `<span class="param-control">${paramInput(f)}</span>${apply}</div>${note}`;
   }).join('');
   if (!rows) { box.innerHTML = ''; return; }
+  const why = blockReason(currentItem());
   box.innerHTML = `<h3 class="sec">参数</h3><div class="params">${rows}`
-    + `<button type="button" data-save-params="1">保存参数</button></div>`;
+    + `<button type="button" data-save-params="1"`
+    + (why ? ` disabled title="${esc(why)}"` : '') + '>保存参数</button></div>';
 }
 
 async function loadServiceSettings(it, node) {
@@ -347,6 +383,8 @@ export function renderSide() {
   const key = `${SEL.node || ''}:${SEL.svc}`;
   if (key === SEL_KEY) {
     $('#side-metrics').innerHTML = sideMetrics(it);
+    const iface = $('#side-iface');
+    if (iface) iface.innerHTML = sideInterface(it);
     $('#side-ops').innerHTML = sideOps(it);
     const ch = $('#side-children');
     if (ch) ch.innerHTML = sideChildren(it);
@@ -356,6 +394,7 @@ export function renderSide() {
   }
   setSelKey(key);
   body.innerHTML = `<div id="side-metrics">${sideMetrics(it)}</div>`
+    + `<div id="side-iface">${sideInterface(it)}</div>`
     + `<div id="side-ops">${sideOps(it)}</div>`
     + `<div id="side-params"></div>`
     + `<div id="side-children">${sideChildren(it)}</div>`

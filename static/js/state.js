@@ -312,6 +312,17 @@ export function itemBad(it) {
     || (it.keepalive && (it.keepalive.paused || it.keepalive.invalid))) ? 1 : 0;
 }
 
+/* 服务声明的 interface 校验失败：动作一律禁用并列出错误（1.2 契约 §4.5）。
+   无 interface 的旧服务 item.interface 为空或 declared=false，不受影响。 */
+export function interfaceInvalid(it) {
+  const i = it && it.interface;
+  return !!(i && i.declared && i.valid === false);
+}
+
+export function interfaceErrors(it) {
+  return ((it && it.interface && it.interface.errors) || []).map(String);
+}
+
 export function tierStats(entries) {
   let up = 0, issues = 0;
   for (const { it } of entries) {

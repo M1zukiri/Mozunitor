@@ -16,7 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import authz, csrf, pairing
+from . import mesh as meshsec
 from . import nodes as peer_nodes
+from .account import AccountStore
 from .tickets import TicketStore
 from .audit import AuditLog
 from .identity import LocalToken, NodeIdentity, harden_file, random_token
@@ -91,6 +93,11 @@ class SecurityState:
         self.pair_codes = pairing.PairCodes()
         self.nodes = peer_nodes.NodeStore(self.state_dir)
         self.tickets = TicketStore()
+        # 1.2：节点账号与 mesh 会话/挑战。
+        self.account = AccountStore(self.state_dir)
+        self.mesh_sessions = meshsec.SessionStore()
+        self.mesh_challenges = meshsec.ChallengeStore()
+        self.mesh_peers = meshsec.PeerStore(self.state_dir)
         secret = self._load_secret(self.state_dir / "session-secret")
         self.sessions = SessionStore(secret, ttl_s=self.ttl_s, max_age_s=self.max_age_s,
                                      clock=self.clock)
@@ -209,6 +216,12 @@ class SecurityState:
                 return AuthResult(scope="admin", via="local-token")
         supplied = pairing.bearer_token(headers)
         if supplied:
+            # 1.2 mesh 会话优先于设备/节点 token：前缀区分，互不误认。
+            if supplied.startswith(meshsec.TOKEN_PREFIX):
+                rec = self.mesh_sessions.verify(supplied)
+                if rec is not None:
+                    return AuthResult(scope=str(rec.get("scope") or "read"), via="mesh",
+                                      node_id=str(rec.get("peer_id") or ""))
             device = self.devices.verify(supplied)
             if device is not None:
                 return AuthResult(scope=str(device.get("scope") or "read"),
@@ -298,45 +311,81 @@ class SecurityState:
     def _rate_key(self, client_ip: str) -> str:
         return f"login:{client_ip}"
 
-    def login(self, password: str, *, client_ip: str, ua: str = "",
-              loopback: bool = False) -> tuple[Session, str]:
+    def login(self, password: str, *, username: str = "", client_ip: str = "",
+              ua: str = "", loopback: bool = False) -> tuple[Session, str]:
         if self.needs_setup:
             raise AuthError(409, "尚未完成初始化")
         key = self._rate_key(client_ip)
         allowed, wait = self.limiter.allow(key)
         if not allowed:
             raise AuthError(429, "尝试过于频繁，请稍后再试", retry_after=wait)
+
+        scope = ""
         record = (self._admin or {}).get("password") or {}
-        if not verify_password(password, record):
+        if self.account.exists() and str(username or "").strip():
+            got = self.account.verify_login(str(username), str(password or ""))
+            if got == "write":
+                scope = "admin"          # 本机账号控制级：本机管理面全权
+            elif got == "read":
+                scope = "read"           # 只给了用户名：只读会话
+        else:
+            # 1.1 兼容：只有口令，或没有账号时的旧管理员口令。
+            if (not username or str(username).strip() in ("", self.admin_user)) \
+                    and verify_password(password, record):
+                scope = "admin"
+        if not scope:
             self.limiter.fail(key)
             self.audit.write("login_failed", ip=client_ip, ua=ua)
-            raise AuthError(401, "口令错误")
+            raise AuthError(401, "用户名或口令错误")
         self.limiter.success(key)
-        if needs_rehash(record):
+        if needs_rehash(record) and str(username or "").strip() == "":
             self._admin["password"] = hash_password(password)
             self._save_state()
         session, _ = self.sessions.create(
-            "admin", listener="local" if loopback else "network", ua=ua, ip=client_ip)
-        self.audit.write("login_ok", ip=client_ip, ua=ua, sid=session.sid[-8:])
+            scope, listener="local" if loopback else "network", ua=ua, ip=client_ip)
+        self.audit.write("login_ok", ip=client_ip, ua=ua, sid=session.sid[-8:],
+                         scope=scope)
         return session, self.cookie_header(session, secure=not loopback)
 
-    def complete_setup(self, password: str, *, client_ip: str,
-                       ua: str = "", loopback: bool = True) -> tuple[Session, str]:
-        """首次初始化：只设管理员口令，不再要求 setup code。
+    def complete_setup(self, password: str, *, username: str = "",
+                       client_ip: str = "", ua: str = "",
+                       loopback: bool = True) -> tuple[Session, str]:
+        """首次初始化：1.2 起同时创建节点账号（用户名 + 口令）。
 
-        初始化只允许发生一次（`needs_setup` 之后即拒绝），口令强度只做长度下限。
+        旧客户端只带口令时仍按 1.1 行为完成初始化，但不创建账号（mesh 功能保持关闭）。
         """
         if not self.needs_setup:
             raise AuthError(409, "已经完成初始化")
         if not isinstance(password, str) or len(password) < MIN_PASSWORD_LEN:
             raise AuthError(400, f"口令至少 {MIN_PASSWORD_LEN} 位")
-        self._admin = {"user": ADMIN_USER, "password": hash_password(password)}
+        user = str(username or "").strip() or ADMIN_USER
+        if str(username or "").strip():
+            try:
+                self.account.create(str(username), password)
+            except ValueError as exc:
+                raise AuthError(400, str(exc))
+        self._admin = {"user": user, "password": hash_password(password)}
         self._setup_done = True
         self._save_state()
         session, _ = self.sessions.create("admin", listener="local" if loopback else "network",
                                           ua=ua, ip=client_ip)
         self.audit.write("setup_ok", ip=client_ip)
         return session, self.cookie_header(session, secure=not loopback)
+
+    def create_account(self, username: str, password: str, *, client_ip: str = "") -> dict:
+        """创建/轮换本机节点账号；同时把旧登录口令同步成新口令。"""
+        try:
+            if self.account.exists():
+                self.account.rotate(username, password)
+            else:
+                self.account.create(username, password)
+        except ValueError as exc:
+            raise AuthError(400, str(exc))
+        self._admin = {"user": str(username).strip(), "password": hash_password(password)}
+        self._setup_done = True
+        self._save_state()
+        self.audit.write("account_rotated", ip=client_ip, ulen=len(str(username).strip()))
+        return self.account.public()
 
     def launch(self, token: str, *, client_ip: str, ua: str = "") -> tuple[Session, str]:
         """壳的 launch token 换会话；只允许回环，token 仅存在于本进程内存。"""
@@ -356,6 +405,11 @@ class SecurityState:
             raise AuthError(400, f"口令至少 {MIN_PASSWORD_LEN} 位")
         self._admin["password"] = hash_password(new)
         self._save_state()
+        if self.account.exists():
+            try:
+                self.account.rotate(self.admin_user, new)
+            except ValueError:
+                pass
         self.sessions.revoke_all()
         self.audit.write("password_changed", ip=client_ip)
 
@@ -486,6 +540,7 @@ class SecurityState:
         net = self.network or NetworkConfig()
         return {
             "setup_done": not self.needs_setup,
+            "account": self.account.public(),
             "node": {"id": "", "name": ""},       # 由调用方填充
             "sessions": self.sessions.list(),
             "local_token_file": str(self.local_token.path),

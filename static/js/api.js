@@ -8,6 +8,9 @@ const SESSION = { scope: '', csrf: '', node: null, version: '', setup_done: fals
 
 export function sessionInfo() { return SESSION; }
 
+/* 只读会话：用户名对、口令留空登录得到 scope=read；写类控件据此禁用。 */
+export function isReadOnly() { return SESSION.scope === 'read'; }
+
 export function setSession(data) {
   Object.assign(SESSION, data || {});
   return SESSION;
@@ -76,23 +79,28 @@ export async function bootstrap() {
   return { needsSetup, session: null, status, launch };
 }
 
-export async function login(password) {
+/* 登录：用户名 + 口令 → admin（本机控制）；只有用户名（口令留空）→ read；
+   只给口令 → 1.1 旧路径（admin）。用户名不当公开标识，只用于派生只读密钥。 */
+export async function login(username, password) {
+  const user = String(username || '').trim();
+  const body = { password: String(password || '') };
+  if (user) body.username = user;
   const r = await apiFetch('/api/session/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify(body),
   });
   const d = await readJSON(r);
-  if (!r.ok || !d.ok) return { ok: false, error: d.error || '口令不正确', status: r.status };
+  if (!r.ok || !d.ok) return { ok: false, error: d.error || '用户名或口令不正确', status: r.status };
   setSession(d);
   return { ok: true, session: SESSION };
 }
 
-export async function completeSetup(password) {
+export async function completeSetup(username, password) {
   const r = await apiFetch('/api/setup/complete', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ username: String(username || '').trim(), password: String(password || '') }),
   });
   const d = await readJSON(r);
   if (!r.ok || !d.ok) return { ok: false, error: d.error || '初始化失败', status: r.status };
@@ -107,5 +115,5 @@ export async function logout() {
 
 /* 验收脚本在页面里发请求用；不是业务入口。 */
 window.__mozunitor = Object.assign(window.__mozunitor || {}, {
-  authFetch, apiFetch, bootstrap, login, completeSetup, sessionInfo,
+  authFetch, apiFetch, bootstrap, login, completeSetup, sessionInfo, isReadOnly,
 });

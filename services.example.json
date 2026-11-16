@@ -21,6 +21,18 @@
     "id": "local-node",
     "name": "本机"
   },
+  "mesh": {
+    "enabled": true,
+    "discovery": {
+      "enabled": true,
+      "port": 38090,
+      "interval_s": 10
+    },
+    "tunnels": {
+      "bind": "127.0.0.1",
+      "max_ports": 128
+    }
+  },
   "peers": {
     "list": [],
     "discover": {
@@ -80,14 +92,128 @@
       "group": "local",
       "tier": "core",
       "role": "正在运行的这个面板",
-      "probe": {
-        "kind": "tcp",
-        "host": "127.0.0.1",
-        "port": 8090
-      },
-      "restart": {
-        "kind": "none",
-        "why": "从外部重启面板"
+      "interface": {
+        "version": 1,
+        "lifecycle": {
+          "status": {
+            "probe": {
+              "kind": "tcp",
+              "host": "127.0.0.1",
+              "port": 8090
+            }
+          },
+          "start": {
+            "unsupported": "面板由启动器/计划任务拉起，面板内不提供自启动"
+          },
+          "restart": {
+            "unsupported": "从外部重启面板"
+          },
+          "stop": {
+            "unsupported": "从外部终止面板"
+          }
+        },
+        "mesh": {
+          "expose": false
+        }
+      }
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama",
+      "group": "local",
+      "tier": "normal",
+      "role": "本地 LLM 引擎；mesh.expose 让远端设备用本机端口访问",
+      "icon": "llm",
+      "interface": {
+        "version": 1,
+        "lifecycle": {
+          "status": {
+            "probe": {
+              "kind": "http",
+              "url": "http://127.0.0.1:11434/api/tags",
+              "ok": [
+                200
+              ]
+            }
+          },
+          "start": {
+            "kind": "exe",
+            "exe": "C:/Users/Public/ollama/ollama.exe",
+            "args": [
+              "serve"
+            ],
+            "hidden": true
+          },
+          "restart": {
+            "kind": "exe",
+            "exe": "C:/Users/Public/ollama/ollama.exe",
+            "args": [
+              "serve"
+            ],
+            "hidden": true
+          },
+          "stop": {
+            "kind": "kill_port",
+            "port": 11434
+          }
+        },
+        "mesh": {
+          "expose": true,
+          "target": "127.0.0.1:11434",
+          "port": 11434,
+          "protocol": "tcp"
+        },
+        "advanced": {
+          "panels": [
+            {
+              "id": "models",
+              "title": "已加载模型",
+              "kind": "http",
+              "url": "http://127.0.0.1:11434/api/ps",
+              "map": "models"
+            }
+          ],
+          "settings": [
+            {
+              "id": "keep_alive",
+              "label": "模型常驻时长",
+              "type": "choice",
+              "choices": [
+                "5m",
+                "30m",
+                "-1"
+              ],
+              "note": "写入下一次请求；-1 表示不自动卸载",
+              "adapter": {
+                "kind": "http_json",
+                "get": "http://127.0.0.1:11434/api/ps",
+                "set": "http://127.0.0.1:11434/api/generate"
+              }
+            }
+          ],
+          "actions": [
+            {
+              "id": "load",
+              "title": "加载模型",
+              "level": "write",
+              "fields": [
+                {
+                  "name": "model",
+                  "type": "string",
+                  "label": "模型名"
+                }
+              ],
+              "adapter": {
+                "kind": "http_json",
+                "url": "http://127.0.0.1:11434/api/generate",
+                "body": {
+                  "model": "{model}",
+                  "keep_alive": "30m"
+                }
+              }
+            }
+          ]
+        }
       }
     },
     {
@@ -95,7 +221,7 @@
       "name": "示例 Web 服务",
       "group": "local",
       "tier": "normal",
-      "role": "把 probe.url 改成你自己的服务地址即可监控",
+      "role": "旧式配置（无 interface）仍然可用，只是面板会提示未声明接口",
       "probe": {
         "kind": "http",
         "url": "http://127.0.0.1:8080/",

@@ -89,7 +89,7 @@ class Client:
 
 
 def main() -> int:
-    print("=== security http selftest (1.1.6 check) ===")
+    print("=== security http selftest (1.2.0 check) ===")
     tmp = Path(tempfile.mkdtemp(prefix="mozu-p2-"))
     cfg = tmp / "services.json"
     state = tmp / "state"
@@ -265,6 +265,64 @@ def main() -> int:
               _status(f"http://127.0.0.1:{PORT + 20}/static/app.js",
                       {"Cookie": "mozu_forward_ticket=" + fticket}) == 200)
 
+        # ---- 1.2 账号与 mesh 路由 ----
+        code, _, body = admin.req("POST", "/api/account",
+                                  body={"username": "meshuser01",
+                                        "password": PASSWORD},
+                                  headers={"X-Mozunitor-Local-Token": tok})
+        check("账号：本机管理员创建账号 200", code == 200, str(code))
+        code, _, _ = net.req("POST", "/api/account",
+                             body={"username": "meshuser01", "password": PASSWORD})
+        check("账号：网络入口不允许创建 403", code == 403, str(code))
+
+        acc = Client()
+        code, _, body = acc.req("POST", "/api/session/login",
+                                body={"username": "meshuser01",
+                                      "password": PASSWORD})
+        d = json.loads(body)
+        check("登录：用户名+口令=管理会话",
+              code == 200 and d.get("scope") == "admin", str(d)[:120])
+
+        ro = Client()
+        code, _, body = ro.req("POST", "/api/session/login",
+                               body={"username": "meshuser01", "password": ""})
+        d = json.loads(body)
+        ro_csrf = d.get("csrf") or ""
+        check("登录：仅用户名=只读会话",
+              code == 200 and d.get("scope") == "read", str(d)[:120])
+        code, _, _ = ro.req("GET", "/api/state")
+        check("只读：可读状态", code == 200, str(code))
+        code, _, _ = ro.req("POST", "/api/settings",
+                            body={"section": "ui", "values": {}},
+                            headers={"X-Mozunitor-CSRF": ro_csrf})
+        check("只读：写请求 403", code == 403, str(code))
+
+        bad = Client()
+        code, _, _ = bad.req("POST", "/api/session/login",
+                             body={"username": "meshuser01",
+                                   "password": "wrong-pass-1"})
+        check("登录：错口令 401", code == 401, str(code))
+
+        code, _, body = net.req("GET", "/api/mesh/announce")
+        d = json.loads(body)
+        check("mesh：网络入口公告 200",
+              code == 200 and (d.get("node") or {}).get("id") == "http-selftest"
+              and len(d.get("tls_fp") or "") == 64, str(d)[:120])
+        code, _, _ = anon.req("POST", "/api/mesh/challenge",
+                              body={"node": {"id": "x", "name": "X"}})
+        check("mesh：挑战只允许网络入口 403", code == 403, str(code))
+        code, _, body = ro.req("GET", "/api/mesh/services")
+        check("mesh：只读会话可看目录", code == 200
+              and isinstance(json.loads(body).get("services"), list), str(code))
+        code, _, _ = ro.req("POST", "/api/mesh/tunnel", body={"service": "panel"})
+        check("mesh：只读会话开隧道 403", code == 403, str(code))
+        code, _, _ = admin.req("POST", "/api/mesh/connect",
+                               body={"ip": "not-an-ip", "port": 8443},
+                               headers={"X-Mozunitor-Local-Token": tok})
+        check("mesh：非法手动地址 400", code == 400, str(code))
+        code, _, _ = admin.req("POST", "/api/mesh/forget", body={"id": "nope"},
+                               headers={"X-Mozunitor-Local-Token": tok})
+        check("mesh：忘记不存在的节点 404", code == 404, str(code))
         bad = Client()
         for _ in range(5):
             bad.req("POST", "/api/session/login", body={"password": "wrong"})
@@ -382,6 +440,7 @@ def main() -> int:
         check("节点：对端列表含本端",
               any(n.get("id") == "http-selftest" for n in d.get("nodes", [])),
               str(d)[:120])
+
     finally:
         if proc_b is not None:
             proc_b.terminate()

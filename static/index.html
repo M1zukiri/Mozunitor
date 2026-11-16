@@ -35,6 +35,7 @@ try {
   </button>
   <span class="status-node" id="status-node">—</span>
   <div class="status-facts">
+    <span class="stat hidden" id="stat-scope" data-tone="warn">只读</span>
     <span class="stat" id="stat-core" data-tone="muted">核心异常 —</span>
     <span class="stat" id="stat-normal" data-tone="muted">常驻异常 —</span>
     <span class="stat" id="stat-peers" data-tone="muted">对端 —</span>
@@ -86,11 +87,16 @@ try {
       <h2 id="gate-title">需要访问凭据</h2>
     </div>
     <div class="modal-body">
-      <p id="gate-desc">回环访问同样需要登录。输入管理员口令；首次运行先完成初始化。</p>
+      <p id="gate-desc">回环访问同样需要登录。输入用户名与口令；首次运行先创建节点账号。</p>
+      <label class="field" id="gate-user-field">
+        <span class="field-label">用户名</span>
+        <input id="gate-user" type="text" autocomplete="username"
+               autocapitalize="off" spellcheck="false" placeholder="用户名（至少 8 位）">
+      </label>
       <label class="field">
         <span class="field-label">口令</span>
         <input id="gate-pass" type="password" autocomplete="current-password"
-               autocapitalize="off" spellcheck="false" placeholder="管理员口令">
+               autocapitalize="off" spellcheck="false" placeholder="口令（留空=只读进入）">
       </label>
       <label class="field hidden" id="gate-pass2-field">
         <span class="field-label">确认口令</span>
@@ -98,7 +104,7 @@ try {
                autocapitalize="off" spellcheck="false" placeholder="再次输入口令">
       </label>
       <p id="gate-err" class="gate-err" role="alert"></p>
-      <p class="hint" id="gate-hint">口令只以 scrypt 派生值落盘；初始化后本窗口自动登录。</p>
+      <p class="hint" id="gate-hint">用户名派生只读密钥、口令派生控制密钥；只留口令按旧路径登录。</p>
     </div>
     <div class="modal-foot gate-foot">
       <button id="gate-later" type="button" class="btn hidden">稍后再说</button>

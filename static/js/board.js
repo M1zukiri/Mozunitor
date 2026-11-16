@@ -5,8 +5,9 @@ import {
   DATA, SEL, INFLIGHT, TIERS, TIER_ORDER, CARD_FIELDS,
   machineBlocks, tierItems, tierOf, tierStats, itemBad, itemByKey,
   pins, isPinned, pinKey, effectiveCard, collapseFor, mobileHideOptional, NARROW,
+  interfaceInvalid,
 } from './state.js';
-import { IS_LOOPBACK } from './api.js';
+import { IS_LOOPBACK, isReadOnly } from './api.js';
 
 const $ = (s) => document.querySelector(s);
 
@@ -73,21 +74,30 @@ function depRow(it) {
   return `<div class="deprow${(it.deps_broken || []).length ? ' broken' : ''}">${parts.join('')}</div>`;
 }
 
+/* 写操作禁用原因：只读会话 / interface 校验失败；空串表示可以点。 */
+function blockReason(it) {
+  if (isReadOnly()) return '只读会话：写操作已禁用';
+  if (interfaceInvalid(it)) return 'interface 校验失败：动作已禁用（见详情）';
+  return '';
+}
+
 function cardActions(it, node) {
   const remote = !!node;
   const key = remote ? `${node}:${it.id}` : it.id;
   const nAttr = remote ? ` data-node="${esc(node)}"` : '';
   const busy = INFLIGHT.has(key);
+  const why = blockReason(it);
+  const lock = busy || !!why;
   const actions = [];
   if (it.stoppable && !it.keepalive) {
     actions.push(`<button class="danger stop" data-stop="${esc(it.id)}" data-name="${esc(it.name)}"${nAttr}`
-      + (busy ? ' disabled' : '')
-      + ` title="停掉该服务以释放内存；之后可用「重启」拉回">${busy ? '等待响应…' : '终止'}</button>`);
+      + (lock ? ' disabled' : '')
+      + ` title="${esc(why || '停掉该服务以释放内存；之后可用「重启」拉回')}">${busy ? '等待响应…' : '终止'}</button>`);
   }
   if (it.restart_kind && it.restart_kind !== 'none') {
     actions.push(`<button class="danger" data-restart="${esc(it.id)}" data-name="${esc(it.name)}"${nAttr}`
-      + (busy ? ' disabled' : '')
-      + `>${busy ? '等待响应…' : '重启'}</button>`);
+      + (lock ? ' disabled' : '')
+      + ` title="${esc(why || '按服务声明的启动链重启')}">${busy ? '等待响应…' : '重启'}</button>`);
   }
   return actions.join('');
 }
@@ -138,6 +148,8 @@ export function renderTile(it, node, opt) {
   const up = it.status === 'up';
   const busy = INFLIGHT.has(node ? `${node}:${it.id}` : it.id);
   const cat = serviceIcon(it);
+  const why = blockReason(it);
+  const lock = busy || !!why;
   const acts = [pinButton(node, it.id)];
   if (up && it.access && it.access.url) {
     acts.push(`<button data-open="${esc(it.access.url)}">打开</button>`);
@@ -145,9 +157,11 @@ export function renderTile(it, node, opt) {
   if (busy) {
     acts.push('<button disabled>等待响应…</button>');
   } else if (!up) {
-    acts.push(`<button data-launch="${esc(it.id)}" data-name="${esc(it.name)}">启动</button>`);
+    acts.push(`<button data-launch="${esc(it.id)}" data-name="${esc(it.name)}"`
+      + (lock ? ` disabled title="${esc(why)}"` : '') + '>启动</button>');
   } else if (it.stoppable && !it.keepalive) {
-    acts.push(`<button class="danger stop" data-stop="${esc(it.id)}" data-name="${esc(it.name)}">停止</button>`);
+    acts.push(`<button class="danger stop" data-stop="${esc(it.id)}" data-name="${esc(it.name)}"`
+      + (lock ? ` disabled title="${esc(why)}"` : '') + '>停止</button>');
   } else {
     acts.push('<button disabled title="关闭请直接关它的窗口">运行中</button>');
   }

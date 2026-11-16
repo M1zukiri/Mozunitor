@@ -24,12 +24,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from mozunitor import tls as mtls  # noqa: E402
+from mozunitor.mesh import discovery as discovery_mod  # noqa: E402
 from mozunitor.net import listeners  # noqa: E402
 from mozunitor.security import (audit, authz, csrf, identity, pairing,
                                 passwords, ratelimit, sessions)  # noqa: E402
+from mozunitor.security import account as account_mod  # noqa: E402
+from mozunitor.security import mesh as mesh_mod  # noqa: E402
 from mozunitor.security import nodes as peer_nodes  # noqa: E402
 from mozunitor.security import tickets as ticket_mod  # noqa: E402
 from mozunitor.security import state as security_state  # noqa: E402
+from mozunitor.services import contract as contract_mod  # noqa: E402
 
 
 def _hdr(**kw) -> dict:
@@ -571,6 +575,191 @@ class NodeTests(unittest.TestCase):
             check("节点：吊销后 401", r.status == 401, str(r.status))
 
 
+class AccountTests(unittest.TestCase):
+    def test_create_login_and_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = account_mod.AccountStore(Path(tmp))
+            check("账号：初始不存在", not store.exists())
+            with self.assertRaises(ValueError):
+                store.create("short", "password123")
+            with self.assertRaises(ValueError):
+                store.create("meshuser01", "short")
+            acc = store.create("meshuser01", "password123")
+            check("账号：read/control 密钥为 32B",
+                  len(acc.read_key) == 32 and len(acc.control_key) == 32)
+            check("账号：三种登录结果",
+                  store.verify_login("meshuser01", "password123") == "write"
+                  and store.verify_login("meshuser01", "") == "read"
+                  and store.verify_login("meshuser01", "wrongpass") is None)
+            check("账号：错用户名被拒",
+                  store.verify_login("otheruser01", "password123") is None)
+            raw = (Path(tmp) / "account.json").read_text(encoding="utf-8")
+            check("账号：文件不含明文用户名/口令",
+                  "meshuser01" not in raw and "password123" not in raw)
+            pub = store.public()
+            check("账号：public 不含密钥",
+                  pub.get("exists") and "read_key" not in pub
+                  and "control_key" not in pub and "login" not in pub)
+
+    def test_challenge_proofs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = account_mod.AccountStore(Path(tmp))
+            store.create("meshuser01", "password123")
+            nonce, cid, cfp, sid = "n-1", "node-b", "F" * 64, "node-a"
+            read_p = store.proof("read", nonce, cid, cfp, sid)
+            ctrl_p = store.proof("control", nonce, cid, cfp, sid)
+            check("证明：读证明可复算",
+                  store.match_read(read_p, nonce=nonce, client_id=cid,
+                                   client_fp=cfp, server_id=sid))
+            check("证明：读证明不能冒充控制",
+                  not store.match_control(read_p, nonce=nonce, client_id=cid,
+                                          client_fp=cfp, server_id=sid))
+            check("证明：控制证明不能冒充读",
+                  not store.match_read(ctrl_p, nonce=nonce, client_id=cid,
+                                       client_fp=cfp, server_id=sid))
+            check("证明：改 nonce 失败",
+                  not store.match_read(read_p, nonce="n-2", client_id=cid,
+                                       client_fp=cfp, server_id=sid))
+            sp = store.server_proof(nonce=nonce, client_id=cid, client_fp=cfp,
+                                    server_id=sid)
+            check("证明：服务端证明非空", len(sp) == 64)
+
+
+class MeshStoreTests(unittest.TestCase):
+    def test_sessions_and_challenges(self):
+        sessions = mesh_mod.SessionStore(ttl_s=600)
+        token = sessions.issue("node-b", "write")
+        rec = sessions.verify(token)
+        check("mesh 会话：前缀与内容",
+              token.startswith("mozm_") and rec["peer_id"] == "node-b"
+              and rec["scope"] == "write")
+        sessions.revoke(token)
+        check("mesh 会话：吊销后失效", sessions.verify(token) is None)
+        check("mesh 会话：伪造拒绝", sessions.verify("mozm_fake") is None)
+        short = mesh_mod.SessionStore(ttl_s=0.05)
+        tok = short.issue("node-b", "read")
+        time.sleep(0.08)
+        check("mesh 会话：过期失效", short.verify(tok) is None)
+
+        challenges = mesh_mod.ChallengeStore(ttl_s=30)
+        nonce, expires = challenges.issue()
+        check("挑战：签发", bool(nonce) and expires > time.time())
+        check("挑战：一次性", challenges.consume(nonce) and not challenges.consume(nonce))
+
+    def test_peer_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            peers = mesh_mod.PeerStore(Path(tmp))
+            peers.upsert(id="node-b", name="B", url="https://127.0.0.1:8443",
+                         scope="write", source="manual")
+            check("节点记录：upsert/get",
+                  (peers.get("node-b") or {}).id == "node-b")
+            check("节点记录：首次指纹视为 TOFU",
+                  peers.fingerprint_ok("node-b", "ABCD"))
+            peers.upsert(id="node-b", fingerprint="ABCD")
+            check("节点记录：指纹大小写不敏感",
+                  peers.fingerprint_ok("node-b", "abcd"))
+            check("节点记录：指纹变化拒绝",
+                  not peers.fingerprint_ok("node-b", "FFFF"))
+            with self.assertRaises(ValueError):
+                peers.upsert(name="缺 id")
+            check("节点记录：forget", peers.forget("node-b") and peers.list() == [])
+
+
+class ContractTests(unittest.TestCase):
+    def _valid(self) -> dict:
+        return {
+            "id": "ollama", "name": "Ollama", "group": "local",
+            "interface": {
+                "version": 1,
+                "lifecycle": {
+                    "status": {"probe": {"kind": "http",
+                                         "url": "http://127.0.0.1:11434/api/tags",
+                                         "ok": [200]}},
+                    "start": {"unsupported": "由用户手工启动"},
+                    "restart": {"unsupported": "由用户手工启动"},
+                    "stop": {"unsupported": "由用户手工停止"},
+                },
+                "mesh": {"expose": True, "target": "127.0.0.1:11434",
+                         "port": 11434, "protocol": "tcp"},
+                "advanced": {"panels": [], "settings": [], "actions": []},
+            },
+        }
+
+    def test_validation(self):
+        ok = self._valid()
+        check("契约：合法 interface 通过", contract_mod.validate_service(ok) == [])
+        broken = json.loads(json.dumps(ok))
+        del broken["interface"]["lifecycle"]["stop"]
+        check("契约：缺类报错",
+              any("stop" in e for e in contract_mod.validate_service(broken)))
+        blank = json.loads(json.dumps(ok))
+        blank["interface"]["lifecycle"]["start"]["unsupported"] = ""
+        check("契约：空 unsupported 报错",
+              any("unsupported" in e for e in contract_mod.validate_service(blank)))
+        bad_target = json.loads(json.dumps(ok))
+        bad_target["interface"]["mesh"]["target"] = "10.0.0.5:11434"
+        check("契约：非回环 target 报错",
+              any("target" in e for e in contract_mod.validate_service(bad_target)))
+
+    def test_normalize_and_catalog(self):
+        legacy = {"id": "l", "name": "L", "group": "local",
+                  "probe": {"kind": "tcp", "host": "127.0.0.1", "port": 1},
+                  "restart": {"kind": "none"}}
+        view = contract_mod.normalize(legacy)
+        check("契约：legacy 标记与回落",
+              contract_mod.is_legacy(legacy) and view["probe"]["port"] == 1)
+        catalog = contract_mod.mesh_catalog({"services": [self._valid()]})
+        check("契约：expose 服务进目录",
+              len(catalog) == 1 and catalog[0]["port"] == 11434, str(catalog))
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_announce_parse(self):
+        opts = discovery_mod.DiscoveryOptions(
+            node_id="node-a", node_name="A", version="Mozunitor/1.2.0",
+            port=8443, tls_fp="A" * 64)
+        raw = discovery_mod.build_announce(opts)
+        parsed = discovery_mod.parse_announce(raw, "192.168.1.9")
+        check("发现：公告往返",
+              parsed and parsed["id"] == "node-a" and parsed["port"] == 8443
+              and parsed["tls_fp"] == "A" * 64)
+        check("发现：公网来源拒绝",
+              discovery_mod.parse_announce(raw, "8.8.8.8") is None)
+        check("发现：坏 JSON 拒绝",
+              discovery_mod.parse_announce(b"{not json", "192.168.1.9") is None)
+        check("发现：超大报文拒绝",
+              discovery_mod.parse_announce(b"x" * 4096, "192.168.1.9") is None)
+        check("发现：非 RFC1918 判定",
+              discovery_mod.is_rfc1918_or_cgnat("10.0.0.2")
+              and discovery_mod.is_rfc1918_or_cgnat("100.64.0.7")
+              and not discovery_mod.is_rfc1918_or_cgnat("8.8.8.8"))
+
+    def test_manual_candidate(self):
+        opts = discovery_mod.DiscoveryOptions(
+            node_id="node-a", node_name="A", version="Mozunitor/1.2.0",
+            port=8443, tls_fp="B" * 64)
+        disc = discovery_mod.Discovery(opts)
+        cand = disc.add_manual("192.168.1.50", 8443)
+        check("发现：手动候选入表", bool(cand) and len(disc.snapshot()) == 1)
+        check("发现：非法手动候选拒绝", disc.add_manual("8.8.8.8", 8443) is None)
+
+
+class AccountStateTests(unittest.TestCase):
+    def test_state_login_tiers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = security_state.SecurityState(Path(tmp), port=8098)
+            st.complete_setup("password123", username="meshuser01")
+            check("状态：首启创建账号", st.account.exists())
+            session, _ = st.login("password123", username="meshuser01")
+            check("状态：用户名+口令=管理会话", session.scope == "admin")
+            session2, _ = st.login("", username="meshuser01")
+            check("状态：仅用户名=只读会话", session2.scope == "read")
+            with self.assertRaises(security_state.AuthError):
+                st.login("wrongpass", username="meshuser01")
+            legacy, _ = st.login("password123")
+            check("状态：旧路径只给口令=管理会话", legacy.scope == "admin")
+
+
 class TicketTests(unittest.TestCase):
     def test_ticket_lifecycle(self):
         now = [1000.0]
@@ -600,7 +789,7 @@ class TicketTests(unittest.TestCase):
 
 
 def main() -> int:
-    print("=== security core selftest (1.1.6 check) ===")
+    print("=== security core selftest (1.2.0 check) ===")
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=0).run(suite)

@@ -2,7 +2,7 @@
 // 全局事件委托也在这里，模块之间不互相挂监听。
 import { esc, fmtMs, fmtDur } from './js/format.js';
 import {
-  authFetch, IS_LOOPBACK, bootstrap, login as apiLogin, completeSetup,
+  authFetch, IS_LOOPBACK, bootstrap, login as apiLogin, completeSetup, isReadOnly,
 } from './js/api.js';
 import {
   askConfirm, bindConfirm, confirmOpen, settleConfirm,
@@ -30,6 +30,7 @@ import {
 import {
   doStop, doRestart, doLaunch, runOp, openExternal,
 } from './js/actions.js';
+import { bindMeshEvents } from './js/mesh.js';
 
 const $ = (s) => document.querySelector(s);
 const coreIssues = (d) => localItems(d).filter((it) => tierOf(it) === 'core' && itemBad(it));
@@ -55,6 +56,13 @@ function renderStatus(d) {
   setStat('#stat-peers', `对端 ${online}/${peers.length}`, peers.length && online < peers.length ? 'bad' : 'muted');
   const stamp = $('#stamp');
   if (stamp) stamp.textContent = ((d && d.server_time) || '').slice(11, 19) || '—';
+  // 只读会话（用户名对、口令留空）：顶栏挂一枚常驻标记，写按钮同步置灰。
+  const scopeEl = $('#stat-scope');
+  if (scopeEl) {
+    const ro = isReadOnly();
+    scopeEl.classList.toggle('hidden', !ro);
+    scopeEl.title = ro ? '只读会话：写操作已禁用，用用户名 + 口令重新登录可恢复' : '';
+  }
   const bar = $('#statusbar');
   if (bar) bar.classList.toggle('offline', OFFLINE);
 }
@@ -114,6 +122,10 @@ function renderWarnings(d) {
   const box = $('#warnings');
   if (!box) return;
   const rows = [];
+  if (isReadOnly()) {
+    rows.push(['warn', 'READ_ONLY', '只读会话',
+      '重启 / 终止 / 写参数 / 设置提交已禁用；用用户名 + 口令重新登录可恢复。']);
+  }
   if (OFFLINE) {
     rows.push(['bad', 'BACKEND_DOWN', '后端不可达',
       '页面保留最后一次成功快照，判据可能已过期；控制按钮当前会失败。']);
@@ -248,6 +260,16 @@ async function poll() {
 /* ------------------------------------------------------------------ 登录 / 初始化 */
 
 let NEEDS_SETUP = false;
+/* 节点账号是否已创建。后端 /api/setup/status 的 account 是 public() 对象
+   （含 exists），登录响应同理；也接受布尔值。null = 未知（状态没取到）。
+   1.1 升级后的实例没有账号：此时只有管理员口令能登录，门禁文案要如实说明。 */
+let HAS_ACCOUNT = null;
+
+function accountFlag(v) {
+  if (typeof v === 'boolean') return v;
+  if (v && typeof v === 'object') return !!v.exists;
+  return null;
+}
 
 function gateError(msg) {
   const el = $('#gate-err');
@@ -258,14 +280,16 @@ function showSetupGate() {
   NEEDS_SETUP = true;
   setSetup(true);
   $('#gate-title').textContent = '首次初始化';
-  $('#gate-desc').textContent = '设置管理员口令（至少 8 位）。';
+  $('#gate-desc').textContent = '创建节点账号：用户名与口令都至少 8 位。';
+  $('#gate-user').value = '';
+  $('#gate-user').placeholder = '用户名（至少 8 位，不含空白）';
   $('#gate-pass').value = '';
-  $('#gate-pass').placeholder = '管理员口令（至少 8 位）';
+  $('#gate-pass').placeholder = '口令（至少 8 位）';
   $('#gate-pass2').value = '';
   $('#gate-pass2-field').classList.remove('hidden');
   $('#gate-go').textContent = '初始化';
   $('#gate-later').classList.add('hidden');
-  $('#gate-hint').textContent = '口令只以 scrypt 派生值落盘；初始化后自动登录。';
+  $('#gate-hint').textContent = '口令只以 scrypt 派生值落盘；用户名派生只读密钥，初始化后自动登录。';
   showGate();
 }
 
@@ -273,42 +297,73 @@ function showLoginGate(msg) {
   NEEDS_SETUP = false;
   setSetup(false);
   $('#gate-title').textContent = '需要登录';
-  $('#gate-desc').textContent = '输入管理员口令。1.1.0 起回环访问同样需要登录。';
+  if (HAS_ACCOUNT === false) {
+    $('#gate-desc').textContent = '还没有节点账号：先用管理员口令登录，再在设置页「账号与节点」创建账号。';
+    $('#gate-user').placeholder = '用户名（未创建账号时留空）';
+    $('#gate-hint').textContent = '创建账号后可用「用户名」只读进入；口令始终是完整控制凭据。';
+  } else {
+    $('#gate-desc').textContent = '输入用户名与口令；只填用户名、口令留空可只读进入。';
+    $('#gate-user').placeholder = '用户名（口令留空=只读进入）';
+    $('#gate-hint').textContent = '只读会话下写操作禁用；完整控制需要用户名 + 口令。';
+  }
   $('#gate-pass2-field').classList.add('hidden');
   $('#gate-pass2').value = '';
-  $('#gate-pass').placeholder = '管理员口令';
+  $('#gate-pass').placeholder = '口令（留空=只读进入）';
   $('#gate-go').textContent = '登录';
   $('#gate-later').classList.add('hidden');
-  $('#gate-hint').textContent = '登录后 Cookie 保持 30 天；在设置页可注销当前会话。';
   gateMsg(msg || '');
   showGate();
+  syncGateButton();
+}
+
+/* 登录态按钮文案：口令为空且填了用户名时是「只读进入」，否则「登录」。 */
+function syncGateButton() {
+  const go = $('#gate-go');
+  if (!go || NEEDS_SETUP) return;
+  const user = ($('#gate-user').value || '').trim();
+  const pass = $('#gate-pass').value || '';
+  go.textContent = (HAS_ACCOUNT !== false && !pass && user) ? '只读进入' : '登录';
 }
 
 async function submitGate() {
+  const user = ($('#gate-user').value || '').trim();
   const pass = $('#gate-pass').value || '';
   gateError('');
   if (NEEDS_SETUP) {
-    if (!pass) return gateError('请设置管理员口令');
+    if (user.length < 8) return gateError('用户名至少 8 位');
+    if (/\s/.test(user)) return gateError('用户名不能含空白字符');
+    if (pass.length < 8) return gateError('口令至少 8 位');
     if (pass !== ($('#gate-pass2').value || '')) return gateError('两次输入的口令不一致');
-    const r = await completeSetup(pass);
+    const r = await completeSetup(user, pass);
     if (!r.ok) return gateError(r.error);
     NEEDS_SETUP = false;
+    HAS_ACCOUNT = true;
     setSetup(false);
     hideGate();
     poll();
     return;
   }
-  if (!pass) return gateError('请输入口令');
-  const r = await apiLogin(pass);
+  if (!user && !pass) return gateError('请输入用户名；口令留空则只读进入');
+  if (HAS_ACCOUNT === false && user && !pass) {
+    return gateError('还没有节点账号：先用管理员口令登录，再在设置页创建账号');
+  }
+  const r = await apiLogin(user, pass);
   if (!r.ok) return gateError(r.error);
+  if (r.session) {
+    const flag = accountFlag(r.session.account);
+    if (flag !== null) HAS_ACCOUNT = flag;
+  }
   $('#gate-pass').value = '';
   hideGate();
+  if (r.session && r.session.scope === 'read') toast('已进入只读会话', 'ok');
   poll();
 }
 
 async function initAuth() {
   try {
     const boot = await bootstrap();
+    const flag = accountFlag(boot && boot.status ? boot.status.account : null);
+    if (flag !== null) HAS_ACCOUNT = flag;
     if (boot.needsSetup) { showSetupGate(boot.launch); return; }
     if (boot.session) { hideGate(); poll(); return; }
     showLoginGate('登录后即可查看面板');
@@ -508,6 +563,7 @@ function bindEvents() {
       e.preventDefault();
       submitGate();
     });
+    form.addEventListener('input', syncGateButton);
     const later = $('#gate-later');
     if (later) later.addEventListener('click', () => { setSetup(false); hideGate(); });
   }
@@ -523,8 +579,15 @@ function bindEvents() {
 /* 设置页被偏好变更触发重绘。 */
 function renderSettingsPage() { renderSettings(); }
 
+/* 节点/账号写操作成功后：先拉一轮状态，再把设置页按新快照重绘（否则要等 3 秒轮询）。 */
+async function refreshAfterMesh() {
+  await poll();
+  if (settingsOpen()) renderSettingsPage();
+}
+
 bindConfirm();
 bindEvents();
+bindMeshEvents(refreshAfterMesh);
 setInterval(tickCountdowns, 1000);
 initAuth();
 setInterval(poll, POLL_MS);

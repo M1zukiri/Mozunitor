@@ -34,9 +34,14 @@ from mozunitor.net.listeners import (NetworkConfig, NetworkConfigError, NetworkS
                                      default_bind, ensure_allowed, ip_in_cidrs,
                                      network_category, parse_cidrs, serve_in_thread)
 from mozunitor.net.listeners import stop as stop_network_server
+from mozunitor.mesh import client as mesh_client
+from mozunitor.mesh import tunnel as mesh_tunnel
+from mozunitor.mesh.discovery import Discovery, DiscoveryOptions
+from mozunitor.security import mesh as meshsec
 from mozunitor.security import nodes as peer_nodes
 from mozunitor.security.state import AuthError as SecurityAuthError
 from mozunitor.security.state import SecurityState
+from mozunitor.services import contract
 from pathlib import Path
 
 # 便携版（PyInstaller）里代码与静态资源在临时解包目录，可写状态要落在 exe 旁边。
@@ -68,6 +73,44 @@ INTERVALS = CFG["intervals"]
 # 标了 ondemand 的组是「按需拉起」的自建项目：不在线是常态，不参与顶栏的在线统计。
 # 判据取自配置而不是组名，改名或再开一个按需组都不必动后端。
 ONDEMAND_GROUPS = {g["id"] for g in GROUP_DEFS if g.get("ondemand")}
+
+# ---------------------------------------------------------------- 1.2 mesh 配置
+MESH_CFG = CFG.get("mesh") if isinstance(CFG.get("mesh"), dict) else {}
+MESH_ENABLED = bool(MESH_CFG.get("enabled", True))
+MESH_DISCOVERY_CFG = MESH_CFG.get("discovery") if isinstance(MESH_CFG.get("discovery"), dict) else {}
+MESH_DISCOVERY_ON = bool(MESH_DISCOVERY_CFG.get("enabled", True))
+MESH_DISCOVERY_PORT = int(MESH_DISCOVERY_CFG.get("port") or 38090)
+MESH_DISCOVERY_EVERY_S = float(MESH_DISCOVERY_CFG.get("interval_s") or 10.0)
+MESH_TUNNEL_CFG = MESH_CFG.get("tunnels") if isinstance(MESH_CFG.get("tunnels"), dict) else {}
+MESH_TUNNEL_BIND = str(MESH_TUNNEL_CFG.get("bind") or "127.0.0.1")
+MESH_TUNNEL_MAX = int(MESH_TUNNEL_CFG.get("max_ports") or 128)
+
+# 服务接入契约：interface 声明规范化为既有 probe/restart/stop 视图；
+# 校验错误按服务 id 留存，build_view 与面板诊断读它，不静默吞掉。
+SERVICE_INTERFACE_DECLARED: dict[str, bool] = {}
+SERVICE_CONTRACT_ERRORS: dict[str, list[str]] = {}
+for _svc in SERVICES:
+    SERVICE_INTERFACE_DECLARED[_svc["id"]] = contract.interface_of(_svc) is not None
+    SERVICE_CONTRACT_ERRORS[_svc["id"]] = contract.validate_service(_svc)
+    _view = contract.normalize(_svc)
+    for _key in ("probe", "restart", "stop", "settings", "ops"):
+        if _view.get(_key) is not None:
+            _svc[_key] = _view[_key]
+    # interface.advanced 的 panels/actions 登记成既有 ops，前端复用同一套渲染与表单。
+    for _panel in contract.advanced_panels(_svc):
+        if isinstance(_panel, dict) and _panel.get("id"):
+            _svc.setdefault("ops", []).append({
+                "id": str(_panel["id"]), "kind": "panel",
+                "title": str(_panel.get("title") or _panel["id"]),
+                "level": str(_panel.get("level") or "read"), "source": _panel})
+    for _act in contract.advanced_actions(_svc):
+        if isinstance(_act, dict) and _act.get("id"):
+            _svc.setdefault("ops", []).append({
+                "id": str(_act["id"]), "kind": "action",
+                "title": str(_act.get("title") or _act["id"]),
+                "level": str(_act.get("level") or "write"),
+                "fields": _act.get("fields") or [],
+                "adapter": _act.get("adapter")})
 
 # 监控分级：每个服务在 services.json 里显式声明 tier。旧配置没有这个字段时按分组推导
 # （infra -> core，local/remote -> normal，按需组 -> optional），便于两端滚动升级。
@@ -189,6 +232,13 @@ else:
         NETWORK_CFG = NetworkConfig()
 NET_SERVER = None                     # 运行中的网络 listener（HTTPS）
 TLS_FINGERPRINT = ""                  # 自签证书指纹（网络入口未开启时为空）
+# 1.2 mesh 运行时：发现器、候选表、已认证节点、隧道管理器与端口映射。
+MESH_DISCOVERY = None
+MESH_CANDIDATES: dict[str, dict] = {}
+MESH_PEER_STATE: dict[str, dict] = {}
+MESH_TUNNELS = None
+MESH_PORTS_PATH: Path | None = None
+MESH_LOCK = threading.RLock()
 
 # 安全状态：管理员口令、会话、launch/local token、限流与审计。
 # 1.1.0 起 Handler 不再自己判“回环免鉴权”，一切经 SecurityState.authorize()。
@@ -202,7 +252,8 @@ SECURITY = SecurityState(
     login_max_failures=int(_SECURITY_CFG.get("login_max_failures", 5)),
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
-SERVER_VERSION = "Mozunitor/1.1.6"
+MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
+SERVER_VERSION = "Mozunitor/1.2.0"
 
 
 # 远端 Ollama 的模型状态：直接走 HTTP，不经 SSH。expires_at 是绝对时间戳、倒计时由前端算，
@@ -1388,6 +1439,12 @@ def build_view() -> dict:
             "warn": rst.get("warn"),
             "stoppable": bool(svc.get("stop")),
             "stop_warn": (svc.get("stop") or {}).get("warn"),
+            # 1.2 服务接入契约：未声明、校验失败都要在卡片/详情里看得见。
+            "interface": {
+                "declared": bool(SERVICE_INTERFACE_DECLARED.get(sid)),
+                "valid": not SERVICE_CONTRACT_ERRORS.get(sid),
+                "errors": list(SERVICE_CONTRACT_ERRORS.get(sid) or []),
+            },
         }
         if svc.get("keepalive"):
             ka = keepalive_state(sid)
@@ -1453,6 +1510,7 @@ def build_view() -> dict:
         "ui": ui_config(),
         "tiers": list(TIER_ORDER),
         "relay": relay_status(),
+        "mesh": mesh_snapshot(),
         "remote_meta": {"online": remote_online, "at": remote_at, "error": remote_error,
                         "task": task, "models": models,
                         "cmd_names": STATE.remote.get("cmd_names", ""),
@@ -3081,29 +3139,139 @@ def _coerce_setting(decl: dict, raw):
     return val
 
 
+def _adapter_spec(decl: dict) -> dict:
+    raw = decl.get("adapter")
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw:
+        return {"kind": raw}
+    return {}
+
+
+def _settings_path(raw) -> Path:
+    path = Path(str(raw or ""))
+    return path if path.is_absolute() else (ROOT / path)
+
+
+def _json_path_get(doc, key):
+    if not key:
+        return doc
+    cur = doc
+    for part in str(key).split("."):
+        if isinstance(cur, list):
+            cur = cur[int(part)]
+        elif isinstance(cur, dict):
+            cur = cur.get(part)
+        else:
+            return None
+    return cur
+
+
+def _json_path_set(doc: dict, key, value):
+    parts = [p for p in str(key or "").split(".") if p]
+    if not parts:
+        raise ValueError("缺少 key")
+    cur = doc
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+    return doc
+
+
+def _fill_template(tpl, values: dict):
+    if isinstance(tpl, dict):
+        return {k: _fill_template(v, values) for k, v in tpl.items()}
+    if isinstance(tpl, list):
+        return [_fill_template(v, values) for v in tpl]
+    if isinstance(tpl, str):
+        out = tpl
+        for key, value in values.items():
+            out = out.replace("{" + str(key) + "}", str(value))
+        return out
+    return tpl
+
+
+def _read_declarative_setting(decl: dict):
+    spec = _adapter_spec(decl)
+    kind = str(spec.get("kind") or "")
+    if kind == "json_file":
+        doc = json.loads(_settings_path(spec.get("path")).read_text(encoding="utf-8"))
+        return _json_path_get(doc, spec.get("key"))
+    if kind == "http_json":
+        url = str(spec.get("get") or spec.get("url") or "")
+        if not url:
+            raise ValueError("http_json 缺少 get/url")
+        return _json_path_get(_http_json(url, None, timeout=8.0), spec.get("key"))
+    if kind == "script":
+        return None
+    raise ValueError(f"未知适配器 {kind!r}")
+
+
+def _write_declarative_setting(svc: dict, decl: dict, value) -> tuple[dict, list[str]]:
+    spec = _adapter_spec(decl)
+    kind = str(spec.get("kind") or "")
+    if kind == "json_file":
+        path = _settings_path(spec.get("path"))
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                doc = {}
+        except (OSError, json.JSONDecodeError):
+            doc = {}
+        _json_path_set(doc, spec.get("key"), value)
+        _atomic_json(path, doc)
+        return {decl["id"]: value}, [f"已写入 {path.name}"]
+    if kind == "http_json":
+        url = str(spec.get("set") or spec.get("url") or "")
+        if not url:
+            raise ValueError("http_json 缺少 set/url")
+        body = _fill_template(spec.get("body") or {str(decl["id"]): "{value}"},
+                              {str(decl["id"]): value, "value": value})
+        out = _http_json(url, body, timeout=10.0)
+        return {decl["id"]: value}, [f"已提交 {url}（{str(out)[:80]}）"]
+    if kind == "script":
+        op = {"id": str(decl["id"]), "script": spec.get("path"),
+              "format": spec.get("format") or "text",
+              "timeout": spec.get("timeout") or 30}
+        result = run_script_op(svc, op, {str(decl["id"]): value})
+        if not result.get("ok", True):
+            raise ValueError(str(result.get("error") or "脚本执行失败"))
+        return {decl["id"]: value}, ["由脚本写入"]
+    raise ValueError(f"未知适配器 {kind!r}")
+
+
 def service_settings_view(svc: dict) -> dict:
     decls = svc.get("settings") or []
     groups: dict[str, list] = {}
     for decl in decls:
-        groups.setdefault(str(decl.get("adapter") or ""), []).append(decl)
+        kind = str(_adapter_spec(decl).get("kind") or "")
+        if kind in SETTINGS_ADAPTERS:
+            groups.setdefault(kind, []).append(decl)
     values, errors, meta = {}, {}, {}
-    for name in groups:
-        adapter = SETTINGS_ADAPTERS.get(name)
-        if not adapter:
-            for decl in groups[name]:
-                errors[decl["id"]] = f"未知适配器 {name!r}"
-            continue
+    for name, subset in groups.items():
         try:
-            out = adapter(svc, None)
+            out = SETTINGS_ADAPTERS[name](svc, None)
         except Exception as e:                                # noqa: BLE001
             out = {"error": f"{type(e).__name__}: {e}"}
         if out.get("error"):
-            for decl in groups[name]:
+            for decl in subset:
                 errors[decl["id"]] = out["error"]
             continue
         values.update(out.get("values") or {})
         if out.get("wired") is not None:
             meta[name] = {"wired": out["wired"]}
+    for decl in decls:
+        kind = str(_adapter_spec(decl).get("kind") or "")
+        if kind in SETTINGS_ADAPTERS:
+            continue
+        try:
+            values[decl["id"]] = _read_declarative_setting(decl)
+        except Exception as e:                                # noqa: BLE001
+            errors[decl["id"]] = f"{type(e).__name__}: {e}"
     fields = []
     for decl in decls:
         row = {k: decl.get(k) for k in
@@ -3125,19 +3293,24 @@ def service_settings_write(svc: dict, values: dict, via: str) -> dict:
     unknown = [k for k in values if k not in decls]
     if unknown:
         raise ValueError(f"未声明的参数：{', '.join(unknown)}")
-    by_adapter: dict[str, dict] = {}
+    builtin: dict[str, dict] = {}
+    applied, notes, errors = {}, [], []
     for key, raw in values.items():
         decl = decls[key]
-        by_adapter.setdefault(str(decl.get("adapter") or ""), {})[key] = \
-            _coerce_setting(decl, raw)
-    applied, notes, errors = {}, [], []
-    for name, subset in by_adapter.items():
-        adapter = SETTINGS_ADAPTERS.get(name)
-        if not adapter:
-            errors.append(f"未知适配器 {name!r}")
+        val = _coerce_setting(decl, raw)
+        kind = str(_adapter_spec(decl).get("kind") or "")
+        if kind in SETTINGS_ADAPTERS:
+            builtin.setdefault(kind, {})[key] = val
             continue
         try:
-            out = adapter(svc, subset)
+            got, got_notes = _write_declarative_setting(svc, decl, val)
+            applied.update(got)
+            notes.extend(got_notes)
+        except Exception as e:                                # noqa: BLE001
+            errors.append(f"{key}: {type(e).__name__}: {e}")
+    for name, subset in builtin.items():
+        try:
+            out = SETTINGS_ADAPTERS[name](svc, subset)
         except Exception as e:                                # noqa: BLE001
             errors.append(f"{type(e).__name__}: {e}")
             continue
@@ -3158,6 +3331,199 @@ def forward_get(peer: dict, path: str) -> tuple[int, dict]:
     """GET 转发（服务参数读取）。与 forward_action 同一套节点 token。"""
     status, reply, _fp = _peer_call(peer, "GET", path)
     return status, reply
+
+
+# ---------------------------------------------------------------- 1.2 mesh
+#
+# 节点发现 + 账号挑战认证 + 「对端服务 → 本机 127.0.0.1 端口」隧道。
+# 服务端接口在 Handler；这里放状态聚合、发起方认证、隧道管理器与后台巡检。
+MESH_TOKENS: dict[str, dict] = {}
+
+
+def mesh_account_ready() -> bool:
+    return bool(MESH_ENABLED and SECURITY.account.exists())
+
+
+def mesh_catalog_public() -> list[dict]:
+    """对端可见的服务目录：仅 expose=true，附带本机当前状态。"""
+    out = []
+    for item in contract.mesh_catalog(CFG):
+        sid = str(item.get("id") or "")
+        probe = STATE.probes.get(sid) or {}
+        out.append({**item, "status": probe.get("status", "unknown")})
+    return out
+
+
+def _mesh_peer_view() -> list[dict]:
+    rows = []
+    for rec in SECURITY.mesh_peers.list():
+        row = rec.public()
+        st = MESH_PEER_STATE.get(row["id"]) or {}
+        row.update({"online": bool(st.get("online")), "latency_ms": st.get("latency_ms"),
+                    "last_error": st.get("error")})
+        rows.append(row)
+    return rows
+
+
+def mesh_snapshot() -> dict:
+    if MESH_DISCOVERY is not None:
+        candidates = MESH_DISCOVERY.snapshot()
+    else:
+        with MESH_LOCK:
+            candidates = [dict(v) for v in MESH_CANDIDATES.values()]
+    return {
+        "enabled": bool(MESH_ENABLED and NETWORK_CFG.enabled and SECURITY.account.exists()),
+        "account": SECURITY.account.exists(),
+        "discovery": {"enabled": MESH_DISCOVERY is not None,
+                      "port": MESH_DISCOVERY_PORT, "candidates": candidates},
+        "peers": _mesh_peer_view(),
+        "tunnels": MESH_TUNNELS.status() if MESH_TUNNELS is not None else [],
+    }
+
+
+def _mesh_auth(peer: dict) -> dict:
+    """向对端证明身份；token 缓存到过期前 30 s。失败抛异常，由调用方标记离线。"""
+    pid = str(peer.get("id") or "")
+    now = time.time()
+    cached = MESH_TOKENS.get(pid)
+    if cached and float(cached.get("expires_at") or 0) > now + 30:
+        return cached
+    if not SECURITY.account.exists():
+        raise RuntimeError("本机未创建节点账号")
+    url = str(peer.get("url") or "")
+    if not url:
+        raise RuntimeError("节点缺少地址")
+    fp = str(peer.get("fingerprint") or "")
+    res = mesh_client.authenticate(
+        url, node_id=NODE_ID, node_name=NODE_NAME, account=SECURITY.account,
+        client_fp=SECURITY.identity.fingerprint(), expected_fp=fp,
+        want_control=True)
+    info = {"token": str(res.get("token") or ""),
+            "scope": str(res.get("scope") or "read"),
+            "fp": str(res.get("tls_fp") or fp), "expires_at": now + 540.0}
+    MESH_TOKENS[pid] = info
+    try:
+        SECURITY.mesh_peers.upsert(id=pid, name=str(peer.get("name") or pid), url=url,
+                                   fingerprint=info["fp"], scope=info["scope"],
+                                   source=str(peer.get("source") or "manual"))
+    except (TypeError, ValueError):
+        pass
+    return info
+
+
+def _mesh_catalog(peer: dict, info: dict) -> list[dict]:
+    """拉对端 exposed 目录；401/403 时丢掉缓存重认证一次。"""
+    pid = str(peer.get("id") or "")
+    url = str(peer.get("url") or "")
+    t0 = time.time()
+    try:
+        items = mesh_client.services(url, info["token"], expected_fp=info.get("fp") or "")
+    except mesh_client.MeshError as exc:
+        if exc.status in (401, 403):
+            MESH_TOKENS.pop(pid, None)
+            info = _mesh_auth(peer)
+            items = mesh_client.services(url, info["token"],
+                                         expected_fp=info.get("fp") or "")
+        else:
+            raise
+    with MESH_LOCK:
+        MESH_PEER_STATE[pid] = {"online": True, "at": time.time(),
+                                "latency_ms": round((time.time() - t0) * 1000, 1),
+                                "error": None}
+    return items
+
+
+def _mesh_peers_for_manager() -> list[dict]:
+    rows = _mesh_peer_view()
+    for row in rows:
+        row["online"] = bool(row.get("online", True))
+    return rows
+
+
+def mesh_reconcile_loop() -> None:
+    while True:
+        time.sleep(5.0)
+        try:
+            if MESH_TUNNELS is not None:
+                MESH_TUNNELS.reconcile()
+        except Exception as exc:                      # noqa: BLE001 —— 巡检不能死
+            print(f"[mesh] 隧道巡检异常：{type(exc).__name__}: {exc}")
+
+
+def mesh_start() -> None:
+    """账号 + 网络入口都就绪后启动发现与隧道；重复调用幂等。"""
+    global MESH_DISCOVERY, MESH_TUNNELS
+    if not (MESH_ENABLED and NETWORK_CFG.enabled and NETWORK_CFG.bind):
+        return
+    if not SECURITY.account.exists():
+        return
+    if MESH_DISCOVERY is None and MESH_DISCOVERY_ON:
+        opts = DiscoveryOptions(
+            node_id=NODE_ID, node_name=NODE_NAME, version=SERVER_VERSION,
+            port=int(NETWORK_CFG.port), tls_fp=TLS_FINGERPRINT,
+            bind_port=MESH_DISCOVERY_PORT, interval_s=MESH_DISCOVERY_EVERY_S,
+            allow_loopback=os.environ.get("MOZU_MESH_ALLOW_LOOPBACK") == "1")
+
+        def _on_candidate(cand: dict) -> None:
+            with MESH_LOCK:
+                MESH_CANDIDATES[str(cand.get("id") or "")] = dict(cand)
+
+        try:
+            MESH_DISCOVERY = Discovery(opts, on_candidate=_on_candidate,
+                                       tailscale_lister=tailscale_devices)
+            MESH_DISCOVERY.start()
+        except OSError as exc:
+            # 端口被占（多实例测试/同机双开）不能让整个 mesh 启动失败。
+            print(f"[mesh] 发现广播启动失败：{exc}")
+            MESH_DISCOVERY = None
+    if MESH_TUNNELS is None:
+        MESH_TUNNELS = mesh_tunnel.TunnelManager(
+            bind=MESH_TUNNEL_BIND,
+            allocator=mesh_tunnel.PortAllocator(MESH_PORTS_PATH),
+            get_peers=_mesh_peers_for_manager,
+            auth=_mesh_auth, catalog=_mesh_catalog, max_ports=MESH_TUNNEL_MAX)
+        threading.Thread(target=mesh_reconcile_loop, daemon=True,
+                         name="mesh-reconcile").start()
+
+
+def mesh_stop() -> None:
+    global MESH_DISCOVERY, MESH_TUNNELS
+    if MESH_DISCOVERY is not None:
+        try:
+            MESH_DISCOVERY.stop()
+        except Exception:                             # noqa: BLE001
+            pass
+        MESH_DISCOVERY = None
+    if MESH_TUNNELS is not None:
+        try:
+            MESH_TUNNELS.stop_all()
+        except Exception:                             # noqa: BLE001
+            pass
+        MESH_TUNNELS = None
+
+
+def mesh_restart() -> None:
+    mesh_stop()
+    mesh_start()
+
+
+def _mesh_forward(peer_id: str, path: str, payload: dict) -> tuple[int, dict] | None:
+    """把一次控制动作转发给 mesh 节点；未配对/未认证返回 None 由调用方 404。"""
+    rec = SECURITY.mesh_peers.get(peer_id)
+    if rec is None:
+        return None
+    try:
+        info = _mesh_auth({"id": rec.id, "name": rec.name, "url": rec.url,
+                           "fingerprint": rec.fingerprint, "source": rec.source})
+        status, reply, _fp = mesh_client.call(
+            rec.url, path, token=info["token"], method="POST", body=payload,
+            expected_fp=info["fp"])
+        return status, reply
+    except mesh_client.MeshError as exc:
+        status = exc.status if exc.status in (400, 401, 403, 404, 409, 429) else 502
+        return status, {"error": exc.message}
+    except (OSError, RuntimeError) as exc:
+        return 502, {"error": f"转发到 {peer_id} 失败：{exc}"}
 
 
 # ---------------------------------------------------------------- 中继
@@ -3693,13 +4059,82 @@ def op_level(op: dict) -> str:
     """视图与跳转默认 read，动作默认 write；服务可在 op 上显式覆盖（如全文与日志要 write）。"""
     if op.get("level") in LEVEL_RANK:
         return op["level"]
-    return "write" if op.get("kind") == "run" else "read"
+    if op.get("kind") in ("run", "action"):
+        return "write"
+    return "read"
+
+
+def _op_panel(svc: dict, op: dict) -> list:
+    """interface.advanced.panels：内置来源 / 服务 HTTP / 白名单脚本，统一成 sections。"""
+    panel = op.get("source") if isinstance(op.get("source"), dict) else {}
+    kind = str(panel.get("kind") or "")
+    title = str(panel.get("title") or op.get("title") or "")
+    if kind == "builtin":
+        source = str(panel.get("source") or "")
+        entry = OP_SOURCES.get(source)
+        if entry is None:
+            raise KeyError(f"未知内置来源 source={source!r}")
+        return entry["sections"](svc, {"source": source,
+                                       "lines": panel.get("lines") or 80})
+    if kind == "http":
+        url = str(panel.get("url") or "")
+        if not url:
+            raise ValueError("http 面板缺少 url")
+        data = _http_json(url, None, timeout=8.0)
+        key = panel.get("map") or panel.get("key")
+        if key:
+            data = _json_path_get(data, key)
+        return [{"kind": "text", "title": title,
+                 "text": json.dumps(data, ensure_ascii=False, indent=2)[:8000]}]
+    if kind == "script":
+        fake = {"id": str(op.get("id") or ""), "script": panel.get("script"),
+                "format": panel.get("format") or "json",
+                "timeout": panel.get("timeout") or 30}
+        result = run_script_op(svc, fake, {})
+        return result.get("sections") or []
+    raise ValueError(f"未知面板类型 {kind!r}")
+
+
+def _run_advanced_action(svc: dict, op: dict, payload: dict) -> dict:
+    """interface.advanced.actions：脚本 / 文件 / HTTP 三类写动作。"""
+    raw = op.get("adapter")
+    spec = raw if isinstance(raw, dict) else {"kind": str(raw or "")}
+    kind = str(spec.get("kind") or "")
+    fields = {}
+    for decl in (op.get("fields") or []):
+        name = str((decl or {}).get("name") or "")
+        if name and payload.get(name) is not None:
+            fields[name] = payload[name]
+    if kind == "script":
+        fake = {"id": str(op.get("id") or ""), "script": spec.get("path"),
+                "format": spec.get("format") or "text",
+                "timeout": spec.get("timeout") or 30}
+        result = run_script_op(svc, fake, fields)
+        return result
+    if kind in ("json_file", "http_json"):
+        if not fields:
+            raise ValueError("该操作没有提交字段")
+        applied: dict = {}
+        for name, value in fields.items():
+            got, _notes = _write_declarative_setting(
+                svc, {"id": name, "adapter": spec}, value)
+            applied.update(got)
+        _settings_audit("advanced-action", svc["id"], svc["name"], applied, True,
+                        via=str(svc.get("id") or ""))
+        return {"ok": True, "id": svc["id"], "applied": applied,
+                "sections": [{"kind": "kv", "title": str(op.get("title") or ""),
+                              "rows": [{"label": k, "value": str(v)}
+                                       for k, v in applied.items()]}]}
+    raise ValueError(f"未知动作类型 {kind!r}")
 
 
 def op_badges(svc: dict) -> list:
     out = []
     for o in svc.get("ops") or []:
-        fn = (OP_SOURCES.get(o.get("source")) or {}).get("badge")
+        src = o.get("source")
+        if not isinstance(src, str):
+            continue                       # 1.2 interface 面板的 source 是对象，不是内置来源名
+        fn = (OP_SOURCES.get(src) or {}).get("badge")
         if o.get("kind") == "view" and o.get("badge") and fn:
             b = fn(svc)
             if b:
@@ -4623,6 +5058,7 @@ def apply_network_config(cfg: NetworkConfig, *, persist: bool = True,
         save_listen_config(cfg)
     if cfg.enabled:
         open_proxy_listeners()
+    mesh_restart()
     return cfg
 
 
@@ -4799,19 +5235,23 @@ class Handler(BaseHTTPRequestHandler):
         try:
             session, cookie = SECURITY.complete_setup(
                 str(payload.get("password") or ""),
+                username=str(payload.get("username") or ""),
                 client_ip=self._client_ip(), ua=self._ua(),
                 loopback=self._is_loopback())
         except SecurityAuthError as exc:
             self._auth_error(exc)
             return
         self._session_cookie = cookie
+        mesh_start()
         self._send(200, {"ok": True, "scope": session.scope, "csrf": session.csrf,
-                         "setup_done": True})
+                         "setup_done": True, "account": SECURITY.account.public()})
 
     def _handle_session_login(self, payload: dict) -> None:
         try:
             session, cookie = SECURITY.login(
-                str(payload.get("password") or ""), client_ip=self._client_ip(),
+                str(payload.get("password") or ""),
+                username=str(payload.get("username") or ""),
+                client_ip=self._client_ip(),
                 ua=self._ua(), loopback=self._is_loopback())
         except SecurityAuthError as exc:
             self._auth_error(exc)
@@ -4819,6 +5259,7 @@ class Handler(BaseHTTPRequestHandler):
         self._session_cookie = cookie
         self._send(200, {"ok": True, "scope": session.scope, "csrf": session.csrf,
                          "node": {"id": NODE_ID, "name": NODE_NAME},
+                         "account": SECURITY.account.public(),
                          "version": SERVER_VERSION})
 
     def _handle_session_launch(self, payload: dict) -> None:
@@ -4976,6 +5417,241 @@ class Handler(BaseHTTPRequestHandler):
         url = f"http://{NETWORK_CFG.bind}:{mapping['port']}/?mozu_ticket={issued['ticket']}"
         self._send(200, {"ok": True, **issued, "url": url})
 
+    # -- 1.2 账号与 mesh ------------------------------------------------
+    def _mesh_limited(self, key: str) -> bool:
+        allowed, wait = SECURITY.limiter.allow(key)
+        if allowed:
+            return True
+        self._send(429, {"error": "尝试过于频繁，请稍后再试", "retry_after": wait},
+                   [("Retry-After", str(max(1, int(wait or 1))))])
+        return False
+
+    def _handle_account(self, payload: dict) -> None:
+        try:
+            info = SECURITY.create_account(str(payload.get("username") or ""),
+                                           str(payload.get("password") or ""),
+                                           client_ip=self._client_ip())
+        except SecurityAuthError as exc:
+            self._auth_error(exc)
+            return
+        mesh_start()
+        self._send(200, {"ok": True, "account": info})
+
+    def _handle_mesh_announce(self) -> None:
+        if not (NETWORK_CFG.enabled and NETWORK_CFG.bind):
+            self._send(403, {"error": "网络入口未开启"})
+            return
+        self._send(200, {"node": {"id": NODE_ID, "name": NODE_NAME,
+                                  "version": SERVER_VERSION},
+                         "port": int(NETWORK_CFG.port), "tls_fp": TLS_FINGERPRINT,
+                         "proto": 1})
+
+    def _handle_mesh_challenge(self, payload: dict) -> None:
+        if not SECURITY.account.exists():
+            self._send(403, {"error": "本节点尚未创建账号"})
+            return
+        if not self._mesh_limited(f"mesh:{self._client_ip()}"):
+            return
+        nonce, expires = SECURITY.mesh_challenges.issue()
+        self._send(200, {"nonce": nonce, "expires_at": expires,
+                         "node": {"id": NODE_ID, "name": NODE_NAME},
+                         "tls_fp": TLS_FINGERPRINT})
+
+    def _handle_mesh_authenticate(self, payload: dict) -> None:
+        ip = self._client_ip()
+        if not SECURITY.account.exists():
+            self._send(403, {"error": "本节点尚未创建账号"})
+            return
+        key = f"mesh:{ip}"
+        if not self._mesh_limited(key):
+            return
+        node = payload.get("node") if isinstance(payload.get("node"), dict) else {}
+        cid = str((node or {}).get("id") or "").strip()
+        cname = str((node or {}).get("name") or cid).strip()[:64]
+        curl = str((node or {}).get("url") or "").strip()
+        cfp = str((node or {}).get("fp") or "").strip()[:128]
+        nonce = str(payload.get("nonce") or "")
+        read_proof = str(payload.get("read_proof") or "")
+        control_proof = str(payload.get("control_proof") or "")
+        if not cid or not read_proof:
+            self._send(400, {"error": "缺少节点 id 或读证明"})
+            return
+        if not nonce or not SECURITY.mesh_challenges.consume(nonce):
+            SECURITY.limiter.fail(key)
+            self._send(401, {"error": "挑战不存在或已过期"})
+            return
+        try:
+            ok_read = SECURITY.account.match_read(
+                read_proof, nonce=nonce, client_id=cid, client_fp=cfp,
+                server_id=NODE_ID)
+        except (TypeError, ValueError):
+            ok_read = False
+        if not ok_read:
+            SECURITY.limiter.fail(key)
+            SECURITY.audit.write("mesh_auth_failed", ip=ip, peer=cid)
+            self._send(403, {"error": "用户名不一致"})
+            return
+        try:
+            ok_control = bool(control_proof) and SECURITY.account.match_control(
+                control_proof, nonce=nonce, client_id=cid, client_fp=cfp,
+                server_id=NODE_ID)
+        except (TypeError, ValueError):
+            ok_control = False
+        scope = "write" if ok_control else "read"
+        SECURITY.limiter.success(key)
+        token = SECURITY.mesh_sessions.issue(cid, scope)
+        try:
+            SECURITY.mesh_peers.upsert(id=cid, name=cname, url=curl, scope=scope,
+                                       source="inbound")
+        except (TypeError, ValueError):
+            pass
+        with MESH_LOCK:
+            MESH_PEER_STATE[cid] = {"online": True, "at": time.time(),
+                                    "latency_ms": None, "error": None}
+        SECURITY.audit.write("mesh_auth_ok", ip=ip, peer=cid, scope=scope)
+        self._send(200, {
+            "token": token, "scope": scope,
+            "node": {"id": NODE_ID, "name": NODE_NAME},
+            "tls_fp": TLS_FINGERPRINT,
+            "server_proof": SECURITY.account.server_proof(
+                nonce=nonce, client_id=cid, client_fp=cfp, server_id=NODE_ID),
+        })
+
+    def _handle_mesh_services(self) -> None:
+        if not mesh_account_ready():
+            self._send(403, {"error": "本节点尚未创建账号"})
+            return
+        self._send(200, {"services": mesh_catalog_public()})
+
+    def _handle_mesh_tunnel(self, payload: dict) -> None:
+        sid = str(payload.get("service") or "").strip()
+        if not sid:
+            self._send(400, {"error": "缺少 service"})
+            return
+        item = next((i for i in mesh_catalog_public() if str(i.get("id")) == sid), None)
+        if item is None:
+            self._send(404, {"error": "没有这个可暴露服务"})
+            return
+        target = str(item.get("target") or "")
+        host, port = split_hostport(target)
+        host = host or "127.0.0.1"
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            self._send(403, {"error": "隧道目标只允许本机回环地址"})
+            return
+        try:
+            up = socket.create_connection((host, port), timeout=5)
+        except OSError as exc:
+            self._send(502, {"error": f"服务 {sid} 连不上（{type(exc).__name__}）"})
+            return
+        peer_id = str(getattr(self._auth, "node_id", "") or "")
+        SECURITY.audit.write("mesh_tunnel_open", peer=peer_id, service=sid,
+                             ip=self._client_ip())
+        self.send_response(200)
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            self.wfile.flush()
+        except OSError:
+            pass
+        self.close_connection = True
+        done = threading.Event()
+        try:
+            threading.Thread(target=_pump, args=(self.connection, up, done),
+                             daemon=True).start()
+            _pump(up, self.connection, done)
+        finally:
+            try:
+                up.close()
+            except OSError:
+                pass
+            SECURITY.audit.write("mesh_tunnel_close", peer=peer_id, service=sid)
+
+    def _handle_mesh_connect(self, payload: dict) -> None:
+        if not SECURITY.account.exists():
+            self._send(400, {"error": "先创建本节点账号"})
+            return
+        ip = str(payload.get("ip") or "").strip()
+        try:
+            import ipaddress
+            ipaddress.ip_address(ip)
+            port = int(payload.get("port") or 0)
+        except ValueError:
+            self._send(400, {"error": "ip/port 不合法"})
+            return
+        if not (1 <= port <= 65535):
+            self._send(400, {"error": "port 不合法"})
+            return
+        url = f"https://{ip}:{port}"
+        try:
+            _, info, fp = mesh_client.call(url, "/api/mesh/announce", timeout=8.0)
+            node = info.get("node") or {}
+            cid = str(node.get("id") or "").strip()
+            if not cid:
+                raise mesh_client.MeshError(502, "对端没有节点 id")
+            res = mesh_client.authenticate(
+                url, node_id=NODE_ID, node_name=NODE_NAME, account=SECURITY.account,
+                client_fp=SECURITY.identity.fingerprint(), expected_fp=fp,
+                want_control=True)
+        except mesh_client.MeshError as exc:
+            status = exc.status if exc.status in (400, 401, 403, 429) else 502
+            self._send(status, {"error": exc.message})
+            return
+        except OSError as exc:
+            self._send(502, {"error": f"连接失败：{exc}"})
+            return
+        scope = str(res.get("scope") or "read")
+        MESH_TOKENS[cid] = {"token": str(res.get("token") or ""), "scope": scope,
+                            "fp": fp, "expires_at": time.time() + 540.0}
+        try:
+            SECURITY.mesh_peers.upsert(id=cid, name=str(node.get("name") or cid),
+                                       url=url, fingerprint=fp, scope=scope,
+                                       source="manual")
+        except (TypeError, ValueError):
+            pass
+        with MESH_LOCK:
+            MESH_PEER_STATE[cid] = {"online": True, "at": time.time(),
+                                    "latency_ms": None, "error": None}
+        SECURITY.audit.write("mesh_peer_added", peer=cid, ip=ip)
+        self._send(200, {"ok": True, "peer": {"id": cid,
+                                              "name": str(node.get("name") or cid),
+                                              "scope": scope, "fingerprint": fp}})
+
+    def _handle_mesh_forget(self, payload: dict) -> None:
+        pid = str(payload.get("id") or "").strip()
+        if not pid:
+            self._send(400, {"error": "缺少节点 id"})
+            return
+        ok = SECURITY.mesh_peers.forget(pid)
+        MESH_TOKENS.pop(pid, None)
+        with MESH_LOCK:
+            MESH_PEER_STATE.pop(pid, None)
+        SECURITY.audit.write("mesh_peer_forgotten", peer=pid, ip=self._client_ip())
+        self._send(200 if ok else 404, {"ok": ok})
+
+    def _handle_mesh_port(self, payload: dict) -> None:
+        if MESH_TUNNELS is None:
+            self._send(400, {"error": "隧道管理器未启动（检查网络入口与账号）"})
+            return
+        peer = str(payload.get("peer") or "").strip()
+        service = str(payload.get("service") or "").strip()
+        if not peer or not service:
+            self._send(400, {"error": "缺少 peer/service"})
+            return
+        raw = payload.get("port")
+        try:
+            port = None if raw in (None, "", 0) else int(raw)
+        except (TypeError, ValueError):
+            self._send(400, {"error": "port 不合法"})
+            return
+        if port is not None and not (1024 <= port <= 65535):
+            self._send(400, {"error": "port 必须在 1024-65535"})
+            return
+        MESH_TUNNELS.allocator.override(peer, service, port)
+        SECURITY.audit.write("mesh_port_override", peer=peer, service=service,
+                             port=port)
+        self._send(200, {"ok": True,
+                         "overrides": MESH_TUNNELS.allocator.overrides()})
+
     def _send(self, code: int, body, ctype: str = "application/json; charset=utf-8",
               extra_headers: list | None = None) -> None:
         if isinstance(body, (dict, list)):
@@ -5037,6 +5713,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/setup/status":
             self._send(200, {"needs_setup": SECURITY.needs_setup,
+                             "account": SECURITY.account.public(),
                              "node": {"id": NODE_ID, "name": NODE_NAME},
                              "version": SERVER_VERSION})
         elif path == "/api/session":
@@ -5044,6 +5721,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"scope": auth.scope if auth else "",
                              "csrf": auth.session.csrf if auth and auth.session else "",
                              "node": {"id": NODE_ID, "name": NODE_NAME},
+                             "account": SECURITY.account.public(),
                              "version": SERVER_VERSION,
                              "setup_done": not SECURITY.needs_setup})
         elif path == "/api/security":
@@ -5080,6 +5758,10 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_settings_get()
         elif path == "/api/service-settings":
             self._handle_service_settings_get()
+        elif path == "/api/mesh/announce":
+            self._handle_mesh_announce()
+        elif path == "/api/mesh/services":
+            self._handle_mesh_services()
         else:
             self._send(404, {"error": "not found"})
 
@@ -5145,6 +5827,27 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/forward/ticket":
             self._handle_forward_ticket(payload)
             return
+        if path == "/api/account":
+            self._handle_account(payload)
+            return
+        if path == "/api/mesh/challenge":
+            self._handle_mesh_challenge(payload)
+            return
+        if path == "/api/mesh/authenticate":
+            self._handle_mesh_authenticate(payload)
+            return
+        if path == "/api/mesh/tunnel":
+            self._handle_mesh_tunnel(payload)
+            return
+        if path == "/api/mesh/connect":
+            self._handle_mesh_connect(payload)
+            return
+        if path == "/api/mesh/forget":
+            self._handle_mesh_forget(payload)
+            return
+        if path == "/api/mesh/port":
+            self._handle_mesh_port(payload)
+            return
 
         if path in ("/api/restart", "/api/stop"):
             action = "stop" if self.path == "/api/stop" else "restart"
@@ -5155,7 +5858,12 @@ class Handler(BaseHTTPRequestHandler):
                 # 对端的并发由对端自己挡；否则一处阻塞会连累所有节点排队。
                 peer = next((p for p in PEERS if str(p.get("id")) == node), None)
                 if not peer:
-                    self._send(404, {"error": "未知节点 id"})
+                    # 1.2：mesh 节点没有写进 peers.list，走账号会话转发。
+                    forwarded = _mesh_forward(node, self.path, payload)
+                    if forwarded is None:
+                        self._send(404, {"error": "未知节点 id"})
+                    else:
+                        self._send(forwarded[0], forwarded[1])
                     return
                 try:
                     status, body = forward_action(peer, self.path, payload)
@@ -5223,6 +5931,34 @@ class Handler(BaseHTTPRequestHandler):
             return
         if kind == "link":
             self._send(200, {"id": sid, "op": opid, "url": op.get("url")})
+            return
+        if kind == "panel":
+            if payload is not None:
+                self._send(400, {"error": "面板类操作只支持 GET"})
+                return
+            try:
+                self._send(200, {"id": sid, "op": opid,
+                                 "sections": _op_panel(svc, op)})
+            except Exception as e:                                  # noqa: BLE001
+                self._send(500, {"id": sid, "op": opid,
+                                 "error": f"{type(e).__name__}: {e}"})
+            return
+        if kind == "action":
+            if payload is None:
+                self._send(400, {"error": "动作类操作需要 POST"})
+                return
+            lock = level == "write"
+            if lock and not _RESTART_LOCK.acquire(blocking=False):
+                self._send(409, {"error": "已有操作在执行，请稍候再试"})
+                return
+            try:
+                self._send(200, _run_advanced_action(svc, op, payload))
+            except Exception as e:                                  # noqa: BLE001
+                self._send(500, {"id": sid, "op": opid,
+                                 "error": f"{type(e).__name__}: {e}"})
+            finally:
+                if lock:
+                    _RESTART_LOCK.release()
             return
         if kind == "script":
             if payload is None:
@@ -5431,6 +6167,7 @@ def main() -> int:
             print(f"[网络] 网络入口启动失败，仅保留本机入口：{exc}")
             NETWORK_CFG = NetworkConfig()
             SECURITY.set_network(NETWORK_CFG)
+    mesh_start()
 
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
@@ -5440,6 +6177,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
+        mesh_stop()
         stop_network_listener()
     return 0
 

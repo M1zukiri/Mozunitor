@@ -569,6 +569,8 @@ pre.optext.prose { font-family: inherit; font-size: 12px; line-height: 1.65; }
 .param-note { grid-column: 2 / 4; font-size: 10px; color: var(--ink-faint); margin-top: -4px; }
 .param-err { grid-column: 2 / 4; font-size: 11px; color: var(--red-ink); }
 #side-params:empty { display: none; }
+/* 旧后端没有 interface 段时诊断块为空：不留 8px 的空隙 */
+#side-iface:empty { display: none; }
 
 /* 设置页里的服务清单与命令编辑 */
 .svc-setting { border-top: 1px solid rgba(15, 26, 28, .22); padding: 3px 0; }
@@ -585,3 +587,36 @@ pre.optext.prose { font-family: inherit; font-size: 12px; line-height: 1.65; }
 }
 .cmd-edit input.wide { width: 100%; height: 26px; border: 1px solid var(--edge); background: rgba(15,26,28,.06); font-size: 10.5px; }
 .cmd-edit button { align-self: flex-start; height: 28px; font-size: 11px; }
+
+/* ---------------------------------------------------------------- 账号与节点（1.2） */
+/* 设置页 · 账号与节点：表格内嵌端口输入与操作按钮，全部取主题 token。 */
+.mesh-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mesh-acts .badge { flex: none; }
+.mesh-table td { vertical-align: middle; }
+.mesh-table td .badge { margin-right: 4px; }
+.mesh-table input, .mesh-table select {
+  width: 100%; min-width: 0; height: 26px; padding: 0 5px;
+  border: 2px solid var(--edge); background: var(--panel-3); color: var(--ink);
+  font: inherit; font-size: 11px;
+}
+.mesh-table input.mesh-port { width: 84px; }
+.mesh-table input:focus { outline: 2px solid var(--amber); outline-offset: -2px; }
+.mesh-table td.act button { height: 26px; font-size: 11px; padding: 0 7px; }
+.pref-row input[data-acct], .pref-row input[data-mesh-manual] {
+  width: 100%; min-width: 0; height: 28px; padding: 0 6px;
+  border: 2px solid var(--edge); background: var(--panel-3); color: var(--ink);
+  font: inherit; font-size: 11.5px;
+}
+.pref-row input[data-acct]:focus, .pref-row input[data-mesh-manual]:focus {
+  outline: 2px solid var(--amber); outline-offset: -2px;
+}
+
+/* 多行字段：interface advanced.settings 的 text 类型与动作表单的 textarea */
+#side-body textarea, .opform textarea {
+  width: 100%; min-height: 62px; padding: 5px 7px;
+  border: 2px solid var(--edge); background: var(--panel-3); color: var(--ink);
+  font: inherit; font-size: 11.5px; resize: vertical;
+}
+#side-body textarea:focus, .opform textarea:focus {
+  outline: 2px solid var(--amber); outline-offset: -2px;
+}

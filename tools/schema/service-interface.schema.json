@@ -1,0 +1,467 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mozunitor.local/schemas/service-interface.schema.json",
+  "title": "Mozunitor services[].interface v1",
+  "description": "services.json 中单个服务的 interface 声明。用 tools/validate_services.py 做语义校验（本文件是机器可读形状，contract.py 是权威规则）。",
+  "type": "object",
+  "required": ["version", "lifecycle"],
+  "properties": {
+    "version": {
+      "const": 1,
+      "type": "integer",
+      "description": "契约版本，当前只接受 1。"
+    },
+    "lifecycle": {
+      "$ref": "#/$defs/lifecycle"
+    },
+    "mesh": {
+      "$ref": "#/$defs/mesh"
+    },
+    "advanced": {
+      "$ref": "#/$defs/advanced"
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "httpUrl": {
+      "type": "string",
+      "pattern": "^https?://\\S+$"
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "exposePort": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 65535
+    },
+    "scriptRef": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\.\\.)(?!.*:).*\\.(ps1|py|cmd)$",
+      "description": "tools/ops/<服务>/ 下的相对路径，扩展名只允许 .ps1/.py/.cmd。"
+    },
+    "loopbackTarget": {
+      "type": "string",
+      "pattern": "^(127(\\.[0-9]{1,3}){3}|localhost|\\[::1\\]):[0-9]{1,5}$",
+      "description": "host:port；host 只允许回环地址（127.0.0.1/localhost/::1）。"
+    },
+    "unsupportedClass": {
+      "type": "object",
+      "required": ["unsupported"],
+      "properties": {
+        "unsupported": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "不能执行该类时的原因，面板显示为禁用 + 原因。"
+        }
+      },
+      "additionalProperties": true
+    },
+    "startClass": {
+      "oneOf": [
+        { "$ref": "#/$defs/unsupportedClass" },
+        {
+          "type": "object",
+          "required": ["kind", "path"],
+          "properties": {
+            "kind": { "const": "ps1" },
+            "path": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "path"],
+          "properties": {
+            "kind": { "const": "vbs" },
+            "path": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "exe"],
+          "properties": {
+            "kind": { "const": "exe" },
+            "exe": { "type": "string", "minLength": 1 },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "cwd": { "type": "string" },
+            "env": { "type": "object", "additionalProperties": { "type": "string" } },
+            "hidden": { "type": "boolean" },
+            "log": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name"],
+          "properties": {
+            "kind": { "const": "service" },
+            "name": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name"],
+          "properties": {
+            "kind": { "const": "task" },
+            "name": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "stopClass": {
+      "oneOf": [
+        { "$ref": "#/$defs/unsupportedClass" },
+        {
+          "type": "object",
+          "required": ["kind", "port"],
+          "properties": {
+            "kind": { "const": "kill_port" },
+            "port": { "$ref": "#/$defs/port" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "names"],
+          "properties": {
+            "kind": { "const": "kill_process" },
+            "names": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/nonEmptyString" }
+            }
+          }
+        }
+      ]
+    },
+    "probe": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["tcp", "http", "process", "task", "remote-port"] },
+        "host": { "type": "string" },
+        "port": { "$ref": "#/$defs/port" },
+        "url": { "$ref": "#/$defs/httpUrl" },
+        "ok": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 100, "maximum": 599 }
+        },
+        "name": { "type": "string" },
+        "names": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "cmd": { "type": "string" },
+        "where": { "enum": ["local", "remote"] }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "http" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["url"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "tcp" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["host", "port"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "process" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "anyOf": [
+              { "required": ["name"] },
+              { "required": ["names"] }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "task" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["name"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "remote-port" } },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["port"]
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "statusClass": {
+      "oneOf": [
+        { "$ref": "#/$defs/unsupportedClass" },
+        {
+          "type": "object",
+          "required": ["probe"],
+          "properties": {
+            "probe": { "$ref": "#/$defs/probe" }
+          }
+        }
+      ]
+    },
+    "lifecycle": {
+      "type": "object",
+      "required": ["status", "start", "restart", "stop"],
+      "properties": {
+        "status": { "$ref": "#/$defs/statusClass" },
+        "start": { "$ref": "#/$defs/startClass" },
+        "restart": { "$ref": "#/$defs/startClass" },
+        "stop": { "$ref": "#/$defs/stopClass" }
+      },
+      "additionalProperties": true,
+      "description": "四类必须齐全；不能执行的那类写 {\"unsupported\": 非空原因}。"
+    },
+    "mesh": {
+      "type": "object",
+      "properties": {
+        "expose": { "type": "boolean" },
+        "target": { "$ref": "#/$defs/loopbackTarget" },
+        "port": { "$ref": "#/$defs/exposePort" },
+        "protocol": { "const": "tcp" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "expose": { "const": true } },
+            "required": ["expose"]
+          },
+          "then": {
+            "required": ["target", "port", "protocol"]
+          }
+        }
+      ],
+      "additionalProperties": true,
+      "description": "expose=true 时 target/port/protocol 必填，面板为对端在本机 127.0.0.1 建端口。"
+    },
+    "adapter": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "st_settings",
+            "rag_config",
+            "ollama_load_defaults",
+            "ollama_env",
+            "file_json",
+            "json_file",
+            "http_json",
+            "script"
+          ],
+          "description": "builtin 适配器别名。"
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "enum": [
+                "json_file",
+                "http_json",
+                "script",
+                "st_settings",
+                "rag_config",
+                "ollama_load_defaults",
+                "ollama_env",
+                "file_json"
+              ]
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "kind": { "const": "json_file" } },
+                "required": ["kind"]
+              },
+              "then": { "required": ["path"] }
+            },
+            {
+              "if": {
+                "properties": { "kind": { "const": "http_json" } },
+                "required": ["kind"]
+              },
+              "then": {
+                "anyOf": [
+                  { "required": ["url"] },
+                  { "required": ["get"] },
+                  { "required": ["set"] }
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": { "kind": { "const": "script" } },
+                "required": ["kind"]
+              },
+              "then": { "required": ["script"] }
+            }
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "field": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "$ref": "#/$defs/nonEmptyString" },
+        "label": { "type": "string" },
+        "type": { "enum": ["int", "float", "bool", "choice", "string", "text"] },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "step": { "type": "number" },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": ["string", "number", "boolean"] }
+        },
+        "from": { "type": "string" },
+        "default": {},
+        "note": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "type": { "const": "choice" } },
+            "required": ["type"]
+          },
+          "then": {
+            "anyOf": [
+              { "required": ["choices"] },
+              { "required": ["from"] }
+            ]
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "panel": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["id", "kind", "url"],
+          "properties": {
+            "id": { "$ref": "#/$defs/nonEmptyString" },
+            "title": { "type": "string" },
+            "kind": { "const": "http" },
+            "url": { "$ref": "#/$defs/httpUrl" },
+            "method": { "enum": ["GET", "POST"] },
+            "map": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["id", "kind", "source"],
+          "properties": {
+            "id": { "$ref": "#/$defs/nonEmptyString" },
+            "title": { "type": "string" },
+            "kind": { "const": "builtin" },
+            "source": { "$ref": "#/$defs/nonEmptyString" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["id", "kind", "script"],
+          "properties": {
+            "id": { "$ref": "#/$defs/nonEmptyString" },
+            "title": { "type": "string" },
+            "kind": { "const": "script" },
+            "script": { "$ref": "#/$defs/scriptRef" }
+          }
+        }
+      ]
+    },
+    "setting": {
+      "type": "object",
+      "required": ["id", "label", "type", "adapter"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonEmptyString" },
+        "label": { "$ref": "#/$defs/nonEmptyString" },
+        "type": { "enum": ["int", "float", "bool", "choice", "string", "text"] },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "step": { "type": "number" },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": ["string", "number", "boolean"] }
+        },
+        "default": {},
+        "note": { "type": "string" },
+        "adapter": { "$ref": "#/$defs/adapter" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "type": { "const": "choice" } },
+            "required": ["type"]
+          },
+          "then": { "required": ["choices"] }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "action": {
+      "type": "object",
+      "required": ["id", "title", "level", "adapter"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonEmptyString" },
+        "title": { "$ref": "#/$defs/nonEmptyString" },
+        "level": { "enum": ["read", "write"] },
+        "note": { "type": "string" },
+        "danger": { "type": "boolean" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/field" }
+        },
+        "adapter": { "$ref": "#/$defs/adapter" }
+      },
+      "additionalProperties": true
+    },
+    "advanced": {
+      "type": "object",
+      "properties": {
+        "panels": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/panel" }
+        },
+        "settings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/setting" }
+        },
+        "actions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/action" }
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

@@ -1,8 +1,8 @@
 // 服务动作：终止 / 重启 / 启动 / 服务声明的 run 操作。确认层与结果条在这里串起来。
 import { esc } from './format.js';
-import { authFetch, authHeaders } from './api.js';
-import { askConfirm } from './modal.js';
-import { SEL, INFLIGHT, findAnyItem } from './state.js';
+import { authFetch, authHeaders, isReadOnly } from './api.js';
+import { askConfirm, toast } from './modal.js';
+import { SEL, INFLIGHT, findAnyItem, interfaceInvalid } from './state.js';
 import { ensureSide, renderSide, showSideResult, showOpResult } from './side.js';
 import { opUrl } from './ops.js';
 
@@ -126,6 +126,10 @@ export async function runOp(opId, btn, args) {
   if (!SEL) return;
   const { it, op } = findOp(SEL.svc, opId, SEL.node);
   if (!it || !op) return;
+  // 面板里的内嵌按钮可能绕过置灰状态：这里再挡一次只读会话与无效 interface。
+  const why = isReadOnly() ? '只读会话：写操作已禁用'
+    : (interfaceInvalid(it) ? 'interface 校验失败：动作已禁用' : '');
+  if (why) { toast(why, 'bad'); return; }
   const body = Object.assign({}, args || {});
   const form = document.querySelector('#side-ops');
   if (form && op.fields) {

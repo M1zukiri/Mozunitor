@@ -16,6 +16,10 @@ PUBLIC_FLOWS = {
     "/api/session/launch": "local",
     "/api/pair/complete": "network",
     "/api/nodes/pair/complete": "network",
+    # 1.2 mesh：挑战与认证只允许网络入口；公告同理。
+    "/api/mesh/announce": "network",
+    "/api/mesh/challenge": "network",
+    "/api/mesh/authenticate": "network",
 }
 
 
@@ -97,6 +101,25 @@ ROUTES: tuple[Route, ...] = (
     # ---- 转发 ticket（短 TTL；代理面按 ticket 鉴权）
     _r("POST", r"^/api/forward/ticket$", "read", csrf=True,
        content_type="json", audit=True, note="签发短 TTL 转发 ticket"),
+    # ---- 1.2 mesh：发现后的挑战应答与隧道
+    _r("GET", r"^/api/mesh/announce$", None, listener="network",
+       note="节点公告（发现探测用，不含凭据）"),
+    _r("POST", r"^/api/mesh/challenge$", None, listener="network",
+       content_type="json", note="签发一次性挑战 nonce；按来源限流"),
+    _r("POST", r"^/api/mesh/authenticate$", None, listener="network",
+       content_type="json", audit=True, note="用户名/口令证明换 mozm_ 会话；限流"),
+    _r("GET", r"^/api/mesh/services$", "read", note="已认证节点可见的 exposed 服务目录"),
+    _r("POST", r"^/api/mesh/tunnel$", "write", csrf=True, content_type="json",
+       audit=True, note="建立字节流隧道；需控制级凭据"),
+    # ---- 1.2 账号与本机 mesh 管理（仅本机管理员）
+    _r("POST", r"^/api/account$", "admin", listener="local", csrf=True,
+       content_type="json", audit=True, note="创建/轮换节点账号"),
+    _r("POST", r"^/api/mesh/connect$", "admin", listener="local", csrf=True,
+       content_type="json", audit=True, note="手动添加候选并尝试认证"),
+    _r("POST", r"^/api/mesh/forget$", "admin", listener="local", csrf=True,
+       content_type="json", audit=True),
+    _r("POST", r"^/api/mesh/port$", "admin", listener="local", csrf=True,
+       content_type="json", audit=True, note="覆盖隧道本地端口，空值回默认"),
 )
 
 # 1.0.0 的旧通道：明确下线，返回 410 并指向新流程；不再接受任何凭据。

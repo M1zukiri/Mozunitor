@@ -1,0 +1,41 @@
+"""服务接入契约（services[].interface v1）。"""
+
+from .contract import (
+    ADAPTER_KINDS,
+    FIELD_TYPES,
+    LIFECYCLE_KEYS,
+    PANEL_KINDS,
+    PROBE_KINDS,
+    START_KINDS,
+    STOP_KINDS,
+    ContractError,
+    advanced_actions,
+    advanced_panels,
+    advanced_settings,
+    interface_of,
+    is_legacy,
+    mesh_catalog,
+    normalize,
+    validate_config,
+    validate_service,
+)
+
+__all__ = [
+    "ADAPTER_KINDS",
+    "FIELD_TYPES",
+    "LIFECYCLE_KEYS",
+    "PANEL_KINDS",
+    "PROBE_KINDS",
+    "START_KINDS",
+    "STOP_KINDS",
+    "ContractError",
+    "advanced_actions",
+    "advanced_panels",
+    "advanced_settings",
+    "interface_of",
+    "is_legacy",
+    "mesh_catalog",
+    "normalize",
+    "validate_config",
+    "validate_service",
+]

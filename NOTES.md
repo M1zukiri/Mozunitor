@@ -271,3 +271,34 @@
 - M1K 侧按用户要求改法：`dsh` 改成进程探测桌面 `DeepSeek Harness`（不再盯已不监听的 19387），
   并新增 `dsh-remote` 条目监控面板中继监听 `127.0.0.1:29387`（→ Pocket 3081，供本机 relay-dsh 消费）。
   M1K 面板现 `dsh`/`dsh-remote`/`pocket` 全绿，本机对端快照同步可见。
+
+### 2026-11-16 · 1.2.0：账号互联 / mesh 隧道 / 服务接入契约
+
+- 依据 `docs/SPEC-1.2.md`；分支 `feat/1.2-mesh`。用户授权：不必保留现有配置、可停运行实例、
+  可大范围重构与测试。版本 **1.2.0**（B 位，增量：1.1 配对码/设备配对/SSH 中继保留）。
+- 交付：
+  - 账号与身份：`mozunitor/security/account.py`（PBKDF2 读/控制密钥 + scrypt 登录记录）、
+    `security/mesh.py`（`mozm_` 会话、一次性挑战、peer 记录与 TOFU）；本地登录两级
+    （用户名=read、用户名+口令=admin）。
+  - 发现与互联：`mozunitor/mesh/discovery.py`（LAN UDP 38090 + Tailnet 枚举，凭据不上广播）、
+    `client.py`（挑战应答、目录、字节流隧道）、`tunnel.py`（本机端口、端口顺延/覆盖/持久化）。
+  - 接口：`/api/mesh/announce|challenge|authenticate|services|tunnel` 与
+    `/api/account`、`/api/mesh/connect|forget|port`；`/api/state.mesh`、`items[].interface`。
+  - 服务契约：`mozunitor/services/contract.py` + `tools/validate_services.py` + JSON Schema；
+    `interface` 四类生命周期必填（`unsupported` 显式）、`mesh.expose`、`advanced.panels/settings/actions`
+    通用执行；旧字段继续回落。
+  - 前端：登录用户名/只读进入、设置「账号与节点」段（账号/候选/节点/手动添加/隧道端口）、
+    详情「接口诊断」、只读与无效 interface 的写控件禁用。
+  - 文档：`docs/SERVICE-INTERFACE.md`、`docs/MESH-TUNNEL.md`、`docs/examples/*`；
+    README/AGENTS 同步到 1.2.0。
+- 验收（本机实跑，2026-11-16）：
+  - `python tools/security_selftest.py` → 186 PASS / 0 FAIL，exit 0
+  - `python tools/security_http_selftest.py` → 69 PASS / 0 FAIL，exit 0
+  - `python tools/mesh_selftest.py` → 19 PASS / 0 FAIL，exit 0（双写权限、只读、跨用户拒绝、
+    端口顺延/覆盖、忘记后撤端口、节点重启后重连）
+  - `python tools/service_interface_selftest.py` → 17 PASS / 0 FAIL，exit 0
+  - `python tools/ui_mesh_check.py` → 10 PASS / 0 FAIL，exit 0（Edge headless，1440×900/1280×720）
+  - `python tools/validate_services.py --config services.example.json` → 4 服务全通过，exit 0
+- 已知限制：1.2.0 便携 exe 未重建；真实部署 `services.json` 未迁移（用户允许重写，按
+  `docs/MESH-TUNNEL.md` 逐台配账号与 `interface`）；LAN 广播只在同机隔离实例验证，跨物理机
+  与 Windows 防火墙放行需实机再验；发现候选 TTL 调为 90 s 以覆盖 60 s Tailnet 枚举周期。

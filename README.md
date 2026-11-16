@@ -7,6 +7,13 @@
 ## 特性
 
 - **两台机器的统一面板**：每台机器各跑一份，通过 `/api/node` 对等拉取，没有中心节点。
+- **账号互联（1.2.0）**：同一局域网/Tailnet 内自动发现节点，用「用户名 + 口令」挑战应答认证；
+  同用户名可读、同口令可控制。不再需要一次性配对码才能看对端。
+- **统一服务入口（1.2.0）**：对端声明 `interface.mesh.expose` 的服务，会在本机
+  `127.0.0.1:<端口>` 出现（认证隧道），Ollama 客户端与网页前端都按本地地址直接用。
+- **服务接入契约（1.2.0）**：每个服务用 `interface` 声明生命周期四类（状态/启动/重启/停止，
+  不能做写 `unsupported` + 原因）与高级面板/可写参数；校验错误在面板逐条列出，
+  Agent 可按 `docs/SERVICE-INTERFACE.md` 直接改配置，不需要中间层。
 - **机器 → 级别 → 服务**：`core` 异常红色横幅并自动展开，`normal` 只给组头计数，`optional`
   不统计在线、默认折叠。
 - **真操作**：重启 / 终止 / 打开服务入口 / 查看服务自己声明的面板；动作写入
@@ -30,7 +37,11 @@
 
 | 产物 | 说明 |
 | --- | --- |
-| `Mozunitor-1.1.5-portable.exe` | Windows 便携版，双击运行，不写注册表、不需要安装 |
+| `Mozunitor-1.1.5-portable.exe` | 最近一版发布资产；1.2.0 从源码运行或按「构建」一节自行生成 |
+
+> 1.2.0 是本仓库当前源码版本：新增账号互联、mesh 隧道与服务接入契约；
+> 便携版 exe 未随本次源码改动重建。首次运行初始化会要求**用户名 + 口令**（口令至少 8 位），
+> 之后可用「用户名只读 / 用户名 + 口令控制」两种登录方式。
 
 > 便携版首次运行时会在 exe 旁边生成 `services.json`（来自 `services.example.json`）以及
 > `.state/`、`logs/`；首次打开 <http://127.0.0.1:8090/> 设置管理员口令即可完成初始化
@@ -90,6 +101,30 @@ python monitor_server.py
 - 对端节点先在两端「节点互联」互相配对，再在 `peers.list` 里配置地址；把服务从对端暴露到本机
   用 `relay` 段（只绑回环，SSH 入口）。
 
+### 1.2.0：mesh 与服务接入契约
+
+```jsonc
+"mesh": {"enabled": true,
+         "discovery": {"enabled": true, "port": 38090, "interval_s": 10},
+         "tunnels": {"bind": "127.0.0.1", "max_ports": 128}},
+"services": [{
+  "id": "ollama", "name": "Ollama", "group": "local", "tier": "normal",
+  "interface": {
+    "version": 1,
+    "lifecycle": {"status": {...}, "start": {...}, "restart": {...},
+                  "stop": {"unsupported": "原因"}},
+    "mesh": {"expose": true, "target": "127.0.0.1:11434", "port": 11434, "protocol": "tcp"},
+    "advanced": {"panels": [], "settings": [], "actions": []}
+  }
+}]
+```
+
+- `interface` 存在时四类生命周期必须齐全（不能执行写 `unsupported` + 原因）；旧式服务
+  （无 `interface`）继续按 `probe/restart/stop/ops/settings` 运行，面板标「未声明接口」。
+- mesh 需要两端账号一致（用户名=只读，口令=控制）；隧道只把服务映射到本机 `127.0.0.1`。
+- 接入与隧道细节见 [SERVICE-INTERFACE](docs/SERVICE-INTERFACE.md) 与
+  [MESH-TUNNEL](docs/MESH-TUNNEL.md)；改完配置跑 `python tools\validate_services.py` 校验。
+
 ## 构建
 
 **便携版 exe**（PyInstaller，需在 Windows 上执行）：
@@ -108,10 +143,13 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --name Mozunitor 
 ## 安全说明
 
 - 默认只监听回环；回环也要认证（launch/管理员口令/本地 token）。
+- 账号：用户名派生只读密钥、口令派生控制密钥；两者都只以派生值落盘，挑战应答上网，秘密不上网。
+  用户名按秘密对待（不要用 `admin` 这类可猜词）。
 - 网络访问必须显式开启 HTTPS 网络入口，来源受 CIDR 白名单限制，Public 网络拒绝开启。
 - 管理员口令只存 scrypt 哈希；设备/节点 token 只存 SHA256；自签证书指纹可在安全页查看。
-- 首次启动只需设置管理员口令（1.1.4 起没有 setup code）。
-- 被监控服务默认只读；唯一例外是 `settings` 声明的白名单参数，写前确认并审计。
+- 首次启动创建账号（用户名 + 口令）；之后可用用户名只读进入、用户名 + 口令完整控制。
+- 被监控服务默认只读；唯一例外是 `settings`/`interface.advanced` 声明的白名单参数，写前确认并审计。
+- mesh 隧道只绑 `127.0.0.1`，目标只限服务声明的回环地址；开隧道需要控制级凭据。
 - 中继远端 listener 只绑 `127.0.0.1`，SSH 是唯一入口。
 - 不要把 `.state/`、`logs/`、`services.json`（如含真实地址/凭据）提交到仓库。
 
@@ -121,11 +159,13 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --name Mozunitor 
 app.py                    托盘 + 内嵌窗口入口
 monitor_server.py         后端：采集、HTTP API、访问控制（仅标准库）
 static/                   前端（无构建，ES modules）
-mozunitor/                安全/TLS/网络 listener 等子模块
-tools/                    采集脚本、ops 脚本与安全自检
+mozunitor/                安全/TLS/网络 listener/账号与 mesh 子模块
+tools/                    采集脚本、ops 脚本、校验器与安全自检
 docs/SPEC.md              安全架构与不变量
-docs/MIGRATION-1.1.md     1.0.0 → 1.1.0 迁移说明
-services.example.json     配置模板
+docs/SPEC-1.2.md          1.2 节点互联与服务接入 SPEC
+docs/SERVICE-INTERFACE.md 服务 interface 契约（Agent 接入用）
+docs/MESH-TUNNEL.md       mesh 隧道使用与排查
+services.example.json     配置模板（含 interface/mesh 示例）
 ```
 
 ## 许可证
