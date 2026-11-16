@@ -163,6 +163,22 @@ def main() -> int:
                       not page.is_visible("#stat-scope"))
                 page.screenshot(path=str(tmp / "board-1440.png"))
 
+                check("添加设备：入口按钮可见",
+                      page.is_visible("#board-foot [data-add-device]"))
+                check("添加设备：无候选时红点隐藏",
+                      not page.is_visible("#board-foot .dot-badge"))
+                page.click("#board-foot [data-add-device]")
+                page.wait_for_selector("#add-device:not(.hidden)", timeout=5000)
+                addbody = page.inner_text("#adddev-body")
+                check("添加设备：窗口含发现/手动两段",
+                      "发现的设备" in addbody and "手动添加" in addbody, addbody[:80])
+                check("添加设备：手动地址输入可用",
+                      page.is_visible("#adddev-addr"))
+                page.screenshot(path=str(tmp / "adddevice.png"))
+                page.click("#adddev-close")
+                page.wait_for_selector("#add-device.hidden", state="attached",
+                                       timeout=5000)
+
                 page.click("#open-settings")
                 page.wait_for_selector("#settings-body", timeout=10000)
                 body = page.inner_text("#settings-body")
@@ -198,6 +214,13 @@ def main() -> int:
                 check("登录：仅用户名进入只读会话",
                       page2.is_visible("#stat-scope")
                       or "只读" in page2.inner_text("body"))
+                page2.click("#board-foot [data-add-device]")
+                page2.wait_for_selector("#add-device:not(.hidden)", timeout=5000)
+                disabled_add = page2.evaluate(
+                    "() => { const b = document.querySelector('[data-adddev-manual]');"
+                    " return b ? b.disabled : false; }")
+                check("只读：添加设备连接按钮禁用", bool(disabled_add))
+                page2.click("#adddev-close")
                 page2.click("#open-settings")
                 page2.wait_for_selector("#settings-body", timeout=10000)
                 page2.wait_for_timeout(300)

@@ -31,6 +31,7 @@ import {
   doStop, doRestart, doLaunch, runOp, openExternal,
 } from './js/actions.js';
 import { bindMeshEvents } from './js/mesh.js';
+import { bindAddDevice } from './js/adddevice.js';
 
 const $ = (s) => document.querySelector(s);
 const coreIssues = (d) => localItems(d).filter((it) => tierOf(it) === 'core' && itemBad(it));
@@ -588,6 +589,11 @@ async function refreshAfterMesh() {
 bindConfirm();
 bindEvents();
 bindMeshEvents(refreshAfterMesh);
+bindAddDevice(refreshAfterMesh);
+document.addEventListener('mozu:open-account', () => {
+  openSettings();
+  renderSettingsPage();
+});
 setInterval(tickCountdowns, 1000);
 initAuth();
 setInterval(poll, POLL_MS);

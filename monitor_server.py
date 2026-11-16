@@ -1222,9 +1222,17 @@ def discover_loop() -> None:
 
 
 def effective_peers() -> list[dict]:
-    """手工配置优先：同一个 id 同时来自配置与发现时用配置里那份（它可能带 ssh）。"""
+    """手工配置优先：同一个 id 同时来自配置、mesh 与发现时用配置里那份（它可能带 ssh）。"""
     out = [dict(p) for p in PEERS]
     seen = {str(p.get("id")) for p in out}
+    # 1.2：账号互联成功的节点也参与快照轮询 —— 否则「添加设备」后主页看不到它。
+    for rec in SECURITY.mesh_peers.list():
+        rid = str(rec.id or "")
+        if not rid or rid in seen or not rec.url:
+            continue
+        out.append({"id": rid, "name": rec.name, "url": rec.url,
+                    "source": rec.source or "mesh", "fingerprint": rec.fingerprint})
+        seen.add(rid)
     with STATE.lock:
         extra = [dict(p) for k, p in DISCOVERED.items() if k not in seen]
     return out + extra
@@ -1545,12 +1553,20 @@ def build_node_snapshot() -> dict:
 
 
 def _peer_call(peer: dict, method: str, path: str, body: dict | None = None):
-    """访问对端：节点 token（Bearer）+ 已记录证书指纹钉住。"""
+    """访问对端：节点 token（Bearer）+ 已记录证书指纹钉住；没有旧 token 时走 mesh 会话。"""
     pid = str(peer.get("id") or "")
     record = SECURITY.nodes.get(pid) or {}
+    token = SECURITY.nodes.outgoing(pid)
+    fingerprint = str(record.get("fingerprint") or "")
+    if not token:
+        info = _mesh_auth({"id": pid, "name": peer.get("name") or pid,
+                           "url": str(peer.get("url") or ""),
+                           "fingerprint": str(peer.get("fingerprint") or ""),
+                           "source": str(peer.get("source") or "mesh")})
+        token = info["token"]
+        fingerprint = str(info.get("fp") or fingerprint)
     return peer_nodes.request(str(peer["url"]), method, path, body=body,
-                              token=SECURITY.nodes.outgoing(pid),
-                              expected_fingerprint=str(record.get("fingerprint") or ""))
+                              token=token, expected_fingerprint=fingerprint)
 
 
 def fetch_peer(peer: dict) -> dict:

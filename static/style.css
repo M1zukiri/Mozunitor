@@ -491,6 +491,45 @@ pre.optext.prose { font-family: inherit; font-size: 12px; line-height: 1.65; }
 .hidden { display: none !important; }
 .tier-body[hidden] { display: none !important; }
 
+/* ---------------------------------------------------------------- 添加设备 */
+.board-foot {
+  display: flex; justify-content: center;
+  padding: 8px 10px;
+  border-top: 1px solid var(--edge);
+  background: var(--panel-2);
+}
+.adddev-btn {
+  position: relative;
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 34px;
+}
+.adddev-plus { font-size: 16px; line-height: 1; color: var(--amber); font-weight: 700; }
+.dot-badge {
+  position: absolute; top: -4px; right: -4px;
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--red); box-shadow: 0 0 0 2px var(--panel);
+}
+.adddev-box { width: min(640px, 100%); }
+.adddev-box .modal-body { gap: 10px; }
+.adddev-list { display: flex; flex-direction: column; border: 2px solid var(--edge); }
+.adddev-item {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px; border-bottom: 1px solid var(--edge);
+}
+.adddev-item:last-child { border-bottom: 0; }
+.adddev-main { flex: 1; min-width: 0; }
+.adddev-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+.adddev-meta { margin-top: 2px; font-size: 10.5px; color: var(--ink-faint); }
+.adddev-manual { display: flex; gap: 8px; }
+.adddev-manual input {
+  flex: 1; min-width: 0; height: 34px; padding: 0 8px;
+  border: 2px solid var(--edge); background: var(--panel-3); color: var(--ink);
+  font: inherit; font-size: 13px;
+}
+.adddev-msg { min-height: 1.2em; margin: 0; font-size: 12px; color: var(--ink-soft); }
+.adddev-msg[data-tone="bad"] { color: var(--red-ink); }
+.adddev-msg[data-tone="ok"] { color: var(--ok-ink); }
+
 /* ---------------------------------------------------------------- 触屏 / 窄屏 */
 @media (max-width: 1180px) {
   .svc-role { display: none; }

@@ -457,6 +457,9 @@ class Discovery:
             return True
 
     def _accept(self, candidate: dict) -> dict:
+        # 广播会从本机网卡绕回来：自己的公告不进候选表，否则面板会把自己当成可添加设备。
+        if str(candidate.get("id") or "") == str(self.opts.node_id or ""):
+            return dict(candidate)
         stored = self._upsert(candidate)
         callback = self._on_candidate
         if callback is not None:

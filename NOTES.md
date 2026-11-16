@@ -302,3 +302,19 @@
 - 已知限制：1.2.0 便携 exe 未重建；真实部署 `services.json` 未迁移（用户允许重写，按
   `docs/MESH-TUNNEL.md` 逐台配账号与 `interface`）；LAN 广播只在同机隔离实例验证，跨物理机
   与 Windows 防火墙放行需实机再验；发现候选 TTL 调为 90 s 以覆盖 60 s Tailnet 枚举周期。
+
+## 2026-11-16 · 1.2.0 部署与「添加设备」入口
+
+- 远端 M1K：1.1.6 → 1.2.0（备份 `Mozunitor-1.1.6.exe`、`services-1.1.6.json`；`security.json`
+  未动，旧管理员口令保留；补 `.state/account.json`）；新增 `mesh` 段与 `panel` 的
+  `interface.mesh.expose`。M1K 侧自检通过：版本 1.2.0、14 服务、账号、网络入口 8443、mesh 目录。
+- 本机生产：1.1.6 → 1.2.0（备份 `temp/local-prod-backup/`），使用同一 mesh 账号；
+  `/api/state` 26 items、mesh enabled，旧口令仍可登录。
+- 主页设备栏底部新增「添加设备」：候选来自 LAN/Tailnet 发现，有未连接候选时按钮带红点；
+  弹窗含候选列表、手动 `IP:端口`、连接/重新认证与账号/网络入口引导；连接成功后经 mesh 会话
+  把对端快照拉进设备栏（`effective_peers`/`_peer_call` 在无旧节点 token 时走 mesh token）。
+- 修复：发现不再把自身公告列为候选。
+- 验证（本机）：security 187 PASS、http 69 PASS、mesh 20 PASS（含“设备栏经 mesh 拉取对端快照”）、
+  service_interface 17 PASS、ui 15 PASS（含添加设备入口/弹窗/只读禁用）。
+- 待办：M1K 当前 Tailscale offline，到机后执行防火墙放行（用户已授权：删 `mozunitor` 入站
+  Block、加 TCP/UDP Allow），并重装本次构建做真机连接验证；M1K 侧仍是前一版 1.2.0 构建，需同步。

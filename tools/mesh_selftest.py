@@ -77,7 +77,7 @@ def build_config(path: Path, *, node_id: str, name: str, local_port: int,
         "peers": {"list": [], "discover": {"tailscale": False}},
         "forwards": {"bind": "127.0.0.1", "ports": []},
         "intervals": {"probe_local_ms": 1000, "sample_local_ms": 60000,
-                      "sample_remote_ms": 60000, "peer_poll_ms": 60000,
+                      "sample_remote_ms": 60000, "peer_poll_ms": 800,
                       "keepalive_ms": 60000},
         "ui": {}, "relay": {"enabled": False},
         "groups": [{"id": "local", "title": "本地"}],
@@ -246,6 +246,19 @@ def main() -> int:
         check("mesh：A 面板看到 B（写权限）",
               any(p.get("id") == "node-b" and p.get("scope") == "write" for p in peers),
               str(peers)[:160])
+
+        # 连接后对端快照进入「设备栏」：A 用 mesh 会话轮询 B 的 /api/node
+        deadline = time.time() + 12
+        snap_ok = False
+        peer_row = {}
+        while time.time() < deadline:
+            _, sp = a.req("GET", "/api/state", headers=a.admin())
+            peer_row = (sp.get("peers") or {}).get("node-b") or {}
+            if peer_row.get("online"):
+                snap_ok = True
+                break
+            time.sleep(0.5)
+        check("设备栏：A 经 mesh 拉取 B 快照", snap_ok, str(peer_row)[:120])
 
         # 端口覆盖
         port_override = 8399

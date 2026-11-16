@@ -122,6 +122,8 @@ python monitor_server.py
 - `interface` 存在时四类生命周期必须齐全（不能执行写 `unsupported` + 原因）；旧式服务
   （无 `interface`）继续按 `probe/restart/stop/ops/settings` 运行，面板标「未声明接口」。
 - mesh 需要两端账号一致（用户名=只读，口令=控制）；隧道只把服务映射到本机 `127.0.0.1`。
+- 主页设备栏底部的「添加设备」按钮列出局域网/Tailnet 发现且未连接的节点（有候选时按钮右上角
+  带红点），也可手动填 `IP:端口`；连接成功后对端快照进入设备栏，其 exposed 服务出现在本机端口表。
 - 接入与隧道细节见 [SERVICE-INTERFACE](docs/SERVICE-INTERFACE.md) 与
   [MESH-TUNNEL](docs/MESH-TUNNEL.md)；改完配置跑 `python tools\validate_services.py` 校验。
 

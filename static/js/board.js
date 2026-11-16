@@ -8,6 +8,7 @@ import {
   interfaceInvalid,
 } from './state.js';
 import { IS_LOOPBACK, isReadOnly } from './api.js';
+import { addDeviceFooter } from './adddevice.js';
 
 const $ = (s) => document.querySelector(s);
 
@@ -246,6 +247,12 @@ export function renderBoard(d) {
   if (!board) return;
   board.innerHTML = machineBlocks(d).map(renderMachine).join('')
     || '<div class="empty">无上报数据</div>';
+  const foot = $('#board-foot');
+  if (foot) {
+    const html = addDeviceFooter();
+    foot.innerHTML = html;
+    foot.classList.toggle('hidden', !html);
+  }
   markSelected();
 }
 

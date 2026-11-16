@@ -742,6 +742,12 @@ class DiscoveryTests(unittest.TestCase):
         cand = disc.add_manual("192.168.1.50", 8443)
         check("发现：手动候选入表", bool(cand) and len(disc.snapshot()) == 1)
         check("发现：非法手动候选拒绝", disc.add_manual("8.8.8.8", 8443) is None)
+        self_cand = {"id": "node-a", "name": "A", "version": "Mozunitor/1.2.0",
+                     "port": 8443, "tls_fp": "C" * 64, "ip": "192.168.1.9",
+                     "source": "lan", "last_seen": 1.0}
+        disc._accept(self_cand)
+        check("发现：自身公告不入候选",
+              all(c.get("id") != "node-a" for c in disc.snapshot()))
 
 
 class AccountStateTests(unittest.TestCase):
