@@ -412,3 +412,18 @@
   service_interface/ui_mesh 全部 PASS。
 - 遗留：硬链接去重对「就地修改同一 inode」的快照不严格；快照列举按需遍历，十万级文件共享巡检有
   秒级 stat 开销；退避档位只在内存计数（next_try 持久化），冲突副本改名不续传。
+
+## 2026-11-18 · 1.3.0 打包与双机部署
+
+- 版本：`SERVER_VERSION` / `mozunitor.__version__` / 两个 selftest 横幅升 1.3.0；README 与 AGENTS 同步。
+- 构建：PyInstaller onefile 28,542,965 B；隔离 smoke（端口 8599）返回 `version=Mozunitor/1.3.0`。
+- 本机：`Mozunitor-prod\Mozunitor.exe` 备份为 `Mozunitor-1.2.0.exe`，替换后由启动脚本拉起；
+  `/api/setup/status` = 1.3.0，对端 M1K 为 online / write。
+- M1K：停进程 → 备份 `Mozunitor-1.2.0.exe` → scp 新 exe 到临时名 → 覆盖 `Mozunitor.exe` →
+  `Start-ScheduledTask Mozunitor`；`/api/setup/status` = 1.3.0，对端 online / write。
+- 真机文件共享验证（不是模拟）：本机新建共享 `E2E`（归档 30 天、快照 24h×7）；M1K 经
+  `/api/mesh/connect` 认证后 `fileshare=true` 且列出该共享；M1K 建同步任务后，本机写入
+  `from-local.txt` → M1K 出现且内容一致；M1K 写入 `from-m1k.txt` → 本机出现；本机对共享
+  `POST /api/fileshare/snapshot create` 成功（3 文件 / 66 B）。测试结束已删除任务、共享、目录与挂载。
+- 遗留：M1K 的 WebDAV 单文件上限仍是默认 50 MB（未在 M1K 点授权），映射大文件受限；同步与快照
+  不走 WebDAV，不受影响。M1K 计划任务会话下盘符在 SSH 会话不可见，实测属预期（盘符属于登录会话）。
