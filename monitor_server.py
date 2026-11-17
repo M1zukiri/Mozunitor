@@ -259,7 +259,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.2"
+SERVER_VERSION = "Mozunitor/1.3.3"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -3444,12 +3444,12 @@ def _mesh_prune_self_peers() -> None:
             SECURITY.mesh_peers.forget(rec.id)
 
 
-def _mesh_auth(peer: dict) -> dict:
-    """向对端证明身份；token 缓存到过期前 30 s。失败抛异常，由调用方标记离线。"""
+def _mesh_auth(peer: dict, force: bool = False) -> dict:
+    """向对端证明身份；token 缓存到过期前 60 s。失败抛异常，由调用方标记离线。"""
     pid = str(peer.get("id") or "")
     now = time.time()
     cached = MESH_TOKENS.get(pid)
-    if cached and float(cached.get("expires_at") or 0) > now + 30:
+    if not force and cached and float(cached.get("expires_at") or 0) > now + 60:
         return cached
     if not SECURITY.account.exists():
         raise RuntimeError("本机未创建节点账号")
@@ -3619,8 +3619,22 @@ def _fileshare_client(peer: dict) -> fileshare_protocol.FileshareClient:
         raise fileshare_protocol.FileshareError("E_AUTH", "需要控制级凭据才能访问文件")
 
     def _opener(_peer: dict):
-        return mesh_client.open_tunnel(rec.url, info["token"], "fileshare",
-                                       expected_fp=str(info.get("fp") or ""))[0]
+        # 长任务可能跨过会话 TTL：续连时用可能过期的 token 会被 401 拒绝，
+        # 这里强制重认证一次再重试，避免大目录任务卡在扫描阶段。
+        for attempt in (0, 1):
+            try:
+                token = _mesh_auth({"id": rec.id, "name": rec.name, "url": rec.url,
+                                    "fingerprint": rec.fingerprint,
+                                    "source": rec.source}, force=attempt > 0)
+                return mesh_client.open_tunnel(
+                    rec.url, str(token["token"]), "fileshare",
+                    expected_fp=str(token.get("fp") or ""))[0]
+            except mesh_client.MeshError as exc:
+                if attempt == 0 and int(getattr(exc, "status", 0) or 0) in (401, 403):
+                    MESH_TOKENS.pop(pid, None)
+                    continue
+                raise
+        raise RuntimeError("隧道打开失败")
 
     return fileshare_protocol.FileshareClient(peer, _opener)
 
