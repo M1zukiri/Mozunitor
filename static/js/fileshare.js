@@ -1,6 +1,6 @@
-// 1.3 文件共享窗口：本机共享目录管理、盘符挂载与远端共享列表。
-// 状态读 /api/fileshare/state；写操作走 /api/fileshare/share|mount|unmount（Cookie + CSRF，与 mesh 同一套）。
-// 窗口打开时 5 秒轮询，关闭即停；添加表单在轮询重绘的容器之外，填到一半不会被刷掉。
+// 1.3 文件共享窗口：本机共享目录管理、盘符挂载、远端共享列表与同步任务。
+// 状态读 /api/fileshare/state；写操作走 /api/fileshare/share|mount|unmount|sync（Cookie + CSRF，与 mesh 同一套）。
+// 窗口打开时 5 秒轮询，关闭即停；两个内联表单都在轮询重绘的容器之外，填到一半不会被刷掉。
 import { esc } from './format.js';
 import { authFetch, isReadOnly } from './api.js';
 import { askConfirm, toast } from './modal.js';
@@ -9,10 +9,12 @@ import { DATA } from './state.js';
 const POLL_MS = 5000;
 const RO_HINT = '只读会话：重新以管理员身份登录后可操作';
 const DEFAULT_LETTER = 'Z';
+const SYNC_MODE_LABEL = { both: '双向', pull: '只拉取' };
 
 let STATE = null;       // 最近一次 /api/fileshare/state 的响应
 let READ_ERROR = '';    // 最近一次读取失败原因（原样显示，后端错误不改写）
 let MOUNT_ERROR = '';   // 最近一次挂载/卸载失败原因
+let SYNC_TARGET = null; // 发起同步任务的远端共享 {peer_id,peer_name,share_id,share_name}
 let POLL = null;
 let BOUND = false;
 
@@ -126,7 +128,12 @@ function peersHTML() {
     const list = shares.length
       ? shares.map((s) => `<div class="fs-remote-share">`
         + `<span class="fs-remote-name" title="${esc(s.name)}">${esc(s.name)}</span>`
-        + `${accessBadge(s.access)}</div>`).join('')
+        + `${accessBadge(s.access)}`
+        + `<button type="button" class="btn btn-sm fs-remote-sync" data-fs-sync-open="1"`
+        + ` data-peer-id="${esc(p.id)}" data-peer-name="${esc(p.name || p.id)}"`
+        + ` data-share-id="${esc(s.id)}" data-share-name="${esc(s.name)}"`
+        + `${roAttr()}>同步…</button>`
+        + `</div>`).join('')
       : '<div class="empty">该设备还没有共享目录</div>';
     const body = support
       ? '<div class="empty">该设备不支持文件共享（1.2 旧节点，只放行服务隧道）。</div>'
@@ -140,6 +147,213 @@ function peersHTML() {
       + `<span class="fs-device-meta">${esc(meta)}</span>
         </div>${body}</div>`;
   }).join('');
+}
+
+/* ---------------------------------------------------------------- 同步任务 */
+
+function syncTasks() {
+  const sync = (STATE && STATE.sync) || null;
+  return Array.isArray(sync && sync.tasks) ? sync.tasks : [];
+}
+
+/* 同步进度里的字节数常小于 1 MB：按 B/KB/MB/GB 逐级显示，不四舍五入成 0 MB。 */
+function fmtSize(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+function syncProgressHTML(t) {
+  const pr = (t && t.progress) || {};
+  const done = Number(pr.done || 0);
+  const total = Number(pr.total || 0);
+  const bits = [`${done}/${total} 文件`];
+  if (pr.bytes) bits.push(fmtSize(pr.bytes));
+  if (pr.speed_bps) bits.push(`${fmtSize(pr.speed_bps)}/s`);
+  const text = bits.join(' · ');
+  if (!pr.running) return `<div class="fs-task-progress-text">${esc(text)}</div>`;
+  const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(done / total * 100))) : 0;
+  return `<div class="fs-progress" title="${esc(text)}"><span style="width:${pct}%"></span></div>`
+    + `<div class="fs-task-progress-text">${esc(text)}${pr.phase ? ' · ' + esc(pr.phase) : ''}</div>`;
+}
+
+function syncStatsHTML(t) {
+  const st = (t && t.stats) || {};
+  const bits = [];
+  if (st.files != null) bits.push(`文件 ${esc(st.files)}`);
+  if (st.bytes_in != null || st.bytes_out != null) {
+    bits.push(`↓ ${fmtSize(st.bytes_in)} ↑ ${fmtSize(st.bytes_out)}`);
+  }
+  if (st.conflicts) bits.push(`冲突 ${esc(st.conflicts)}`);
+  if (st.deletes) bits.push(`删除 ${esc(st.deletes)}`);
+  return bits.length ? `<div class="fs-task-stats">${bits.join(' · ')}</div>` : '';
+}
+
+function syncTaskHTML(t) {
+  const id = String(t.id || '');
+  const running = !!(t.progress && t.progress.running);
+  const err = String(t.error || '');
+  const paused = t.enabled === false;
+  const state = err
+    ? `<div class="fs-task-state bad">错误：${esc(err)}</div>`
+    : running
+      ? '<div class="fs-task-state run">运行中</div>'
+      : `<div class="fs-task-state">空闲${t.last_ok ? ' · 最近成功 ' +
+        esc(ago(t.last_ok)) : ''}</div>`;
+  const mode = SYNC_MODE_LABEL[t.mode] || t.mode || '双向';
+  const target = [t.peer_name || t.peer_id || '', t.share_name || '']
+    .filter(Boolean).join(' · ');
+  const actions = '<div class="fs-task-actions">'
+    + `<button type="button" class="btn btn-sm" data-fs-sync-run="${esc(id)}"${roAttr()}>立即同步</button>`
+    + `<button type="button" class="btn btn-sm" data-fs-sync-toggle="${esc(id)}"`
+    + ` data-enable="${paused ? '1' : '0'}"${roAttr()}>${paused ? '继续' : '暂停'}</button>`
+    + `<button type="button" class="btn btn-sm danger" data-fs-sync-remove="${esc(id)}"`
+    + ` data-name="${esc(t.name || id)}"${roAttr()}>删除</button>`
+    + '</div>';
+  return `<div class="fs-task${err ? ' bad' : ''}" data-fs-task="${esc(id)}"`
+    + ` data-state="${running ? 'run' : err ? 'error' : 'idle'}">
+      <div class="fs-task-main">
+        <div class="fs-task-title"><strong>${esc(t.name || id)}</strong>`
+    + `<span class="badge badge--${t.mode === 'pull' ? 'warning' : 'info'}">${esc(mode)}</span>`
+    + (paused ? '<span class="badge">已暂停</span>' : '')
+    + `</div>
+        <div class="fs-path" title="${esc(t.local_path || '')}">${esc(t.local_path || '')}</div>`
+    + `<div class="fs-task-meta" title="${esc(target)}">${esc(target || '对端 · 共享未知')}</div>`
+    + state + syncProgressHTML(t) + syncStatsHTML(t)
+    + `</div>${actions}</div>`;
+}
+
+function syncTasksHTML() {
+  const un = unavailableHTML();
+  if (un) return un;
+  const tasks = syncTasks();
+  if (!tasks.length) {
+    const backendHint = STATE && !('sync' in STATE)
+      ? '<div class="noterow">当前后端未提供同步状态（需要 1.3 阶段二后端）。</div>'
+      : '';
+    return '<div class="empty">还没有同步任务：在右侧设备卡片展开远端共享目录，点「同步…」新建。</div>'
+      + backendHint;
+  }
+  return tasks.map(syncTaskHTML).join('');
+}
+
+function syncFormHTML() {
+  const t = SYNC_TARGET || {};
+  const title = `${t.peer_name || '对端'} · ${t.share_name || '共享'}`;
+  return `<div class="fs-sync-form-box">
+      <div class="fs-sync-target">目标：<strong>${esc(title)}</strong></div>
+      <label class="fs-field"><span class="fs-field-label">名称</span>
+        <input id="fs-sync-name" type="text" spellcheck="false" value="${esc(title)}"></label>
+      <label class="fs-field"><span class="fs-field-label">本地目录</span>
+        <div class="fs-path-row"><input id="fs-sync-path" type="text" spellcheck="false"
+          placeholder="D:\\Docs"><button type="button" class="btn btn-sm" id="fs-sync-browse">浏览…</button></div>
+      </label>
+      <label class="fs-field"><span class="fs-field-label">模式</span>
+        <select id="fs-sync-mode">
+          <option value="both">双向</option>
+          <option value="pull">只拉取</option>
+        </select></label>
+      <p class="fs-msg" id="fs-sync-msg" role="status"></p>
+      <div class="fs-form-actions">
+        <button type="button" class="btn btn-sm" id="fs-sync-cancel">取消</button>
+        <button type="button" class="btn btn-sm btn-primary" id="fs-sync-save"${roAttr()}>创建同步任务</button>
+      </div>
+    </div>`;
+}
+
+function openSyncForm(target) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  SYNC_TARGET = target || null;
+  const form = $('#fs-sync-form');
+  if (!form) return;
+  form.innerHTML = syncFormHTML();
+  form.hidden = false;
+  const name = $('#fs-sync-name');
+  if (name) {
+    name.focus();
+    if (name.select) name.select();
+  }
+}
+
+function closeSyncForm() {
+  const form = $('#fs-sync-form');
+  if (!form) return;
+  form.hidden = true;
+  form.innerHTML = '';
+  SYNC_TARGET = null;
+}
+
+function setSyncMsg(text, tone) {
+  const el = $('#fs-sync-msg');
+  if (!el) return;
+  el.textContent = text || '';
+  el.dataset.tone = tone || '';
+}
+
+async function saveSync(btn) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  const t = SYNC_TARGET || {};
+  const name = String(($('#fs-sync-name') || {}).value || '').trim();
+  const local = String(($('#fs-sync-path') || {}).value || '').trim();
+  const mode = String(($('#fs-sync-mode') || {}).value || 'both');
+  if (!t.peer_id || !t.share_id) {
+    return setSyncMsg('缺少目标设备或共享，请重新从远端共享目录发起', 'bad');
+  }
+  if (!name) return setSyncMsg('请填任务名称', 'bad');
+  if (!local) return setSyncMsg('请选择或填写本地目录', 'bad');
+  if (!isAbsolutePath(local)) return setSyncMsg('本地目录需要绝对路径，例如 D:\\Docs', 'bad');
+  if (btn) btn.disabled = true;
+  setSyncMsg('');
+  try {
+    const d = await postJSON('/api/fileshare/sync', {
+      op: 'add', name, local_path: local, mode,
+      peer_id: t.peer_id, peer_name: t.peer_name || '',
+      share_id: t.share_id, share_name: t.share_name || '',
+      remote_path: '',
+    });
+    if (Array.isArray(d.tasks)) STATE = Object.assign({}, STATE, { sync: { tasks: d.tasks } });
+    toast(`已创建同步任务 ${name}`, 'ok');
+    closeSyncForm();
+    await refresh();
+  } catch (e) {
+    setSyncMsg(`创建失败：${e}`, 'bad');
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function syncOp(op, id, extra, btn) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postJSON('/api/fileshare/sync', Object.assign({ op, id }, extra || {}));
+    if (Array.isArray(d.tasks)) STATE = Object.assign({}, STATE, { sync: { tasks: d.tasks } });
+    await refresh();
+  } catch (e) {
+    toast(`同步操作失败：${e}`, 'bad');
+    if (btn) btn.disabled = false;
+  }
+}
+
+function runSync(id, btn) { return syncOp('run', id, {}, btn); }
+
+function toggleSync(id, enabled, btn) { return syncOp('update', id, { enabled }, btn); }
+
+async function removeSync(id, name, btn) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  const ok = await askConfirm({
+    title: `删除同步任务「${name}」？`,
+    message: '只删除同步任务，不会删除任何一端的文件。',
+    code: 'FILESHARE_SYNC_REMOVE',
+    badge: '同步',
+    detail: '已同步的文件保持现状。',
+    ok: '删除',
+    danger: true,
+  });
+  if (!ok) return;
+  return syncOp('remove', id, {}, btn);
 }
 
 function formHTML() {
@@ -165,7 +379,7 @@ function formHTML() {
 
 function skeletonHTML() {
   const roNote = isReadOnly()
-    ? `<p class="warnrow bad fs-ro" id="fs-ro">只读会话：挂载 / 卸载 / 添加 / 删除已禁用；用用户名 + 口令重新登录可恢复。</p>`
+    ? `<p class="warnrow bad fs-ro" id="fs-ro">只读会话：挂载 / 卸载 / 添加 / 删除 / 同步已禁用；用用户名 + 口令重新登录可恢复。</p>`
     : '<p class="warnrow bad fs-ro hidden" id="fs-ro"></p>';
   return roNote
     + '<div id="fs-status"></div>'
@@ -180,7 +394,12 @@ function skeletonHTML() {
     + '<section class="fs-col">'
     + '<div class="fs-col-head"><h3>设备与共享</h3><span class="count" id="fs-peer-count"></span></div>'
     + '<div class="fs-list" id="fs-peers"></div>'
-    + '</section></div>';
+    + '</section></div>'
+    + '<section class="fs-sync" id="fs-sync">'
+    + '<div class="fs-col-head"><h3>同步任务</h3><span class="count" id="fs-sync-count"></span></div>'
+    + '<div class="fs-sync-list" id="fs-sync-list"></div>'
+    + '<div id="fs-sync-form" hidden></div>'
+    + '</section>';
 }
 
 /* 只重绘数据区：添加表单与用户输入不在替换范围内，轮询不会打断填写。 */
@@ -198,6 +417,10 @@ function paint() {
   if (sc) sc.textContent = String(((STATE && STATE.shares) || []).length);
   const pc = $('#fs-peer-count');
   if (pc) pc.textContent = String(((STATE && STATE.peers) || []).length);
+  const syncList = $('#fs-sync-list');
+  if (syncList) syncList.innerHTML = syncTasksHTML();
+  const syncCount = $('#fs-sync-count');
+  if (syncCount) syncCount.textContent = String(syncTasks().length);
   const ro = $('#fs-ro');
   if (ro) ro.classList.toggle('hidden', !isReadOnly());
 }
@@ -281,12 +504,13 @@ function closeForm(reset) {
   setFormMsg('');
 }
 
-async function browse() {
-  const input = $('#fs-path');
+/* 原生目录选择：壳里走 pywebview.choose_folder()，浏览器里回退纯文本框并提示。 */
+async function pickFolder(inputSel, msgSetter) {
+  const input = $(inputSel);
   const api = window.pywebview && window.pywebview.api;
   const picker = api && api.choose_folder;
   if (!picker) {
-    setFormMsg('当前环境不支持系统目录选择（浏览器访问），请直接输入绝对路径', 'warn');
+    msgSetter('当前环境不支持系统目录选择（浏览器访问），请直接输入绝对路径', 'warn');
     return;
   }
   try {
@@ -296,9 +520,13 @@ async function browse() {
       input.focus();
     }
   } catch (e) {
-    setFormMsg(`目录选择失败：${e}`, 'bad');
+    msgSetter(`目录选择失败：${e}`, 'bad');
   }
 }
+
+function browse() { return pickFolder('#fs-path', setFormMsg); }
+
+function browseSync() { return pickFolder('#fs-sync-path', setSyncMsg); }
 
 async function mount(btn) {
   if (isReadOnly()) return toast(RO_HINT, 'warn');
@@ -426,6 +654,30 @@ function onClick(e) {
   }
   if (e.target.closest('#fileshare-close') || e.target === box()) return closeFileshare();
   if (!fileshareOpen()) return;
+  const syncOpen = e.target.closest('[data-fs-sync-open]');
+  if (syncOpen) {
+    return openSyncForm({
+      peer_id: syncOpen.dataset.peerId,
+      peer_name: syncOpen.dataset.peerName,
+      share_id: syncOpen.dataset.shareId,
+      share_name: syncOpen.dataset.shareName,
+    });
+  }
+  if (e.target.closest('#fs-sync-cancel')) return closeSyncForm();
+  const syncSave = e.target.closest('#fs-sync-save');
+  if (syncSave) return saveSync(syncSave);
+  if (e.target.closest('#fs-sync-browse')) return browseSync();
+  const syncRun = e.target.closest('[data-fs-sync-run]');
+  if (syncRun) return runSync(syncRun.dataset.fsSyncRun, syncRun);
+  const syncToggle = e.target.closest('[data-fs-sync-toggle]');
+  if (syncToggle) {
+    return toggleSync(syncToggle.dataset.fsSyncToggle,
+      syncToggle.dataset.enable === '1', syncToggle);
+  }
+  const syncRemove = e.target.closest('[data-fs-sync-remove]');
+  if (syncRemove) {
+    return removeSync(syncRemove.dataset.fsSyncRemove, syncRemove.dataset.name, syncRemove);
+  }
   if (e.target.closest('#fs-add-toggle')) return openForm();
   if (e.target.closest('#fs-cancel')) return closeForm(true);
   const save = e.target.closest('#fs-save');
@@ -445,7 +697,14 @@ export function bindFileshare() {
   document.addEventListener('click', onClick);
   document.addEventListener('keydown', (e) => {
     if (!fileshareOpen()) return;
-    if (e.key === 'Escape') return closeFileshare();
+    if (e.key === 'Escape') {
+      // 先收内联表单，再关窗口：避免填到一半被 Esc 直接丢掉上下文
+      const syncForm = $('#fs-sync-form');
+      if (syncForm && !syncForm.hidden) return closeSyncForm();
+      const addForm = $('#fs-form');
+      if (addForm && !addForm.hidden) return closeForm(true);
+      return closeFileshare();
+    }
     if (e.key === 'Enter' && e.target && e.target.id === 'fs-letter') {
       e.preventDefault();
       const btn = $('[data-fs-mount]');

@@ -755,3 +755,54 @@ pre.optext.prose { font-family: inherit; font-size: 12px; line-height: 1.65; }
   .fs-cols { grid-template-columns: minmax(0, 1fr); }
   .fs-list { max-height: none; }
 }
+
+/* ---------------------------------------------------------------- 文件共享 · 同步（1.3 阶段二） */
+/* 同步任务区块在两列之下整宽；任务行左信息右操作，窄屏改单列。 */
+.fs-sync {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  padding: 8px 10px; border: 2px solid var(--edge); background: rgba(255, 255, 255, .16);
+}
+.fs-sync .fs-col-head { padding-bottom: 4px; }
+.fs-sync-list {
+  display: flex; flex-direction: column; gap: 6px; min-height: 0;
+  max-height: 30vh; overflow-y: auto;
+}
+.fs-sync-list .empty { padding: 6px 2px; }
+.fs-task {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px;
+  align-items: start; padding: 6px 8px;
+  border: 1px solid var(--edge); background: var(--panel-3);
+}
+.fs-task.bad { border-left: 4px solid var(--red); }
+.fs-task-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fs-task-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; }
+.fs-task-meta {
+  font-size: 10.5px; color: var(--ink-faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.fs-task-state { font-size: 10.5px; color: var(--ink-faint); }
+.fs-task-state.run { color: var(--warn-ink); }
+.fs-task-state.bad { color: var(--red-ink); word-break: break-word; }
+.fs-task-progress-text {
+  font-size: 10.5px; color: var(--ink-faint); font-variant-numeric: tabular-nums;
+}
+.fs-task-stats { font-size: 10px; color: var(--ink-faint); }
+.fs-progress { height: 8px; border: 1px solid var(--edge); background: var(--panel); }
+.fs-progress > span { display: block; height: 100%; background: var(--amber); }
+.fs-task-actions { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
+.fs-task-actions .btn { height: 26px; font-size: 11px; padding: 0 7px; }
+.fs-sync-form-box {
+  display: flex; flex-direction: column; gap: 6px;
+  padding-top: 6px; border-top: 1px solid rgba(15, 26, 28, .3);
+}
+.fs-sync-target { font-size: 11.5px; color: var(--ink-soft); }
+.fs-remote-share .fs-remote-sync {
+  flex: none; margin-left: auto;
+  height: 22px; font-size: 10.5px; padding: 0 6px;
+}
+
+@media (max-width: 860px) {
+  .fs-task { grid-template-columns: minmax(0, 1fr); }
+  .fs-task-actions { flex-direction: row; flex-wrap: wrap; align-items: center; }
+  .fs-sync-list { max-height: none; }
+}
