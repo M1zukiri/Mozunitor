@@ -806,3 +806,107 @@ pre.optext.prose { font-family: inherit; font-size: 12px; line-height: 1.65; }
   .fs-task-actions { flex-direction: row; flex-wrap: wrap; align-items: center; }
   .fs-sync-list { max-height: none; }
 }
+
+/* ---------------------------------------------------------------- 文件共享 · 快照/归档（1.3） */
+/* 共享卡片：归档/快照徽标 + 快照/编辑/删除三个行内动作。 */
+.fs-share { align-items: flex-start; }
+.fs-share-badge { flex: none; }
+.fs-share-actions {
+  display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end;
+  flex: none; max-width: 45%;
+}
+.fs-share-actions .btn { height: 24px; font-size: 10.5px; padding: 0 6px; }
+
+/* 共享表单：归档/快照设置 */
+.fs-form-title { font-size: 11.5px; font-weight: 700; color: var(--ink-soft); }
+.fs-field-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
+
+/* 快照面板（窗口内抽屉，整宽，位于两列与同步任务之间） */
+.fs-snap {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  padding: 8px 10px; border: 2px solid var(--edge); background: rgba(255, 255, 255, .16);
+}
+.fs-snap[hidden] { display: none !important; }
+.fs-snap-head {
+  display: flex; align-items: baseline; gap: 8px;
+  padding-bottom: 4px; border-bottom: 1px solid rgba(15, 26, 28, .3);
+}
+.fs-snap-head h3 { font-size: 12px; font-weight: 700; letter-spacing: .06em; }
+.fs-snap-head .count {
+  margin-left: auto; font-size: 11px; color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+.fs-snap-head .btn { height: 24px; font-size: 10.5px; padding: 0 7px; }
+.fs-snap-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.fs-snap-toolbar .hint { font-size: 10.5px; color: var(--ink-soft); }
+.fs-snap-list {
+  display: flex; flex-direction: column; gap: 4px; min-height: 0;
+  max-height: 28vh; overflow-y: auto;
+}
+.fs-snap-list .empty { padding: 6px 2px; }
+.fs-snap-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border: 1px solid var(--edge); background: var(--panel-3);
+}
+.fs-snap-main { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.fs-snap-time { font-size: 12px; font-variant-numeric: tabular-nums; }
+.fs-snap-meta { font-size: 10.5px; color: var(--ink-faint); white-space: nowrap; }
+.fs-snap-row .btn { margin-left: auto; height: 24px; font-size: 10.5px; padding: 0 7px; }
+
+/* 恢复确认层：遮住整个文件共享窗口，完整名单可滚动 */
+.fs-confirm {
+  position: fixed; inset: 0; z-index: 92;
+  display: grid; place-items: center; padding: 20px;
+  background: rgba(4, 8, 9, .86);
+}
+.fs-confirm-box {
+  display: flex; flex-direction: column; gap: 8px;
+  width: min(760px, 100%); max-height: 86vh; padding: 12px 14px;
+  border: 2px solid var(--edge); background: var(--panel); color: var(--ink);
+}
+.fs-confirm-head h3 { font-size: 15px; font-weight: 700; letter-spacing: .02em; }
+.fs-confirm-note { margin: 4px 0 0; font-size: 12px; color: var(--ink-soft); }
+.fs-restore-list {
+  flex: 1; min-height: 0; overflow-y: auto;
+  border: 2px solid var(--edge); background: rgba(255, 255, 255, .22);
+}
+.fs-restore-row {
+  display: grid; grid-template-columns: 48px minmax(0, 1fr) auto;
+  align-items: baseline; gap: 8px; padding: 3px 8px;
+  border-bottom: 1px solid rgba(15, 26, 28, .2); font-size: 11.5px;
+}
+.fs-restore-row:last-child { border-bottom: 0; }
+.fs-restore-action {
+  justify-self: start; padding: 0 4px; white-space: nowrap;
+  border: 1px solid var(--edge); color: var(--ink-soft); font-size: 10px;
+}
+.fs-restore-action[data-action="restore"] { color: var(--ok-ink); border-color: var(--ok); }
+.fs-restore-action[data-action="overwrite"] { color: var(--warn-ink); border-color: var(--amber); }
+.fs-restore-action[data-action="skip"] { color: var(--ink-faint); }
+.fs-restore-action[data-action="extra"] { color: var(--info-ink); border-color: var(--info-ink); }
+.fs-restore-path {
+  min-width: 0; word-break: break-all; font-family: var(--mono); font-size: 11px;
+  color: var(--ink-soft);
+}
+.fs-restore-size {
+  white-space: nowrap; font-size: 10.5px; color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+.fs-restore-extra { display: flex; flex-direction: column; gap: 2px; }
+.fs-restore-extra .warnrow { margin: 0; }
+.fs-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* 同步任务：等待/重试/暂停态的配色与倒计时 */
+.fs-task.paused { opacity: .62; }
+.fs-task-state.wait, .fs-task-state.retry { color: var(--warn-ink); }
+.fs-countdown {
+  font-variant-numeric: tabular-nums; color: var(--ink);
+  border-bottom: 1px dotted var(--edge);
+}
+
+@media (max-width: 860px) {
+  .fs-field-grid { grid-template-columns: minmax(0, 1fr); }
+  .fs-share-actions { max-width: none; }
+  .fs-restore-row { grid-template-columns: 46px minmax(0, 1fr); }
+  .fs-restore-size { grid-column: 2; }
+}

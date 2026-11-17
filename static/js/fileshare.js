@@ -10,12 +10,17 @@ const POLL_MS = 5000;
 const RO_HINT = '只读会话：重新以管理员身份登录后可操作';
 const DEFAULT_LETTER = 'Z';
 const SYNC_MODE_LABEL = { both: '双向', pull: '只拉取' };
+const SNAP_ACTION_LABEL = { restore: '恢复', overwrite: '覆盖', skip: '跳过', extra: '保留' };
+const SNAPSHOT_HOURS = [[0, '关闭'], [1, '1 小时'], [6, '6 小时'], [24, '24 小时'], [72, '72 小时']];
 
 let STATE = null;       // 最近一次 /api/fileshare/state 的响应
 let READ_ERROR = '';    // 最近一次读取失败原因（原样显示，后端错误不改写）
 let MOUNT_ERROR = '';   // 最近一次挂载/卸载失败原因
 let SYNC_TARGET = null; // 发起同步任务的远端共享 {peer_id,peer_name,share_id,share_name}
+let SHARE_EDIT_ID = null; // 非空 = 共享表单处于编辑态
+let SNAP = null;        // 快照面板：{id,name,snapshots,loaded,error}
 let POLL = null;
+let TICK = null;        // 同步「下次重试」倒计时（1 秒）
 let BOUND = false;
 
 const $ = (s) => document.querySelector(s);
@@ -87,6 +92,18 @@ function statusHTML() {
     + '</div>' + limitHint() + errHtml;
 }
 
+/* 归档/快照设置 → 卡片徽标；老后端没有这三个字段时不显示徽标（降级不报错）。 */
+function shareBadge(s) {
+  const hasAny = s.archive_days != null || s.snapshot_hours != null || s.snapshot_keep != null;
+  if (!hasAny) return '';
+  const days = s.archive_days != null ? Number(s.archive_days) : 30;
+  const hours = s.snapshot_hours != null ? Number(s.snapshot_hours) : 24;
+  const keep = s.snapshot_keep != null ? Number(s.snapshot_keep) : 7;
+  const archive = days > 0 ? `归档 ${days} 天` : '无归档';
+  const snap = hours > 0 ? `快照 ${hours}h×${keep}` : '无快照';
+  return `<span class="badge badge--info fs-share-badge">${esc(archive)} · ${esc(snap)}</span>`;
+}
+
 function sharesHTML() {
   const un = unavailableHTML();
   if (un) return un;
@@ -99,12 +116,18 @@ function sharesHTML() {
       ? '<span class="badge badge--warning">已停用</span>'
       : '<span class="badge badge--ok">已启用</span>')
     + (s.error ? '<span class="badge badge--blocked">异常</span>' : '')
+    + shareBadge(s)
     + `</div>
         <div class="fs-path" title="${esc(s.path)}">${esc(s.path)}</div>`
     + (s.error ? `<div class="fs-share-err">${esc(s.error)}</div>` : '')
     + `</div>
-      <button type="button" class="btn btn-sm danger" data-fs-remove="${esc(s.id)}"
-        data-fs-name="${esc(s.name)}"${roAttr()}>删除</button>
+      <div class="fs-share-actions">
+        <button type="button" class="btn btn-sm" data-fs-snap-open="${esc(s.id)}"
+          data-name="${esc(s.name)}">快照</button>
+        <button type="button" class="btn btn-sm" data-fs-edit="${esc(s.id)}"${roAttr()}>编辑</button>
+        <button type="button" class="btn btn-sm danger" data-fs-remove="${esc(s.id)}"
+          data-fs-name="${esc(s.name)}"${roAttr()}>删除</button>
+      </div>
     </div>`).join('');
 }
 
@@ -166,7 +189,76 @@ function fmtSize(v) {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
-function syncProgressHTML(t) {
+/* 同步任务状态：后端新字段 state 优先；老后端没有时按 error/enabled/progress 推断。 */
+function syncStateKey(t) {
+  const explicit = String((t && t.state) || '').toLowerCase();
+  if (explicit) return explicit;
+  if (t.error) return 'error';
+  if (t.enabled === false) return 'paused';
+  const pr = (t && t.progress) || {};
+  if (pr.running) return pr.phase ? 'transferring' : 'scanning';
+  return 'idle';
+}
+
+function fmtCountdown(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/* resume 的形态由后端定：兼容数字、[已传, 总量]、{done,total} 三种；0/空表示无。 */
+function resumeText(resume) {
+  if (resume == null || resume === 0 || resume === '' || resume === false) return '';
+  if (Array.isArray(resume)) {
+    if (!resume.length) return '';
+    return `当前文件 ${fmtSize(resume[0])} / ${fmtSize(resume[1])}`;
+  }
+  if (typeof resume === 'object') {
+    const done = resume.done ?? resume.transferred ?? resume.current ?? resume[0];
+    const total = resume.total ?? resume.size ?? resume[1];
+    if (done == null && total == null) return '';
+    return `当前文件 ${fmtSize(done)} / ${fmtSize(total)}`;
+  }
+  const n = Number(resume);
+  return Number.isFinite(n) && n > 0 ? `当前文件已传 ${fmtSize(n)}` : '';
+}
+
+function nextTryText(epoch) {
+  const left = Number(epoch) - Date.now() / 1000;
+  return left <= 0 ? '即将重试' : fmtCountdown(left);
+}
+
+function syncStateHTML(t, stateKey) {
+  const err = String(t.error || '');
+  const reason = String(t.waiting_reason || '');
+  const nextTry = Number(t.next_try || 0);
+  if (stateKey === 'waiting') {
+    const cd = nextTry
+      ? `，下次重试 <span class="fs-countdown" data-fs-next-try="${esc(nextTry)}">`
+        + `${esc(nextTryText(nextTry))}</span>`
+      : '';
+    return `<div class="fs-task-state wait">等待对端（${esc(reason || '原因未知')}${cd}）</div>`;
+  }
+  if (stateKey === 'retrying') {
+    const tries = (t && (t.retries ?? t.retry_count ?? t.attempts ?? t.attempt ?? t.tries))
+      ?? (t && t.progress ? t.progress.attempts : undefined);
+    const n = tries != null && Number(tries) > 0 ? `（第 ${esc(tries)} 次）` : '';
+    return `<div class="fs-task-state retry">重试中${n}${reason ? ' · ' + esc(reason) : ''}</div>`;
+  }
+  if (stateKey === 'transferring') {
+    const extra = resumeText(t.resume);
+    return `<div class="fs-task-state run">传输中${extra ? ' · ' + esc(extra) : ''}</div>`;
+  }
+  if (stateKey === 'scanning') return '<div class="fs-task-state run">扫描中</div>';
+  if (stateKey === 'error') {
+    return `<div class="fs-task-state bad">错误：${esc(err || reason || '未知错误')}</div>`;
+  }
+  if (stateKey === 'paused') return '<div class="fs-task-state">已暂停</div>';
+  return `<div class="fs-task-state">空闲${t.last_ok ? ' · 最近成功 ' +
+    esc(ago(t.last_ok)) : ''}</div>`;
+}
+
+function syncProgressHTML(t, stateKey) {
   const pr = (t && t.progress) || {};
   const done = Number(pr.done || 0);
   const total = Number(pr.total || 0);
@@ -174,7 +266,9 @@ function syncProgressHTML(t) {
   if (pr.bytes) bits.push(fmtSize(pr.bytes));
   if (pr.speed_bps) bits.push(`${fmtSize(pr.speed_bps)}/s`);
   const text = bits.join(' · ');
-  if (!pr.running) return `<div class="fs-task-progress-text">${esc(text)}</div>`;
+  const active = pr.running || stateKey === 'scanning'
+    || stateKey === 'transferring' || stateKey === 'retrying';
+  if (!active) return `<div class="fs-task-progress-text">${esc(text)}</div>`;
   const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(done / total * 100))) : 0;
   return `<div class="fs-progress" title="${esc(text)}"><span style="width:${pct}%"></span></div>`
     + `<div class="fs-task-progress-text">${esc(text)}${pr.phase ? ' · ' + esc(pr.phase) : ''}</div>`;
@@ -194,27 +288,22 @@ function syncStatsHTML(t) {
 
 function syncTaskHTML(t) {
   const id = String(t.id || '');
-  const running = !!(t.progress && t.progress.running);
-  const err = String(t.error || '');
-  const paused = t.enabled === false;
-  const state = err
-    ? `<div class="fs-task-state bad">错误：${esc(err)}</div>`
-    : running
-      ? '<div class="fs-task-state run">运行中</div>'
-      : `<div class="fs-task-state">空闲${t.last_ok ? ' · 最近成功 ' +
-        esc(ago(t.last_ok)) : ''}</div>`;
+  const stateKey = syncStateKey(t);
+  const paused = stateKey === 'paused' || t.enabled === false;
   const mode = SYNC_MODE_LABEL[t.mode] || t.mode || '双向';
   const target = [t.peer_name || t.peer_id || '', t.share_name || '']
     .filter(Boolean).join(' · ');
   const actions = '<div class="fs-task-actions">'
     + `<button type="button" class="btn btn-sm" data-fs-sync-run="${esc(id)}"${roAttr()}>立即同步</button>`
     + `<button type="button" class="btn btn-sm" data-fs-sync-toggle="${esc(id)}"`
-    + ` data-enable="${paused ? '1' : '0'}"${roAttr()}>${paused ? '继续' : '暂停'}</button>`
+    + ` data-enable="${t.enabled === false ? '1' : '0'}"${roAttr()}>${t.enabled === false ? '继续' : '暂停'}</button>`
     + `<button type="button" class="btn btn-sm danger" data-fs-sync-remove="${esc(id)}"`
     + ` data-name="${esc(t.name || id)}"${roAttr()}>删除</button>`
     + '</div>';
-  return `<div class="fs-task${err ? ' bad' : ''}" data-fs-task="${esc(id)}"`
-    + ` data-state="${running ? 'run' : err ? 'error' : 'idle'}">
+  const cls = 'fs-task'
+    + (stateKey === 'error' ? ' bad' : '')
+    + (paused ? ' paused' : '');
+  return `<div class="${cls}" data-fs-task="${esc(id)}" data-state="${esc(stateKey)}">
       <div class="fs-task-main">
         <div class="fs-task-title"><strong>${esc(t.name || id)}</strong>`
     + `<span class="badge badge--${t.mode === 'pull' ? 'warning' : 'info'}">${esc(mode)}</span>`
@@ -222,7 +311,7 @@ function syncTaskHTML(t) {
     + `</div>
         <div class="fs-path" title="${esc(t.local_path || '')}">${esc(t.local_path || '')}</div>`
     + `<div class="fs-task-meta" title="${esc(target)}">${esc(target || '对端 · 共享未知')}</div>`
-    + state + syncProgressHTML(t) + syncStatsHTML(t)
+    + syncStateHTML(t, stateKey) + syncProgressHTML(t, stateKey) + syncStatsHTML(t)
     + `</div>${actions}</div>`;
 }
 
@@ -356,19 +445,292 @@ async function removeSync(id, name, btn) {
   return syncOp('remove', id, {}, btn);
 }
 
-function formHTML() {
+/* 共享表单（添加/编辑共用）：名称、路径、权限 + 归档保留天数 / 快照频率 / 快照保留份数。 */
+/* ---------------------------------------------------------------- 快照 */
+
+function fmtSnapTime(ts, at) {
+  const m = String(ts || '').match(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`;
+  const sec = Number(at || 0);
+  if (sec > 0) {
+    const d = new Date(sec * 1000);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toLocaleString('zh-CN', { hour12: false });
+    }
+  }
+  return String(ts || '—');
+}
+
+function snapShare() {
+  if (!SNAP || !STATE) return null;
+  return (STATE.shares || []).find((s) => String(s.id) === String(SNAP.id)) || null;
+}
+
+function snapHintHTML() {
+  const share = snapShare();
+  if (!share || share.snapshot_hours == null) return '';
+  const hours = Number(share.snapshot_hours);
+  const keep = Number(share.snapshot_keep != null ? share.snapshot_keep : 7);
+  return hours > 0
+    ? `每 ${hours} 小时自动快照，保留 ${keep} 份。`
+    : '自动快照已关闭；下面可手动创建。';
+}
+
+function renderSnapPanel() {
+  const panel = $('#fs-snap');
+  if (!panel || !SNAP) return;
+  panel.hidden = false;
+  const title = $('#fs-snap-title');
+  if (title) title.textContent = `快照 · ${SNAP.name || SNAP.id}`;
+  const hint = $('#fs-snap-hint');
+  if (hint) hint.textContent = snapHintHTML();
+  const count = $('#fs-snap-count');
+  if (count) count.textContent = String((SNAP.snapshots || []).length);
+  const create = $('#fs-snap-create');
+  if (create) {
+    const ro = isReadOnly();
+    create.disabled = ro;
+    create.title = ro ? RO_HINT : '';
+  }
+  const list = $('#fs-snap-list');
+  if (!list) return;
+  if (SNAP.error) {
+    list.innerHTML = `<div class="empty fs-unavailable">快照读取失败：${esc(SNAP.error)}</div>`;
+    return;
+  }
+  if (!SNAP.loaded) {
+    list.innerHTML = '<div class="empty">载入中…</div>';
+    return;
+  }
+  const rows = SNAP.snapshots || [];
+  if (!rows.length) {
+    list.innerHTML = '<div class="empty">还没有快照：点「立即快照」创建一份。</div>';
+    return;
+  }
+  list.innerHTML = rows.map((s) => {
+    const ts = String(s.ts || '');
+    return `<div class="fs-snap-row" data-ts="${esc(ts)}">
+        <div class="fs-snap-main">
+          <strong class="fs-snap-time">${esc(fmtSnapTime(ts, s.at))}</strong>
+          <span class="fs-snap-meta">${esc(s.files != null ? s.files : 0)} 个文件 · `
+      + `${esc(fmtSize(s.bytes))}</span>
+        </div>
+        <button type="button" class="btn btn-sm" data-fs-snap-restore="${esc(ts)}"${roAttr()}>恢复</button>
+      </div>`;
+  }).join('');
+}
+
+function setSnapMsg(text, tone) {
+  const el = $('#fs-snap-msg');
+  if (!el) return;
+  el.textContent = text || '';
+  el.dataset.tone = tone || '';
+}
+
+function openSnapshots(id) {
+  const share = (STATE && (STATE.shares || []).find((s) => String(s.id) === String(id)));
+  if (!share) return toast('共享目录不存在，可能已被删除', 'bad');
+  SNAP = { id: String(share.id), name: share.name, snapshots: [], loaded: false, error: '' };
+  setSnapMsg('');
+  renderSnapPanel();
+  loadSnapshots();
+}
+
+function closeSnapshots() {
+  SNAP = null;
+  const panel = $('#fs-snap');
+  if (panel) panel.hidden = true;
+}
+
+async function loadSnapshots() {
+  const cur = SNAP;
+  if (!cur) return;
+  try {
+    const r = await authFetch(
+      `/api/fileshare/snapshot?share=${encodeURIComponent(cur.id)}`, { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (!SNAP || SNAP.id !== cur.id) return;
+    if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+    SNAP.snapshots = Array.isArray(d.snapshots) ? d.snapshots : [];
+    SNAP.error = '';
+  } catch (e) {
+    if (!SNAP || SNAP.id !== cur.id) return;
+    SNAP.error = String(e);
+  }
+  SNAP.loaded = true;
+  renderSnapPanel();
+}
+
+async function createSnapshot(btn) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  if (!SNAP) return;
+  if (btn) btn.disabled = true;
+  setSnapMsg('');
+  try {
+    await postJSON('/api/fileshare/snapshot', { op: 'create', share: SNAP.id });
+    toast('快照已创建', 'ok');
+    setSnapMsg('快照已创建。', 'ok');
+    await loadSnapshots();
+    await refresh();
+  } catch (e) {
+    setSnapMsg(`创建快照失败：${e}`, 'bad');
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* 恢复确认层：完整列出 plan 名单（恢复/覆盖/跳过逐行 + extra 单独提示）。 */
+function restoreConfirmHTML(plan) {
+  const files = Array.isArray(plan && plan.files) ? plan.files : [];
+  const extra = Array.isArray(plan && plan.extra) ? plan.extra : [];
+  const counts = (plan && plan.counts) || {};
+  const groupCount = (action) => (counts[action] != null
+    ? counts[action] : files.filter((f) => f.action === action).length);
+  const snap = plan && plan.snapshot;
+  // 后端 plan.snapshot 是时间戳字符串；也兼容 {ts, at} 对象
+  const snapTs = typeof snap === 'string' ? snap : (snap && snap.ts);
+  const snapAt = snap && typeof snap === 'object' ? snap.at : 0;
+  const restorable = files.filter((f) => f.action === 'restore' || f.action === 'overwrite');
+  const rows = files.map((f) => `<div class="fs-restore-row" data-action="${esc(f.action)}">
+      <span class="fs-restore-action" data-action="${esc(f.action)}">`
+    + `${esc(SNAP_ACTION_LABEL[f.action] || f.action || '—')}</span>
+      <span class="fs-restore-path" title="${esc(f.path)}">${esc(f.path)}</span>
+      <span class="fs-restore-size">${esc(fmtSize(f.size))}</span>
+    </div>`).join('');
+  const extraRows = extra.map((x) => `<div class="fs-restore-row" data-action="extra">
+      <span class="fs-restore-action" data-action="extra">保留</span>
+      <span class="fs-restore-path" title="${esc(x.path)}">${esc(x.path)}</span>
+      <span class="fs-restore-size">${esc(fmtSize(x.size))}</span>
+    </div>`).join('');
+  return `<div class="fs-confirm-box" role="dialog" aria-modal="true">
+      <div class="fs-confirm-head">
+        <h3>恢复快照 ${esc(fmtSnapTime(snapTs, snapAt))}</h3>
+        <p class="fs-confirm-note">按下面的名单恢复到共享「${esc(SNAP ? SNAP.name : '')}」：
+          恢复 ${groupCount('restore')} · 覆盖 ${groupCount('overwrite')} · 跳过 ${groupCount('skip')}。</p>
+      </div>
+      <div class="fs-restore-list">${rows || '<div class="empty">没有需要恢复的文件</div>'}</div>
+      ${extra.length
+    ? `<div class="fs-restore-extra">
+           <p class="warnrow bad">快照之后新增的文件，不会被删除（${extra.length} 个）：</p>
+           ${extraRows}</div>`
+    : '<p class="noterow">快照之后新增的文件，不会被删除。</p>'}
+      <p class="fs-msg" id="fs-restore-msg" role="status"></p>
+      <div class="fs-confirm-actions">
+        <button type="button" class="btn btn-sm" id="fs-restore-cancel">取消</button>
+        <button type="button" class="btn btn-sm btn-primary" id="fs-restore-ok"
+          ${restorable.length ? '' : 'disabled'}>确认恢复（${restorable.length} 个）</button>
+      </div>
+    </div>`;
+}
+
+function confirmRestore(plan) {
+  return new Promise((resolve) => {
+    const host = box();
+    if (!host) return resolve(false);
+    const old = $('#fs-restore-confirm');
+    if (old) old.remove();
+    const wrap = document.createElement('div');
+    wrap.className = 'fs-confirm';
+    wrap.id = 'fs-restore-confirm';
+    wrap.innerHTML = restoreConfirmHTML(plan);
+    host.appendChild(wrap);
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        settle(false);
+      }
+    };
+    const settle = (value) => {
+      wrap.remove();
+      document.removeEventListener('keydown', onKey, true);
+      resolve(value);
+    };
+    wrap.addEventListener('click', (e) => {
+      if (e.target === wrap) return settle(false);
+      if (e.target.closest('#fs-restore-cancel')) return settle(false);
+      const ok = e.target.closest('#fs-restore-ok');
+      if (ok) {
+        if (ok.disabled) return;
+        ok.disabled = true;
+        return settle(true);
+      }
+    });
+    document.addEventListener('keydown', onKey, true);
+    const okBtn = $('#fs-restore-ok');
+    if (okBtn && !okBtn.disabled) okBtn.focus();
+  });
+}
+
+async function restoreSnapshot(ts, btn) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  if (!SNAP) return;
+  const snapId = SNAP.id;
+  if (btn) btn.disabled = true;
+  try {
+    const planned = await postJSON('/api/fileshare/snapshot',
+      { op: 'plan', share: snapId, ts });
+    const plan = planned.plan || {};
+    const files = Array.isArray(plan.files) ? plan.files : [];
+    const paths = files.filter((f) => f.action === 'restore' || f.action === 'overwrite')
+      .map((f) => String(f.path || '')).filter(Boolean);
+    if (!paths.length) {
+      setSnapMsg('快照与当前目录一致，没有需要恢复的文件。', 'warn');
+      toast('没有需要恢复的文件', 'warn');
+      return;
+    }
+    const ok = await confirmRestore(plan);
+    if (!ok) return;
+    const done = await postJSON('/api/fileshare/snapshot',
+      { op: 'restore', share: snapId, ts, paths });
+    const result = done.result || {};
+    const errors = Array.isArray(result.errors) ? result.errors : [];
+    const text = `恢复完成：恢复 ${Number(result.restored || 0)} 个，覆盖 `
+      + `${Number(result.overwritten || 0)} 个，归档 ${Number(result.archived || 0)} 个`
+      + (errors.length ? `，${errors.length} 个失败` : '');
+    setSnapMsg(text + (errors.length ? `：${errors.slice(0, 3).map((e) => e.path).join('、')}` : ''),
+      errors.length ? 'bad' : 'ok');
+    toast(errors.length ? `恢复部分失败：${errors.length} 个文件` : '恢复完成', errors.length ? 'bad' : 'ok');
+    await refresh();
+    await loadSnapshots();
+  } catch (e) {
+    setSnapMsg(`恢复失败：${e}`, 'bad');
+    toast(`恢复失败：${e}`, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function formHTML(s) {
+  s = s || {};
+  const access = s.access === 'write' ? 'write' : 'read';
+  const days = s.archive_days != null ? Number(s.archive_days) : 30;
+  const hours = s.snapshot_hours != null ? Number(s.snapshot_hours) : 24;
+  const keep = s.snapshot_keep != null ? Number(s.snapshot_keep) : 7;
+  const hourOpts = SNAPSHOT_HOURS.map(([value, label]) =>
+    `<option value="${value}"${Number(hours) === value ? ' selected' : ''}>`
+    + `${esc(label)}</option>`).join('');
   return `<div class="fs-form-fields">
+      <div class="fs-form-title" id="fs-form-title">${s.id ? '编辑共享目录' : '添加共享目录'}</div>
       <label class="fs-field"><span class="fs-field-label">名称</span>
-        <input id="fs-name" type="text" spellcheck="false" placeholder="例如 文档"></label>
+        <input id="fs-name" type="text" spellcheck="false" placeholder="例如 文档"
+          value="${esc(s.name || '')}"></label>
       <label class="fs-field"><span class="fs-field-label">路径</span>
         <div class="fs-path-row"><input id="fs-path" type="text" spellcheck="false"
-          placeholder="D:\\Docs"><button type="button" class="btn btn-sm" id="fs-browse">浏览…</button></div>
+          placeholder="D:\\Docs" value="${esc(s.path || '')}"><button type="button"
+          class="btn btn-sm" id="fs-browse">浏览…</button></div>
       </label>
       <label class="fs-field"><span class="fs-field-label">权限</span>
         <select id="fs-access">
-          <option value="read">只读</option>
-          <option value="write">读写</option>
+          <option value="read"${access === 'read' ? ' selected' : ''}>只读</option>
+          <option value="write"${access === 'write' ? ' selected' : ''}>读写</option>
         </select></label>
+      <div class="fs-field-grid">
+        <label class="fs-field"><span class="fs-field-label">归档保留天数（0=关闭）</span>
+          <input id="fs-archive-days" type="number" min="0" max="3650" value="${esc(days)}"></label>
+        <label class="fs-field"><span class="fs-field-label">快照保留份数</span>
+          <input id="fs-snapshot-keep" type="number" min="1" max="100" value="${esc(keep)}"></label>
+      </div>
+      <label class="fs-field"><span class="fs-field-label">快照频率</span>
+        <select id="fs-snapshot-hours">${hourOpts}</select></label>
       <p class="fs-msg" id="fs-form-msg" role="status"></p>
       <div class="fs-form-actions">
         <button type="button" class="btn btn-sm" id="fs-cancel">取消</button>
@@ -379,7 +741,7 @@ function formHTML() {
 
 function skeletonHTML() {
   const roNote = isReadOnly()
-    ? `<p class="warnrow bad fs-ro" id="fs-ro">只读会话：挂载 / 卸载 / 添加 / 删除 / 同步已禁用；用用户名 + 口令重新登录可恢复。</p>`
+    ? `<p class="warnrow bad fs-ro" id="fs-ro">只读会话：挂载 / 卸载 / 添加 / 编辑 / 删除 / 快照创建与恢复 / 同步已禁用；用用户名 + 口令重新登录可恢复。</p>`
     : '<p class="warnrow bad fs-ro hidden" id="fs-ro"></p>';
   return roNote
     + '<div id="fs-status"></div>'
@@ -395,6 +757,16 @@ function skeletonHTML() {
     + '<div class="fs-col-head"><h3>设备与共享</h3><span class="count" id="fs-peer-count"></span></div>'
     + '<div class="fs-list" id="fs-peers"></div>'
     + '</section></div>'
+    + '<section class="fs-snap" id="fs-snap" hidden>'
+    + '<div class="fs-snap-head"><h3 id="fs-snap-title">快照</h3>'
+    + '<span class="count" id="fs-snap-count"></span>'
+    + '<button type="button" class="btn btn-sm" id="fs-snap-close">关闭</button></div>'
+    + '<div class="fs-snap-toolbar">'
+    + `<button type="button" class="btn btn-sm" id="fs-snap-create"${roAttr()}>立即快照</button>`
+    + '<span class="hint" id="fs-snap-hint"></span></div>'
+    + '<div class="fs-snap-list" id="fs-snap-list"></div>'
+    + '<p class="fs-msg" id="fs-snap-msg" role="status"></p>'
+    + '</section>'
     + '<section class="fs-sync" id="fs-sync">'
     + '<div class="fs-col-head"><h3>同步任务</h3><span class="count" id="fs-sync-count"></span></div>'
     + '<div class="fs-sync-list" id="fs-sync-list"></div>'
@@ -482,9 +854,18 @@ function formError(name, path) {
 
 /* ---------------------------------------------------------------- 写操作 */
 
-function openForm() {
+function findShare(id) {
+  return (STATE && (STATE.shares || []).find((s) => String(s.id) === String(id))) || null;
+}
+
+/* 打开共享表单：不传 id = 添加（默认 30 天 / 24 小时 / 7 份），传 id = 编辑并回填。 */
+function openForm(id) {
   const form = $('#fs-form');
   if (!form) return;
+  SHARE_EDIT_ID = id || null;
+  const share = SHARE_EDIT_ID ? findShare(SHARE_EDIT_ID) : null;
+  if (SHARE_EDIT_ID && !share) return toast('共享目录不存在，可能已被删除', 'bad');
+  form.innerHTML = formHTML(share || {});
   form.hidden = false;
   const name = $('#fs-name');
   if (name) name.focus();
@@ -494,14 +875,11 @@ function closeForm(reset) {
   const form = $('#fs-form');
   if (!form) return;
   form.hidden = true;
-  if (!reset) return;
-  ['#fs-name', '#fs-path'].forEach((sel) => {
-    const el = $(sel);
-    if (el) el.value = '';
-  });
-  const acc = $('#fs-access');
-  if (acc) acc.value = 'read';
-  setFormMsg('');
+  if (reset) {
+    SHARE_EDIT_ID = null;
+    form.innerHTML = formHTML({});
+    setFormMsg('');
+  }
 }
 
 /* 原生目录选择：壳里走 pywebview.choose_folder()，浏览器里回退纯文本框并提示。 */
@@ -567,19 +945,35 @@ async function unmount(btn) {
   }
 }
 
+function intOr(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
 async function saveShare(btn) {
   if (isReadOnly()) return toast(RO_HINT, 'warn');
   const name = String(($('#fs-name') || {}).value || '').trim();
   const path = String(($('#fs-path') || {}).value || '').trim();
   const access = String(($('#fs-access') || {}).value || 'read');
+  const archiveDays = intOr(($('#fs-archive-days') || {}).value, 30, 0, 3650);
+  const snapKeep = intOr(($('#fs-snapshot-keep') || {}).value, 7, 1, 100);
+  const snapHoursRaw = Number(($('#fs-snapshot-hours') || {}).value);
+  const snapHours = SNAPSHOT_HOURS.some(([v]) => v === snapHoursRaw) ? snapHoursRaw : 24;
   const bad = formError(name, path);
   if (bad) return setFormMsg(bad, 'bad');
   if (btn) btn.disabled = true;
   setFormMsg('');
+  const editing = !!SHARE_EDIT_ID;
+  const body = {
+    op: editing ? 'update' : 'add', name, path, access,
+    archive_days: archiveDays, snapshot_hours: snapHours, snapshot_keep: snapKeep,
+  };
+  if (editing) body.id = SHARE_EDIT_ID;
   try {
-    const d = await postJSON('/api/fileshare/share', { op: 'add', name, path, access });
+    const d = await postJSON('/api/fileshare/share', body);
     if (Array.isArray(d.shares)) STATE = Object.assign({}, STATE, { shares: d.shares });
-    toast(`已添加共享目录 ${name}`, 'ok');
+    toast(editing ? `已更新共享目录 ${name}` : `已添加共享目录 ${name}`, 'ok');
     closeForm(true);
     await refresh();
   } catch (e) {
@@ -619,6 +1013,20 @@ function stopPoll() {
     clearInterval(POLL);
     POLL = null;
   }
+  if (TICK) {
+    clearInterval(TICK);
+    TICK = null;
+  }
+}
+
+/* 每秒刷新「下次重试 mm:ss」；任务行本身仍随 5 秒 state 轮询重绘。 */
+function tickNextTry() {
+  document.querySelectorAll('#fs-sync-list [data-fs-next-try]').forEach((el) => {
+    const tryAt = Number(el.dataset.fsNextTry || 0);
+    if (!tryAt) return;
+    const left = tryAt - Date.now() / 1000;
+    el.textContent = left <= 0 ? '即将重试' : fmtCountdown(left);
+  });
 }
 
 export function openFileshare() {
@@ -635,6 +1043,8 @@ export function openFileshare() {
   paint();
   refresh();
   POLL = setInterval(refresh, POLL_MS);
+  TICK = setInterval(tickNextTry, 1000);
+  tickNextTry();
   const close = $('#fileshare-close');
   if (close) close.focus();
 }
@@ -642,6 +1052,9 @@ export function openFileshare() {
 export function closeFileshare() {
   const el = box();
   if (!el) return;
+  const confirm = $('#fs-restore-confirm');
+  if (confirm) confirm.remove();
+  closeSnapshots();
   el.classList.add('hidden');
   el.hidden = true;
   stopPoll();
@@ -683,6 +1096,17 @@ function onClick(e) {
   const save = e.target.closest('#fs-save');
   if (save) return saveShare(save);
   if (e.target.closest('#fs-browse')) return browse();
+  const edit = e.target.closest('[data-fs-edit]');
+  if (edit) return openForm(edit.dataset.fsEdit);
+  const snapOpen = e.target.closest('[data-fs-snap-open]');
+  if (snapOpen) return openSnapshots(snapOpen.dataset.fsSnapOpen);
+  if (e.target.closest('#fs-snap-close')) return closeSnapshots();
+  const snapCreate = e.target.closest('#fs-snap-create');
+  if (snapCreate) return createSnapshot(snapCreate);
+  const snapRestore = e.target.closest('[data-fs-snap-restore]');
+  if (snapRestore) {
+    return restoreSnapshot(snapRestore.dataset.fsSnapRestore, snapRestore);
+  }
   const rm = e.target.closest('[data-fs-remove]');
   if (rm) return removeShare(rm.dataset.fsRemove, rm.dataset.fsName, rm);
   const mt = e.target.closest('[data-fs-mount]');
@@ -698,11 +1122,13 @@ export function bindFileshare() {
   document.addEventListener('keydown', (e) => {
     if (!fileshareOpen()) return;
     if (e.key === 'Escape') {
-      // 先收内联表单，再关窗口：避免填到一半被 Esc 直接丢掉上下文
+      // 顺序：恢复确认层（capture 已处理）→ 内联表单 → 快照面板 → 关窗口
       const syncForm = $('#fs-sync-form');
       if (syncForm && !syncForm.hidden) return closeSyncForm();
       const addForm = $('#fs-form');
       if (addForm && !addForm.hidden) return closeForm(true);
+      const snap = $('#fs-snap');
+      if (snap && !snap.hidden) return closeSnapshots();
       return closeFileshare();
     }
     if (e.key === 'Enter' && e.target && e.target.id === 'fs-letter') {
