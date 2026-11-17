@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.request
+from datetime import datetime
 from ctypes import wintypes
 from pathlib import Path
 
@@ -30,6 +31,7 @@ import pystray
 import webview
 
 from mozunitor import branding
+from mozunitor import __version__ as VERSION
 
 FROZEN = getattr(sys, "frozen", False)
 ROOT = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
@@ -37,6 +39,10 @@ STATE_DIR = ROOT / ".state"
 LOG_DIR = ROOT / "logs"
 IPC_FILE = STATE_DIR / "app-ipc.json"
 APP_LOG = LOG_DIR / "app.out"
+APP_LOG_MAX_BYTES = 4 * 1024 * 1024
+# WebView2 的缓存与本地存储不属于业务状态，别跟着备份/分发走。
+LOCAL_APPDATA = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+WEBVIEW_DIR = Path(LOCAL_APPDATA) / "Mozunitor" / "webview"
 ICON_FILE = STATE_DIR / "mozunitor.ico"
 
 # 互斥量名可用 MOZU_MUTEX 覆盖：验收脚本要在真实应用正跑着的时候也能起隔离实例，
@@ -54,17 +60,64 @@ BACKEND_ERROR: list[str] = []
 
 
 def log(msg: str) -> None:
-    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    line = f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] {msg}"
     try:
         print(line, flush=True)
     except Exception:                       # pythonw 下 stdout 可能不可用
         pass
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            if APP_LOG.exists() and APP_LOG.stat().st_size > APP_LOG_MAX_BYTES:
+                APP_LOG.replace(APP_LOG.with_name(APP_LOG.name + ".1"))
+        except OSError:
+            pass
         with APP_LOG.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
         pass
+
+
+def security_event(event: str, **fields) -> None:
+    """后端起不来时也要留下可审计的记录：直接写 security.jsonl。"""
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        record = {"at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                  "event": event, **fields}
+        with (LOG_DIR / "security.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def prepare_state_dir() -> None:
+    """建状态目录并把 ACL 收紧到当前用户 + SYSTEM + Administrators。"""
+    targets = [STATE_DIR]
+    override = os.environ.get("MOZU_STATE_DIR")
+    if override:
+        targets.append(Path(override))
+    try:
+        from mozunitor.security import identity as acl
+    except Exception as exc:                # noqa: BLE001 —— 权限收紧失败不能挡启动
+        log(f"载入 ACL 工具失败：{type(exc).__name__}: {exc}")
+        return
+    for directory in dict.fromkeys(targets):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        ok = False
+        for _ in range(3):
+            try:
+                ok = acl.harden_dir(directory)
+            except Exception as exc:        # noqa: BLE001
+                log(f"收紧状态目录 ACL 异常：{type(exc).__name__}: {exc}")
+                break
+            if ok:
+                break
+            time.sleep(0.5)
+        if not ok:
+            log(f"收紧状态目录 ACL 失败：{directory} {acl.LAST_ACL_ERROR}")
 
 
 # ---------------------------------------------------------------- 单实例与唤起
@@ -402,6 +455,9 @@ def error_html(reason: str) -> str:
 def main() -> int:
     global WIN, TRAY, API
 
+    log(f"Mozunitor {VERSION} 启动")
+    prepare_state_dir()
+
     # 验收脚本要经 CDP 在真实页面里调 open_child()，否则「应用内开窗」这条没法自动验。
     # 只在显式给了端口时开，生产路径不带这个环境变量。
     debug_port = os.environ.get("MOZU_DEBUG_PORT")
@@ -431,12 +487,17 @@ def main() -> int:
     try:
         import monitor_server
     except Exception as exc:                # noqa: BLE001 —— 配置坏了要看得见
-        log(f"载入后端失败：{type(exc).__name__}: {exc}")
+        reason = f"{type(exc).__name__}: {exc}"
+        log(f"载入后端失败：{reason}")
+        security_event("config_load_failed", error=reason)
         API = Api()
-        WIN = webview.create_window(TITLE, html=error_html(f"载入后端失败：{exc}"),
-                                    width=760, height=430, js_api=API)
+        WIN = webview.create_window(
+            TITLE, html=error_html(f"载入后端失败：{exc}\n\n"
+                                   f"本次启动没有载入采集与 HTTP 服务；"
+                                   f"记录已写入 logs/security.jsonl。"),
+            width=760, height=430, js_api=API)
         WIN.events.closing += on_closing
-        webview.start(private_mode=False, storage_path=str(STATE_DIR / "webview"),
+        webview.start(private_mode=False, storage_path=str(WEBVIEW_DIR),
                       icon=ensure_icon_file())
         return 1
 
@@ -456,7 +517,7 @@ def main() -> int:
             WIN.events.closing += on_closing
             TRAY = build_tray()
             TRAY.run_detached()
-            webview.start(private_mode=False, storage_path=str(STATE_DIR / "webview"),
+            webview.start(private_mode=False, storage_path=str(WEBVIEW_DIR),
                           icon=ensure_icon_file())
             return 1
 
@@ -493,7 +554,7 @@ def main() -> int:
     TRAY.run_detached()
     log(f"托盘已起，进入 webview.start()（面板 http://127.0.0.1:{port}/）")
     # 启动后主动置前一次：实测窗口可能被别的窗口盖住，用户会以为「应用没起来」。
-    webview.start(private_mode=False, storage_path=str(STATE_DIR / "webview"),
+    webview.start(private_mode=False, storage_path=str(WEBVIEW_DIR),
                   icon=ensure_icon_file(), func=focus_window)
 
     monitor_server.remember({

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 SECRET_KEYS = frozenset({
@@ -40,7 +41,8 @@ class AuditLog:
         self._lock = threading.Lock()
 
     def write(self, event: str, **fields) -> None:
-        record = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(self._clock())),
+        record = {"at": datetime.fromtimestamp(self._clock()).astimezone()
+                        .isoformat(timespec="seconds"),
                   "event": event, **scrub(fields)}
         line = json.dumps(record, ensure_ascii=False) + "\n"
         with self._lock:

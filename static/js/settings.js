@@ -1,7 +1,7 @@
 // Mozunitor 设置页：按频率分组（常用 / 服务与分级 / 采集与保活）。
 // 显示偏好与置顶存本设备 localStorage；面板配置走 /api/settings（命令字段仅回环可改）。
 import { esc } from './format.js';
-import { authFetch, authHeaders, isReadOnly } from './api.js';
+import { authFetch, authHeaders, isReadOnly, SESSION } from './api.js';
 import { toast } from './modal.js';
 import { meshSection } from './mesh.js';
 import {
@@ -450,6 +450,8 @@ document.addEventListener('click', (e) => {
 export function renderSettings() {
   const body = $('#settings-body');
   if (!body || !DATA) return;
+  const title = document.getElementById('settings-title');
+  if (title) title.textContent = SESSION.version ? `Mozunitor 设置 · ${SESSION.version}` : 'Mozunitor 设置';
   body.innerHTML = `
     ${isReadOnly()
       ? `<p class="warnrow bad">只读会话：${esc(RO_TEXT)}。用用户名 + 口令重新登录即可恢复写操作。</p>`

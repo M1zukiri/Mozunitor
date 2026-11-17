@@ -4,7 +4,7 @@
 
 export const IS_LOOPBACK = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(location.hostname);
 
-const SESSION = { scope: '', csrf: '', node: null, version: '', setup_done: false };
+export const SESSION = { scope: '', csrf: '', node: null, version: '', setup_done: false };
 
 /* 壳内 launch token 只留在本页内存，用于会话过期后静默续期；不写 localStorage/URL。 */
 let LAUNCH_TOKEN = '';

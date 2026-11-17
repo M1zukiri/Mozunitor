@@ -36,6 +36,44 @@ def sha256_hex(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+LAST_ACL_ERROR = ""
+
+
+def _run_icacls(args: list[str]) -> bool:
+    global LAST_ACL_ERROR
+    try:
+        proc = subprocess.run(
+            ["icacls", *args], capture_output=True, text=True, timeout=60,
+            check=False, encoding="mbcs", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if proc.returncode == 0:
+            LAST_ACL_ERROR = ""
+            return True
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        LAST_ACL_ERROR = f"exit={proc.returncode} {detail[-1] if detail else ''}".strip()
+        return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        LAST_ACL_ERROR = f"{type(exc).__name__}: {exc}"
+        return False
+
+
+def _principal() -> str:
+    """当前登录主体的 icacls 写法；优先用 SID，避免 WORKGROUP 账号名解析不上。"""
+    try:
+        proc = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True, text=True, timeout=10, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        parts = [p.strip().strip('"') for p in (proc.stdout or "").split(",")]
+        if proc.returncode == 0 and len(parts) >= 2 and parts[1].upper().startswith("S-1-"):
+            return "*" + parts[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    user = getpass.getuser()
+    domain = os.environ.get("USERDOMAIN") or ""
+    return f"{domain}\\{user}" if domain else user
+
+
 def harden_file(path: Path) -> bool:
     """把文件 ACL 收紧到当前用户 + SYSTEM + Administrators，并去掉继承。
 
@@ -43,22 +81,27 @@ def harden_file(path: Path) -> bool:
     非 Windows 或调用失败返回 False，由调用方决定是否降级并告警。
     """
     path = Path(path)
-    try:
-        if os.name != "nt":
-            path.chmod(0o600)
-            return True
-        user = getpass.getuser()
-        domain = os.environ.get("USERDOMAIN") or ""
-        principal = f"{domain}\\{user}" if domain else user
-        subprocess.run(
-            ["icacls", str(path), "/inheritance:r",
-             "/grant:r", f"{principal}:(F)", "SYSTEM:(F)", "Administrators:(F)"],
-            capture_output=True, timeout=30, check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+    if os.name != "nt":
+        path.chmod(0o600)
         return True
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return _run_icacls([str(path), "/inheritance:r",
+                        "/grant:r", f"{_principal()}:(F)",
+                        "SYSTEM:(F)", "Administrators:(F)"])
+
+
+def harden_dir(path: Path) -> bool:
+    """把目录 ACL 收紧到当前用户 + SYSTEM + Administrators（子项靠继承更新）。
+
+    状态目录里有节点私钥、TLS 私钥、账号派生密钥与各类 token；默认继承的
+    ``Authenticated Users: Modify`` 会让同机其他用户直接读到这些文件。
+    """
+    path = Path(path)
+    if os.name != "nt":
+        path.chmod(0o700)
+        return True
+    return _run_icacls([str(path), "/inheritance:r",
+                        "/grant:r", f"{_principal()}:(OI)(CI)F",
+                        "SYSTEM:(OI)(CI)F", "Administrators:(OI)(CI)F"])
 
 
 @dataclass(frozen=True, slots=True)

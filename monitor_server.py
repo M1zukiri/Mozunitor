@@ -259,7 +259,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.0"
+SERVER_VERSION = "Mozunitor/1.3.1"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -5660,7 +5660,9 @@ class Handler(BaseHTTPRequestHandler):
         self._session_cookie = cookie
         mesh_start()
         self._send(200, {"ok": True, "scope": session.scope, "csrf": session.csrf,
-                         "setup_done": True, "account": SECURITY.account.public()})
+                         "setup_done": True, "account": SECURITY.account.public(),
+                         "version": SERVER_VERSION,
+                         "node": {"id": NODE_ID, "name": NODE_NAME}})
 
     def _handle_session_login(self, payload: dict) -> None:
         try:
@@ -5687,7 +5689,10 @@ class Handler(BaseHTTPRequestHandler):
             self._auth_error(exc)
             return
         self._session_cookie = cookie
-        self._send(200, {"ok": True, "scope": session.scope, "csrf": session.csrf})
+        self._send(200, {"ok": True, "scope": session.scope, "csrf": session.csrf,
+                         "version": SERVER_VERSION,
+                         "node": {"id": NODE_ID, "name": NODE_NAME},
+                         "setup_done": True})
 
     def _handle_password_change(self, payload: dict) -> None:
         try:
