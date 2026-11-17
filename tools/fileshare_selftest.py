@@ -345,6 +345,37 @@ def main() -> int:
         code, _, _ = dav(b, "GET", doc_href + "..%2F..%2Fsecret.txt")
         check("WebDAV：路径穿越被拒", code in (400, 404), str(code))
 
+        # ---- 共享级快照：创建 → 改文件 → 计划 → 安全恢复
+        code, apayload = a.req("GET", "/api/fileshare/state", headers=a.admin())
+        share_id = next((s["id"] for s in (apayload.get("shares") or [])
+                         if s.get("name") == "文档"), "")
+        code, payload = a.req("POST", "/api/fileshare/snapshot",
+                              body={"op": "create", "share": share_id},
+                              headers=a.admin())
+        snap_ts = str((payload.get("snapshot") or {}).get("ts") or "")
+        check("快照：创建成功", code == 200 and bool(snap_ts), str(payload)[:120])
+        original_hello = (share_root / "hello.txt").read_bytes()
+        (share_root / "hello.txt").write_bytes(b"changed after snapshot\n")
+        (share_root / "after-snapshot.txt").write_bytes(b"keep me\n")
+        code, payload = a.req("POST", "/api/fileshare/snapshot",
+                              body={"op": "plan", "share": share_id, "ts": snap_ts},
+                              headers=a.admin())
+        plan = payload.get("plan") or {}
+        overwrites = [f["path"] for f in (plan.get("files") or [])
+                      if f.get("action") == "overwrite"]
+        extras = [f["path"] for f in (plan.get("extra") or [])]
+        check("快照：计划列出待覆盖文件", "hello.txt" in overwrites, str(plan.get("counts")))
+        check("快照：计划把新增文件列为 extra", "after-snapshot.txt" in extras,
+              str(extras)[:120])
+        code, payload = a.req("POST", "/api/fileshare/snapshot",
+                              body={"op": "restore", "share": share_id, "ts": snap_ts,
+                                    "paths": overwrites}, headers=a.admin())
+        check("快照：安全恢复旧内容", code == 200
+              and (share_root / "hello.txt").read_bytes() == original_hello,
+              str(payload)[:120])
+        check("快照：恢复不删除快照后新增文件",
+              (share_root / "after-snapshot.txt").exists())
+
         # ---- 阶段二：双实例真实同步（B 的本地目录 ↔ A 的「文档」共享）
         code, apayload = a.req("GET", "/api/fileshare/state", headers=a.admin())
         share_id = next((s["id"] for s in (apayload.get("shares") or [])
@@ -379,6 +410,8 @@ def main() -> int:
         (sync_local / "local-sync.txt").unlink()
         got = wait_for(lambda: not (share_root / "local-sync.txt").exists(), 40)
         check("同步：本地删除传播到对端", bool(got))
+        archived = list(a.state.glob(f"fileshare/archive/{share_id}/*/local-sync.txt"))
+        check("同步：对端删除前进入共享归档", bool(archived), str(archived)[:120])
 
         (sync_local / "conflict.txt").write_bytes(b"base\n")
         got = wait_for(lambda: (share_root / "conflict.txt").exists(), 40)

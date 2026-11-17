@@ -162,6 +162,7 @@ def main() -> int:
                             cwd=str(ROOT), env=env, stdout=log, stderr=log)
     base = f"http://127.0.0.1:{PORT}/"
     backend_ready = False
+    created_snap = False
     try:
         up = False
         for _ in range(80):
@@ -240,6 +241,12 @@ def main() -> int:
                 page.click("#fs-add-toggle")
                 page.wait_for_selector("#fs-form:not([hidden])", timeout=5000)
                 check("添加：表单展开", page.is_visible("#fs-name"))
+                check("添加：归档默认 30 天",
+                      page.input_value("#fs-archive-days") == "30")
+                check("添加：快照默认 24 小时",
+                      page.input_value("#fs-snapshot-hours") == "24")
+                check("添加：快照默认保留 7 份",
+                      page.input_value("#fs-snapshot-keep") == "7")
                 page.fill("#fs-name", "测试共享")
                 page.fill("#fs-path", str(share_dir))
                 page.select_option("#fs-access", "read")
@@ -281,15 +288,122 @@ def main() -> int:
                         check("添加：路径 title 是全路径",
                               bool(path_title and Path(path_title) == share_dir),
                               str(path_title))
+                        check("添加：归档/快照徽标",
+                              "归档 30 天" in shares_text
+                              and "快照 24h×7" in shares_text, shares_text[:140])
                         page.screenshot(path=str(tmp / "fileshare-added.png"))
 
-                        # ---- 删除
-                        page.click(".fs-share [data-fs-remove]")
-                        page.wait_for_selector("#confirm:not([hidden])", timeout=5000)
-                        page.click("#confirm-yes")
-                        page.wait_for_selector(".fs-share", state="detached", timeout=20000)
-                        check("删除：卡片消失",
-                              "测试共享" not in page.inner_text("#fs-shares"))
+                        # ---- 编辑共享：三个设置字段回填并改值后徽标更新
+                        page.click(".fs-share [data-fs-edit]")
+                        page.wait_for_selector("#fs-form:not([hidden])", timeout=5000)
+                        check("编辑：表单回填归档设置",
+                              page.input_value("#fs-archive-days") == "30"
+                              and page.input_value("#fs-snapshot-keep") == "7")
+                        page.fill("#fs-archive-days", "7")
+                        page.select_option("#fs-snapshot-hours", "6")
+                        page.click("#fs-save")
+                        page.wait_for_timeout(1200)
+                        shares_text = page.inner_text("#fs-shares")
+                        check("编辑：徽标随设置更新",
+                              "归档 7 天" in shares_text and "快照 6h×7" in shares_text,
+                              shares_text[:140])
+
+                        # ---- 快照：写文件 → 创建 → 面板 → 改文件/加文件 → 恢复
+                        share_id = page.get_attribute(".fs-share", "data-fs-share") or ""
+                        (share_dir / "a.txt").write_text("v1", encoding="utf-8")
+                        snap_ready = False
+                        try:
+                            snap_probe = page.evaluate(
+                                """async (sid) => (await fetch(
+                                    '/api/fileshare/snapshot?share='
+                                    + encodeURIComponent(sid))).status""", share_id)
+                        except Exception as exc:          # noqa: BLE001
+                            snap_probe = f"error: {exc}"
+                        snap_ready = snap_probe == 200
+                        check("后端路由 /api/fileshare/snapshot 就绪", snap_ready,
+                              f"HTTP {snap_probe}" + ("" if snap_ready else "（后端并行实现中）"))
+                        snap_checks = ["快照：POST create 返回 200", "快照：面板列出行",
+                                       "快照：恢复确认层列出完整名单",
+                                       "快照：extra 文件不会被删除提示",
+                                       "快照：确认后恢复成功",
+                                       "快照：恢复后文件内容还原",
+                                       "快照：extra 文件保留",
+                                       "快照：1280×720 无横向溢出"]
+                        created_snap = False
+                        if snap_ready:
+                            snap_resp = page.evaluate(
+                                """async (sid) => {
+                                    const s = window.__mozunitor.sessionInfo() || {};
+                                    const r = await fetch('/api/fileshare/snapshot', {
+                                        method: 'POST',
+                                        headers: {'Content-Type': 'application/json',
+                                                  'X-Mozunitor-CSRF': s.csrf || ''},
+                                        body: JSON.stringify({op: 'create', share: sid})});
+                                    return {status: r.status,
+                                            body: (await r.text()).slice(0, 300)};
+                                }""", share_id)
+                            created_snap = snap_resp.get("status") == 200
+                            check("快照：POST create 返回 200", created_snap,
+                                  str(snap_resp)[:300])
+                        if created_snap:
+                            page.click("[data-fs-snap-open]")
+                            page.wait_for_selector("#fs-snap:not([hidden])", timeout=5000)
+                            page.wait_for_selector(".fs-snap-row", timeout=10000)
+                            snap_text = page.inner_text("#fs-snap-list")
+                            check("快照：面板列出行", "文件" in snap_text,
+                                  snap_text[:120])
+                            page.screenshot(path=str(tmp / "fileshare-snapshot.png"))
+                            # 快照之后：改一个文件（覆盖）+ 新增一个文件（extra）
+                            (share_dir / "a.txt").write_text("v2", encoding="utf-8")
+                            (share_dir / "new.txt").write_text("extra", encoding="utf-8")
+                            snap_responses: list = []
+
+                            def on_snap(resp):
+                                if "/api/fileshare/snapshot" in resp.url:
+                                    try:
+                                        snap_responses.append(
+                                            (resp.request.method, resp.status,
+                                             resp.text()[:200]))
+                                    except Exception:     # noqa: BLE001
+                                        snap_responses.append(
+                                            (resp.request.method, resp.status, ""))
+                            page.on("response", on_snap)
+                            page.on("pageerror", lambda exc: snap_responses.append(
+                                ("pageerror", 0, str(exc)[:200])))
+                            page.click(".fs-snap-row [data-fs-snap-restore]")
+                            page.wait_for_selector(".fs-confirm", timeout=10000)
+                            confirm_text = page.inner_text(".fs-confirm-box")
+                            check("快照：恢复确认层列出完整名单",
+                                  "覆盖" in confirm_text and "a.txt" in confirm_text
+                                  and "恢复" in confirm_text, confirm_text[:200])
+                            check("快照：extra 文件不会被删除提示",
+                                  "快照之后新增的文件，不会被删除" in confirm_text
+                                  and "new.txt" in confirm_text, confirm_text[:200])
+                            page.set_viewport_size({"width": 1280, "height": 720})
+                            page.wait_for_timeout(300)
+                            check("快照：1280×720 无横向溢出", no_overflow(page))
+                            page.screenshot(path=str(tmp / "fileshare-snapshot-1280.png"))
+                            page.set_viewport_size({"width": 1440, "height": 900})
+                            page.wait_for_timeout(300)
+                            page.click("#fs-restore-ok")
+                            page.wait_for_selector(".fs-confirm", state="detached",
+                                                   timeout=15000)
+                            page.wait_for_timeout(1500)
+                            try:
+                                snap_msg = page.inner_text("#fs-snap-msg")
+                            except Exception:             # noqa: BLE001
+                                snap_msg = ""
+                            check("快照：确认后恢复成功",
+                                  ("恢复" in snap_msg or "已恢复" in snap_msg)
+                                  and "失败" not in snap_msg,
+                                  f"{snap_msg[:160]} | {snap_responses[-3:]}")
+                            check("快照：恢复后文件内容还原",
+                                  (share_dir / "a.txt").read_text(encoding="utf-8") == "v1",
+                                  f"内容={snap_responses[-3:]}")
+                            check("快照：extra 文件保留", (share_dir / "new.txt").exists())
+                            page.click("#fs-snap-close")
+                        else:
+                            fail_group(snap_checks, "快照路由未就绪或创建失败")
 
                     # ---- 挂载：测试环境禁用盘符操作 → 409 按普通错误展示
                     page.click("[data-fs-mount]")
@@ -355,8 +469,21 @@ def main() -> int:
                         sync_text = page.inner_text("#fs-sync-list")
                         check("同步：任务行出现", "UI 同步" in sync_text, sync_text[:120])
                         check("同步：模式徽标", "双向" in sync_text)
-                        check("同步：状态显示空闲或错误",
-                              "空闲" in sync_text or "错误" in sync_text)
+                        sync_states = ("空闲", "错误", "等待对端", "重试中",
+                                       "传输中", "扫描中", "已暂停")
+                        check("同步：状态显示具体状态",
+                              any(s in sync_text for s in sync_states),
+                              sync_text[:160])
+                        task_state = page.get_attribute(".fs-task", "data-state") or ""
+                        check("同步：data-state 为契约枚举值",
+                              task_state in ("idle", "error", "waiting", "retrying",
+                                             "transferring", "scanning", "paused"),
+                              f"data-state={task_state}")
+                        check("同步：等待态显示原因与重试倒计时",
+                              "等待对端" not in sync_text
+                              or ("下次重试" in sync_text
+                                  and ("即将重试" in sync_text
+                                       or ":" in sync_text)), sync_text[:160])
                         sync_title = page.get_attribute(".fs-task .fs-path", "title")
                         check("同步：本地目录 title 全路径",
                               bool(sync_title and Path(sync_title) == share_dir),
@@ -429,6 +556,29 @@ def main() -> int:
                     " return b ? b.disabled : false; }")
                 check("只读：添加共享按钮禁用", bool(add_disabled))
                 check("只读：保存按钮禁用", bool(save_disabled))
+                edit_disabled = page_ro.evaluate(
+                    "() => { const b = document.querySelector('[data-fs-edit]');"
+                    " return b ? b.disabled : false; }")
+                check("只读：共享编辑按钮禁用", bool(edit_disabled))
+                if created_snap:
+                    try:
+                        page_ro.click("[data-fs-snap-open]")
+                        page_ro.wait_for_selector("#fs-snap:not([hidden])", timeout=5000)
+                        page_ro.wait_for_selector(".fs-snap-row", timeout=10000)
+                        ro_create = page_ro.evaluate(
+                            "() => { const b = document.querySelector('#fs-snap-create');"
+                            " return b ? b.disabled : false; }")
+                        ro_restore = page_ro.evaluate(
+                            "() => { const b = document.querySelector("
+                            "'[data-fs-snap-restore]'); return b ? b.disabled : false; }")
+                        check("只读：快照创建按钮禁用", bool(ro_create))
+                        check("只读：快照恢复按钮禁用", bool(ro_restore))
+                    except Exception as exc:              # noqa: BLE001
+                        fail_group(["只读：快照创建按钮禁用", "只读：快照恢复按钮禁用"],
+                                   f"{type(exc).__name__}: {exc}")
+                else:
+                    fail_group(["只读：快照创建按钮禁用", "只读：快照恢复按钮禁用"],
+                               "没有可验证的快照（快照路由未就绪或创建失败）")
                 if sync_task_created:
                     try:
                         page_ro.wait_for_selector(".fs-task", timeout=15000)
@@ -453,7 +603,7 @@ def main() -> int:
                 page_ro.screenshot(path=str(tmp / "fileshare-readonly.png"))
                 ctx_ro.close()
 
-                # ---- 同步任务删除：回到控制会话，确认层若出现要点确认
+                # ---- 同步任务删除 + 共享删除：回到控制会话，确认层若出现要点确认
                 if sync_task_created:
                     ctx_del = browser.new_context(viewport={"width": 1440, "height": 900})
                     page_del = ctx_del.new_page()
@@ -474,10 +624,21 @@ def main() -> int:
                     except Exception as exc:          # noqa: BLE001
                         check("同步：删除后任务行消失", False,
                               f"{type(exc).__name__}: {exc}")
+                    try:
+                        page_del.click(".fs-share [data-fs-remove]")
+                        page_del.wait_for_selector("#confirm:not([hidden])", timeout=5000)
+                        page_del.click("#confirm-yes")
+                        page_del.wait_for_selector(".fs-share", state="detached",
+                                                   timeout=20000)
+                        check("删除：卡片消失",
+                              "测试共享" not in page_del.inner_text("#fs-shares"))
+                    except Exception as exc:          # noqa: BLE001
+                        check("删除：卡片消失", False, f"{type(exc).__name__}: {exc}")
                     page_del.screenshot(path=str(tmp / "fileshare-sync-deleted.png"))
                     ctx_del.close()
                 else:
                     check("同步：删除后任务行消失", False, "没有同步任务可删除")
+                    check("删除：卡片消失", False, "同步删除上下文未运行")
             finally:
                 browser.close()
     except Exception as exc:                          # noqa: BLE001 —— 验收脚本不抛栈
