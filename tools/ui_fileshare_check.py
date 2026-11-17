@@ -148,6 +148,7 @@ def main() -> int:
                 "MOZU_NET_CATEGORY": "Private", "PYTHONIOENCODING": "utf-8",
                 # 验收不碰真实盘符与真实 WebDAV 端口
                 "MOZU_FILESHARE_NO_MOUNT": "1",
+                "MOZU_FILESHARE_NO_ELEVATE": "1",
                 "MOZU_FILESHARE_WEBDAV_PORT": "38111",
                 "MOZU_LAUNCH_TOKEN": "ui-fileshare-token-0001"})
     log = (tmp / "server.log").open("ab")
@@ -311,6 +312,25 @@ def main() -> int:
                     page.screenshot(path=str(tmp / shot))
                 close_window(page)
                 check("窗口：关闭后隐藏", not page.is_visible("#fileshare"))
+
+                # ---- 设置页：文件共享上限与提权入口
+                page.click("#open-settings")
+                page.wait_for_selector("#fs-limit-value", timeout=8000)
+                limit_text = page.inner_text("#fs-limit-value")
+                check("设置：显示单文件上限", "MB" in limit_text, limit_text)
+                check("设置：有解锁按钮", page.is_visible("[data-fs-unlock]"))
+                unlock_btn = page.locator("[data-fs-unlock]")
+                if unlock_btn.is_disabled():
+                    check("设置：上限已解锁时按钮禁用并标注",
+                          "解锁" in unlock_btn.inner_text(), unlock_btn.inner_text())
+                else:
+                    unlock_btn.click()
+                    page.wait_for_timeout(800)
+                    msg_text = page.inner_text("#fs-limit-msg")
+                    check("设置：提权入口在测试环境被拒并提示",
+                          "禁用" in msg_text or "失败" in msg_text, msg_text[:80])
+                page.screenshot(path=str(tmp / "settings-fileshare.png"))
+                page.click("#settings-close")
                 ctx.close()
 
                 # ---- 只读会话：写操作禁用

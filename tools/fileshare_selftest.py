@@ -22,6 +22,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 USER, PASSWORD = "fileshare01", "FileShare123"
 FAILS: list[str] = []
 
@@ -88,6 +90,7 @@ class Instance:
             "MOZU_ACTION_LOG": str(self.tmp / "actions.jsonl"),
             "MOZU_NET_CATEGORY": "Private", "MOZU_MESH_ALLOW_LOOPBACK": "1",
             "MOZU_FILESHARE_NO_MOUNT": "1",
+            "MOZU_FILESHARE_NO_ELEVATE": "1",
             "MOZU_FILESHARE_WEBDAV_PORT": str(self.dav_port),
             "PYTHONIOENCODING": "utf-8",
         })
@@ -251,6 +254,28 @@ def main() -> int:
         code, payload = b.req("POST", "/api/fileshare/mount", body={"letter": "Z"},
                               headers=b.admin())
         check("挂载：测试环境禁用盘符操作", code == 409, str(payload)[:120])
+
+        code, payload = b.req("GET", "/api/fileshare/limit", headers=b.admin())
+        check("限制：读取单文件上限",
+              code == 200 and isinstance(payload.get("limit"), int),
+              str(payload)[:120])
+        code, payload = b.req("POST", "/api/fileshare/limit", body={},
+                              headers=b.admin())
+        check("限制：测试环境禁用提权",
+              code == 409 and "禁用" in str(payload.get("error")),
+              str(payload)[:120])
+        from mozunitor.fileshare import limit as dav_limit
+        if not dav_limit.is_admin():
+            ok, message = dav_limit.apply_limit()
+            check("限制：非管理员拒绝写入并说明原因",
+                  (not ok) and "管理员" in message, message)
+        else:
+            check("限制：以管理员运行，跳过非管理员断言", True)
+        state_dir = a.state
+        check("限制：状态文件只允许状态目录内的固定路径",
+              dav_limit.status_allowed(str(dav_limit.status_path(state_dir)),
+                                       state_dir)
+              and not dav_limit.status_allowed("C:\\Windows\\evil.json", state_dir))
 
         dav_origin, dav_root = b.webdav()
         check("WebDAV：B 端点已生成", "127.0.0.1" in dav_origin,
