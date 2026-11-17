@@ -521,6 +521,8 @@ def main() -> int:
                 # ---- 设置页：文件共享上限与提权入口
                 page.click("#open-settings")
                 page.wait_for_selector("#fs-limit-value", timeout=8000)
+                settings_title = page.inner_text("#settings-title")
+                check("设置：标题带版本号", "Mozunitor/" in settings_title, settings_title)
                 limit_text = page.inner_text("#fs-limit-value")
                 check("设置：显示单文件上限", "MB" in limit_text, limit_text)
                 check("设置：有解锁按钮", page.is_visible("[data-fs-unlock]"))
