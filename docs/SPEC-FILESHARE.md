@@ -125,15 +125,29 @@
 
 | 路由 | 方法 | 作用 |
 | --- | --- | --- |
-| `/api/fileshare/state` | GET | 本机共享、挂载状态、peer 在线与文件共享可用性 |
-| `/api/fileshare/share` | POST | `add` / `update` / `remove`，参数 id/name/path/access |
-| `/api/fileshare/browse` | GET | `peer`、`share`、`path`，经隧道列目录（窗口内浏览用） |
+| `/api/fileshare/state` | GET | 本机共享（含绝对路径，仅本机 UI 可见）、挂载状态、peer 在线与远端共享列表 |
+| `/api/fileshare/share` | POST | `add` / `update` / `remove`，参数 id/name/path/access/enabled |
 | `/api/fileshare/mount` | POST | `letter`，创建盘符映射 |
 | `/api/fileshare/unmount` | POST | 删除盘符映射 |
-| `/api/fileshare/dialog` | POST | 由 pywebview `js_api.choose_folder()` 打开原生目录选择框；浏览器访问时前端回退为文本输入 |
 
-审计事件：`fileshare_share_add/update/remove`、`fileshare_mount/unmount`、
-`fileshare_browse_denied`。
+`/api/fileshare/state` 的响应：
+
+```jsonc
+{
+  "shares": [{"id": "f3a1c2", "name": "文档", "path": "D:\\Docs",
+              "access": "write", "enabled": true, "error": ""}],
+  "peers": [{"id": "m1kbox-pc", "name": "M1K", "online": true,
+             "last_ok_at": 1730000000, "fileshare": true,
+             "shares": [{"id": "f3a1c2", "name": "文档", "access": "write"}]}],
+  "mount": {"letter": "Z", "mounted": true, "port": 38101, "error": ""}
+}
+```
+
+远端共享列表由后端经隧道拉取并缓存 5 s；拉取失败时该 peer 的 `shares` 保留上一次结果并置 `online=false`。
+
+目录选择由 pywebview 的 `js_api.choose_folder()` 提供，不走 HTTP 路由；浏览器访问时前端回退为文本输入。
+
+审计事件：`fileshare_share_add/update/remove`、`fileshare_mount/unmount`、`fileshare_peer_denied`。
 
 ## 6. 前端
 
@@ -142,8 +156,8 @@
 - `#fileshare` 模态（与设置/添加设备同一套结构，约 1000×640，内部滚动）：
   - 顶部：盘符状态（已挂载 `Z:` / 未挂载）、挂载/卸载、最近错误。
   - 左列：本机共享卡片（名称、相对显示路径、只读/读写、启用开关、编辑/删除）；底部「＋ 添加共享目录」。
-  - 右列：设备卡片（绿色=可达，红色=不可达并显示最后一次成功时间），展开列出远端共享目录；
-    每个目录可「在窗口中浏览」；只读设备/目录不显示写操作。
+  - 右列：设备卡片（绿色=可达，红色=不可达并显示最后一次成功时间），展开列出远端共享目录
+    （名称 + 只读/读写）；不可达设备保留上次列表并标灰；没有文件共享的旧节点标「不支持文件共享」。
   - 只读会话：所有写按钮禁用并提示原因。
   - 空状态：未创建账号、无共享、无在线设备分别给文案。
 - 添加流程：选择目录（原生对话框，回退文本输入并校验）→ 名称 → 权限 → 保存。
@@ -190,3 +204,15 @@
   只读会话禁用、1280×720 无横向溢出。
 - 手工验收：资源管理器与 Word/记事本通过 `Z:` 打开、保存远端文件；断网后报错、恢复后可用；
   卸载后盘符消失。
+
+## 11. 实测记录（2026-11-17，本机）
+
+| 项目 | 结果 |
+| --- | --- |
+| 回环 WebDAV 挂载 `net use Z: \\127.0.0.1@<端口>\DavWWWRoot` | 成功；`net use` 列表里的远端会省略 `DavWWWRoot`（显示为 `@端口\r\<token>`），挂载判定同时接受两种形态 |
+| PROPFIND / GET / PUT / MKCOL / MOVE / DELETE / LOCK | 全部由最小服务器验证通过；`net use` 匿名端点无需凭据 |
+| Digest + 大文件写入 | 不采用：重定向器在新连接上不重试认证，60 MB `PUT` 直接失败；补齐重试需双倍传输 |
+| `FileSizeLimitInBytes` 默认 50,000,000 | 超限读取报 `The file size exceeds the limit allowed and cannot be saved`；服务端省略长度不能绕过 |
+| 改为 4 GiB−1 并重启 WebClient | 60 MB 读 1.36 s（约 46 MB/s）、写 1.55 s（约 40 MB/s） |
+| 双实例真实盘符 | 挂载某设备后 `Z:\` 列出设备目录，读文件、写文件（写入落到提供方共享目录）、进入子目录均正常；卸载后盘符消失 |
+| 盘符只在交互会话 | `net use` 创建的映射属于当前用户会话；非交互计划任务下不可见（部署需注意） |

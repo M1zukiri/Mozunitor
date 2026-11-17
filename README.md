@@ -127,6 +127,26 @@ python monitor_server.py
 - 接入与隧道细节见 [SERVICE-INTERFACE](docs/SERVICE-INTERFACE.md) 与
   [MESH-TUNNEL](docs/MESH-TUNNEL.md)；改完配置跑 `python tools\validate_services.py` 校验。
 
+## 文件共享
+
+1. 两台机器创建**同一个账号**（同用户名、同口令），并各自开启网络入口；文件访问要求控制级凭据。
+2. 点顶栏「文件共享」→「＋ 添加共享目录」→ 选本机目录、命名、选只读或读写。
+3. 在「设备与共享」里展开对端，能看到它开放的目录；点「挂载」输入盘符（默认 `Z:`），
+   之后任意应用都能像普通文件夹一样选择 `Z:\<设备>\<共享目录>`。
+4. 只读共享在服务端拒绝写入；对端离线时盘符访问报网络错误，恢复后自动可用。
+5. 盘符在 Mozunitor 启动时按上次状态恢复、退出时卸载；它只属于当前登录会话。
+
+WebDAV 客户端默认单文件上限 50 MB。要放开，用管理员 PowerShell 执行一次（改完重启 WebClient）：
+
+```powershell
+$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+  'SYSTEM\CurrentControlSet\Services\WebClient\Parameters', $true)
+$k.SetValue('FileSizeLimitInBytes', 0xFFFFFFFF, 'DWord')   # 默认 50000000
+$k.Close(); Restart-Service WebClient -Force
+```
+
+文件共享的传输、协议与安全边界见 [SPEC-FILESHARE](docs/SPEC-FILESHARE.md)。
+
 ## 构建
 
 **便携版 exe**（PyInstaller，需在 Windows 上执行）：

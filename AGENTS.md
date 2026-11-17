@@ -15,7 +15,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 
 ## 架构
 
-- 后端 `monitor_server.py` + `mozunitor/`（`security/` 身份与鉴权、`net/listeners.py` 监听面、`tls.py` 证书、`mesh/` 发现与客户端隧道、`services/contract.py` 服务契约），只用标准库；唯一外部依赖 `cryptography`（TLS 与密钥）。
+- 后端 `monitor_server.py` + `mozunitor/`（`security/` 身份与鉴权、`net/listeners.py` 监听面、`tls.py` 证书、`mesh/` 发现与客户端隧道、`services/contract.py` 服务契约、`fileshare/` 共享声明与 WebDAV 映射），只用标准库；唯一外部依赖 `cryptography`（TLS 与密钥）。
 - 1.2.0 身份：每节点首启创建「用户名 + 口令」账号，`security/account.py` 用 PBKDF2 派生读/控制密钥；节点间 `POST /api/mesh/challenge` + `authenticate` 挑战应答，签 `mozm_` 会话（`security/mesh.py`）。1.1 的配对码/设备配对/SSH 中继保留，可并行。
 - mesh：`mozunitor/mesh/discovery.py` 负责 LAN UDP 广播（38090）+ Tailnet 枚举；`client.py` 做挑战应答与字节流隧道；`tunnel.py` 在 `127.0.0.1` 为对端 exposed 服务建本地端口并做映射持久化。
 - 入口 `app.py`：`pywebview` + `pystray` + `pillow`，后端同进程。Session 0 / SSH 等无交互桌面场景自动跳过窗口与托盘，只跑后端与对等互联（`has_interactive_desktop()` 的 `restype` 必须显式声明，否则判据静默失效）。
@@ -39,6 +39,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 1.2 服务接入契约：`services[].interface`（version 1）声明 lifecycle 四类（status/start/restart/stop；不能执行写 `unsupported` + 原因）、`mesh.expose` 与 `advanced.panels/settings/actions`。加载与写回都走 `mozunitor/services/contract.py` 校验，错误带 `services[i]...` 路径，面板逐条展示；离线用 `python tools\validate_services.py [--config ...]`。无 `interface` 的旧服务按旧字段回落并在面板标「未声明接口」。
 - 被监控服务默认只读。唯一例外：服务在 `services.json` 里显式声明的 `settings` 或 `interface.advanced.settings` 白名单参数，经 `/api/service-settings` 写入（写前确认 + 审计）；`advanced.actions` 与旧 `ops` 走 `/api/op`，只有 `level: "write"` 持重启锁。
 - mesh 服务通路：`interface.mesh.expose=true` 且 `target` 为回环地址的服务才进目录；对端以 `127.0.0.1:<端口>` 出现（默认沿用声明端口、冲突顺延、面板可覆盖），端口映射落 `.state/mesh/ports.json`。服务自身配置由 Agent 按 `docs/SERVICE-INTERFACE.md`/`docs/MESH-TUNNEL.md` 改，不引入中间层。
+- 1.3 文件共享：保留隧道服务 `fileshare`，不写进 `services.json`、不进 `/api/mesh/services` 目录；共享声明走 `.state/fileshare/shares.json`，路径按 realpath + 重解析点校验，状态目录/程序目录/盘根一律拒绝。本机 WebDAV 代理只绑 `127.0.0.1`、路径带随机令牌（匿名回环，不做账号认证），盘符由 `net use` 管理、启动时按 `.state/fileshare/mount.json` 恢复；盘符只在交互会话可见。WebDAV 单文件上限由 `FileSizeLimitInBytes` 决定（默认 50 MB，修改需管理员 + 重启 WebClient，仅本机按需）。
 - `<LLMDEPLOY>` 的 `rag_server.py` 只经 `ast` 解析取字面量；`<SILLYTAVERN>` 只读白名单标量与连接视图；被监控服务的自启动项与配置文件不读不改。
 - `logs` 白名单不得包含会原文回显 token 的日志（如 DSH 的 `web-*.log`、面板自己的 `panel.out/app.out`）。
 
@@ -76,9 +77,13 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 
 - 提交前必跑（全部 exit 0）：`python tools\security_selftest.py`、`python tools\security_http_selftest.py`、
   `python tools\mesh_selftest.py`、`python tools\mesh_discovery_selftest.py`、`python tools\service_interface_selftest.py`；
-  改过 `.ps1` 再跑 `python tools\check_bom.py`。前端改动跑 `python tools\ui_mesh_check.py`（Playwright/Edge，
+  1.3 文件共享再加 `python tools\fileshare_selftest.py`（双实例经隧道读写、WebDAV 语义、只读/越界拒绝）与
+  `python tools\fileshare_webdav_selftest.py`（假 peer 的代理方法集）；改过 `.ps1` 再跑 `python tools\check_bom.py`。
+  前端改动跑 `python tools\ui_mesh_check.py` 与 `python tools\ui_fileshare_check.py`（Playwright/Edge，
   含 1440×900 与 1280×720 无横向溢出断言）；`mesh_discovery_selftest.py` 覆盖发现→红点→添加设备窗口→
   连接→设备栏/隧道的完整 UI 流程。
+- 文件共享测试一律带 `MOZU_FILESHARE_NO_MOUNT=1`（禁用真实盘符）与独立 `MOZU_FILESHARE_WEBDAV_PORT`；
+  真实 `net use` 只做人工验收，不进自动测试。
 - 回归用隔离实例：`MOZU_CONFIG` / `MOZU_STATE_DIR` / `MOZU_ACTION_LOG` 指向 `temp/`（已 gitignore），独立端口；不碰真实 `services.json`、不写真实运维日志。
 - mesh 双实例测试必须显式配不同 `mesh.discovery.port` 或关闭发现（同一 UDP 端口会冲突）。
 - 契约改动先跑 `python tools\validate_services.py --config services.example.json`，再跑两个 selftest。

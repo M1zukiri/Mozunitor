@@ -346,3 +346,22 @@
 - 测试矩阵：`mesh_selftest` 管认证/权限/隧道/端口/忘记/重启自愈；`mesh_discovery_selftest` 管发现与
   添加设备 UI 全链路；`ui_mesh_check` 管入口/弹窗/只读/launch 自动续期；`security_selftest` 管发现
   解析与自身过滤。
+
+## 2026-11-17 · 文件共享（1.3 阶段一：共享、浏览、盘符映射）
+
+- 决策：复用 mesh 隧道（保留服务 `fileshare`，走 `/api/mesh/tunnel` 的字节流，不新增监听、发现或
+  认证）；本机用单盘符 + 设备子目录；文件访问一律要求控制级（同口令）；每个共享单独只读/读写；
+  双向同步留到阶段二。
+- 端点认证：Windows WebDAV 重定向器写大文件时不在新连接上重试 401，Digest 会让 60 MB 写入失败
+  且需双倍传输；改为「匿名回环 + 128 位随机路径令牌」，只监听 `127.0.0.1`。
+- 系统设置：`HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters\FileSizeLimitInBytes`
+  由 50000000 改为 4294967295 并重启 WebClient（管理员，用户授权）。实测 60 MB 读 1.36 s、
+  写 1.55 s；真实盘符读写通过。回滚值 50000000（改回同样要重启 WebClient）。
+- 实现：`mozunitor/fileshare/{shares,protocol,webdav,mount}.py`；`monitor_server.py` 加 `fileshare`
+  隧道分支、`/api/fileshare/*`、启动恢复与退出卸载；`static/js/fileshare.js`、顶栏按钮与窗口。
+- 修复：`SecurityState.authorize()` 重新构造 `AuthResult` 时丢了 `node_id/device_id`，mesh 隧道拿不到
+  peer 身份，文件共享以 403「缺少节点身份」失败；补回后既有服务隧道的审计 peer 也恢复。
+- 测试：fileshare 双实例（读写/只读/越界/离线恢复）、webdav 代理 35 项、UI 30 项；security 188、
+  http 69、mesh 22、mesh_discovery 16、service_interface 17、ui_mesh 17 全部 PASS。
+- 下一步：阶段二双向同步（冲突副本、删除传播、30 天归档）；exe 打包与版本号待用户确认
+  （当前 `SERVER_VERSION` 仍为 1.2.0）。
