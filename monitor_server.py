@@ -37,6 +37,7 @@ from mozunitor.net.listeners import stop as stop_network_server
 from mozunitor.mesh import client as mesh_client
 from mozunitor.mesh import tunnel as mesh_tunnel
 from mozunitor.mesh.discovery import Discovery, DiscoveryOptions
+from mozunitor.fileshare import limit as fileshare_limit
 from mozunitor.fileshare import mount as fileshare_mount
 from mozunitor.fileshare import protocol as fileshare_protocol
 from mozunitor.fileshare import webdav as fileshare_webdav
@@ -269,6 +270,7 @@ FILESHARE_WEBDAV = None
 FILESHARE_PEER_CACHE: dict[str, dict] = {}
 FILESHARE_LOCK = threading.RLock()
 FILESHARE_NO_MOUNT = os.environ.get("MOZU_FILESHARE_NO_MOUNT") == "1"
+FILESHARE_NO_ELEVATE = os.environ.get("MOZU_FILESHARE_NO_ELEVATE") == "1"
 FILESHARE_CACHE_TTL = 5.0
 
 
@@ -3661,6 +3663,13 @@ def _fileshare_peer_rows() -> list[dict]:
     return rows
 
 
+def _fileshare_limit_view() -> dict:
+    limit = fileshare_limit.current_limit()
+    return {"limit": limit, "default": fileshare_limit.DEFAULT_LIMIT,
+            "unlocked": bool(limit and limit > fileshare_limit.DEFAULT_LIMIT),
+            "admin": fileshare_limit.is_admin()}
+
+
 def _fileshare_shares_view() -> list[dict]:
     rows = []
     for share in FILESHARE_STORE.list():
@@ -4808,6 +4817,7 @@ DEFAULT_LEVELS = {
     "/api/fileshare/share": "write",
     "/api/fileshare/mount": "write",
     "/api/fileshare/unmount": "write",
+    "/api/fileshare/limit": "write",
 }
 LEVELS: dict = {**DEFAULT_LEVELS, **((ACCESS.get("levels") or {}))}
 LEVEL_RANK = {"": 0, "read": 1, "write": 2, "admin": 3}
@@ -5900,7 +5910,23 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_fileshare_state(self) -> None:
         self._send(200, {"shares": _fileshare_shares_view(),
                          "peers": _fileshare_peer_rows(),
+                         "limit": _fileshare_limit_view(),
                          "mount": _fileshare_mount_view()})
+
+    def _handle_fileshare_limit_get(self) -> None:
+        self._send(200, _fileshare_limit_view())
+
+    def _handle_fileshare_limit(self) -> None:
+        if FILESHARE_NO_ELEVATE:
+            self._send(409, {"ok": False, "error": "测试环境禁用了提权",
+                             **_fileshare_limit_view()})
+            return
+        ok, err = fileshare_limit.spawn_unlock()
+        if ok:
+            SECURITY.audit.write("fileshare_limit_unlock", ip=self._client_ip())
+            _fileshare_restore_mount()
+        self._send(200 if ok else 409,
+                   {"ok": ok, "error": err, **_fileshare_limit_view()})
 
     def _handle_fileshare_share(self, payload: dict) -> None:
         op = str(payload.get("op") or "")
@@ -6146,6 +6172,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_mesh_services()
         elif path == "/api/fileshare/state":
             self._handle_fileshare_state()
+        elif path == "/api/fileshare/limit":
+            self._handle_fileshare_limit_get()
         else:
             self._send(404, {"error": "not found"})
 
@@ -6240,6 +6268,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/fileshare/unmount":
             self._handle_fileshare_unmount()
+            return
+        if path == "/api/fileshare/limit":
+            self._handle_fileshare_limit()
             return
 
         if path in ("/api/restart", "/api/stop"):

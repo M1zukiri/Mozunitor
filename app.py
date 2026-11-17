@@ -503,5 +503,24 @@ def main() -> int:
     return 0
 
 
+def handle_webdav_unlock(argv: list[str]) -> int:
+    """提权子进程：只改 WebDAV 单文件上限，结果写回状态文件后退出。"""
+    from mozunitor.fileshare import limit as dav_limit
+
+    status = ""
+    for idx, arg in enumerate(argv):
+        if arg == "--status" and idx + 1 < len(argv):
+            status = argv[idx + 1]
+            break
+    if not status or not dav_limit.status_allowed(status):
+        return 2
+    ok, message = dav_limit.apply_limit()
+    dav_limit.write_status(status, {"ok": ok, "limit": dav_limit.current_limit(),
+                                    "error": message})
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
+    if "--webdav-limit-unlock" in sys.argv:
+        raise SystemExit(handle_webdav_unlock(sys.argv))
     raise SystemExit(main())

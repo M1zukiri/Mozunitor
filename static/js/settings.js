@@ -15,6 +15,7 @@ const $ = (s) => document.querySelector(s);
 let PANEL = null;
 let SEC = null;
 let SEC_ERR = '';
+let LIMIT = null;
 
 /* 只读会话下要禁用的写类控件；本设备偏好（主题、置顶、卡片字段）不受影响。 */
 const RO_CONTROLS = [
@@ -22,6 +23,7 @@ const RO_CONTROLS = [
   '[data-rotate-cert]', '[data-start-pair]', '[data-pair-node]', '[data-node-pair-start]',
   '[data-revoke-device]', '[data-revoke-node]', '[data-service-tier]', '[data-service-keepalive]',
   '[data-cmd]', '[data-net]', '[data-pw]', '[data-node-url]', '[data-node-code]',
+  '[data-fs-unlock]',
 ].join(',');
 
 const RO_TEXT = '只读会话：重新以管理员身份登录后可操作';
@@ -229,6 +231,66 @@ function securitySection() {
     <p class="hint" id="node-pair-code"></p>`;
 }
 
+function fileshareSection() {
+  return `
+    <p class="hint">WebDAV 映射的单文件上限：<b id="fs-limit-value">读取中…</b>。默认 50 MB，
+      超过上限的文件在盘符里读写会失败（同步模式不受此限制）。</p>
+    <p class="hint">解锁需要管理员授权：点下面的按钮，在 Windows 的 UAC 弹窗里点「是」；
+      解锁过程会重启 WebClient，完成后自动重新挂载盘符。</p>
+    <button class="ghost" type="button" data-fs-unlock="1">解锁上限（需管理员授权）</button>
+    <p class="hint" id="fs-limit-msg" data-tone=""></p>`;
+}
+
+function paintFileshareLimit() {
+  const value = $('#fs-limit-value');
+  const btn = document.querySelector('[data-fs-unlock]');
+  if (!value || !LIMIT) return;
+  const mb = LIMIT.limit ? Math.round(LIMIT.limit / (1024 * 1024)) : null;
+  value.textContent = mb === null ? '未知'
+    : (LIMIT.unlocked ? `${mb} MB（已解锁）` : `${mb} MB（默认）`);
+  if (btn) {
+    btn.disabled = Boolean(LIMIT.unlocked) || isReadOnly();
+    btn.textContent = LIMIT.unlocked ? '上限已解锁' : '解锁上限（需管理员授权）';
+  }
+}
+
+async function loadFileshareLimit() {
+  if (!$('#fs-limit-value')) return;
+  try {
+    const r = await authFetch('/api/fileshare/limit', { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    LIMIT = d;
+    paintFileshareLimit();
+  } catch (e) {
+    const value = $('#fs-limit-value');
+    if (value) value.textContent = '读取失败';
+  }
+}
+
+async function unlockFileshareLimit(btn) {
+  if (isReadOnly()) { toast(RO_TEXT, 'warn'); return; }
+  const msg = $('#fs-limit-msg');
+  if (btn) { btn.disabled = true; btn.textContent = '等待授权…'; }
+  if (msg) { msg.textContent = '等待 Windows 授权（UAC）…'; msg.dataset.tone = ''; }
+  try {
+    const r = await authFetch('/api/fileshare/limit', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: '{}',
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    LIMIT = d;
+    paintFileshareLimit();
+    if (msg) { msg.textContent = '已解锁；盘符已重新挂载。'; msg.dataset.tone = 'ok'; }
+    toast('单文件上限已解锁', 'ok');
+  } catch (e) {
+    if (msg) { msg.textContent = `解锁失败：${e.message || e}`; msg.dataset.tone = 'bad'; }
+    if (btn) { btn.disabled = false; btn.textContent = '解锁上限（需管理员授权）'; }
+  }
+}
+
 function netValues(extra) {
   const q = (sel) => document.querySelector(sel);
   const payload = {
@@ -371,6 +433,8 @@ async function revokeNode(id) {
 document.addEventListener('click', (e) => {
   const themeBtn = e.target.closest('[data-theme-pick]');
   if (themeBtn) { setTheme(themeBtn.dataset.themePick); renderSettings(); return; }
+  const fsUnlock = e.target.closest('[data-fs-unlock]');
+  if (fsUnlock) { unlockFileshareLimit(fsUnlock); return; }
   if (e.target.closest('[data-save-network]')) { saveNetwork(netValues()); return; }
   if (e.target.closest('[data-rotate-cert]')) { saveNetwork(netValues({ rotate_cert: true })); return; }
   if (e.target.closest('[data-save-password]')) { savePassword(); return; }
@@ -420,6 +484,10 @@ export function renderSettings() {
       ${meshSection()}
     </section>
     <section class="settings-sec">
+      <h2>文件共享</h2>
+      ${fileshareSection()}
+    </section>
+    <section class="settings-sec">
       <h2>安全</h2>
       ${securitySection()}
     </section>`;
@@ -429,6 +497,7 @@ export function renderSettings() {
       el.title = RO_TEXT;
     });
   }
+  loadFileshareLimit();
 }
 
 export async function openSettings() {

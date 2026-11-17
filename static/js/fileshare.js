@@ -54,6 +54,14 @@ function unavailableHTML() {
   return '';
 }
 
+function limitHint() {
+  const limit = (STATE && STATE.limit) || null;
+  if (!limit || limit.unlocked) return '';
+  const mb = limit.limit ? Math.round(limit.limit / (1024 * 1024)) : 50;
+  return `<p class="hint">映射盘单文件上限 ${mb} MB；需要更大文件时到 设置 → 文件共享
+    解锁（需管理员授权）。</p>`;
+}
+
 function statusHTML() {
   if (!STATE && READ_ERROR) {
     return '<div class="fs-status-row"><span class="badge badge--warning">状态不可用</span></div>';
@@ -67,14 +75,14 @@ function statusHTML() {
       + `已挂载 ${esc(letter)}:</span>`
       + '<span class="hint">资源管理器里的该盘符列出每台在线设备的共享目录。</span>'
       + `<button type="button" class="btn btn-sm" data-fs-unmount="1"${roAttr()}>卸载</button>`
-      + '</div>' + errHtml;
+      + '</div>' + limitHint() + errHtml;
   }
   return '<div class="fs-status-row"><span class="badge" id="fs-mount-state">未挂载</span>'
     + `<label class="fs-letter">挂载盘符 <input id="fs-letter" type="text" maxlength="1"
          value="${esc(letter)}" spellcheck="false" autocapitalize="off"${roAttr()}></label>`
     + `<button type="button" class="btn btn-sm" data-fs-mount="1"${roAttr()}>挂载</button>`
     + '<span class="hint">挂载后资源管理器出现该盘符；不需要时随时卸载。</span>'
-    + '</div>' + errHtml;
+    + '</div>' + limitHint() + errHtml;
 }
 
 function sharesHTML() {
