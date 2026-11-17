@@ -427,3 +427,30 @@
   `POST /api/fileshare/snapshot create` 成功（3 文件 / 66 B）。测试结束已删除任务、共享、目录与挂载。
 - 遗留：M1K 的 WebDAV 单文件上限仍是默认 50 MB（未在 M1K 点授权），映射大文件受限；同步与快照
   不走 WebDAV，不受影响。M1K 计划任务会话下盘符在 SSH 会话不可见，实测属预期（盘符属于登录会话）。
+
+## 2026-11-18 · 1.3.1：修复 M1K 内测缺陷报告
+
+- 依据 `M:\Mozunitor-prod\Mozunitor-内测缺陷报告-20261118.md` 逐项处理（M-02 在 1.3.0 已修复，
+  旧日志是 1.2.0 的；H-01/M-01/M-06 属部署配置/脚本）。
+- H-01：两台 `services.json` 的 `panel.logs[0]` 改到各自部署目录的 `logs\self-update.log`；
+  改前各留 `services-1.3.0-backup.json`。
+- H-02：exe 内嵌版本资源（`tools/make_version_file.py` → PyInstaller `--version-file`）；
+  `app.out` 首行写 `Mozunitor 1.3.1 启动`；`/api/session/launch` 与 `/api/setup/complete`
+  补 `version`/`node`，设置页标题显示版本；部署目录加 `VERSION.txt`。
+- H-03：后端载入失败除 `app.out` 外写 `security.jsonl` 的 `config_load_failed`；错误窗口注明记录位置。
+- M-01：两台 `services.json` 的面板说明由 `0.0.0.0:8090` 改为实际的 `127.0.0.1:8090`。
+- M-02：1.3.0 起 `mesh_tunnel_open` 已带 `peer`（`monitor_server.py:5971`），无需改动。
+- M-03：`audit.py` 与 `app.py` 统一为 RFC 3339 带冒号偏移（`+08:00`），`app.out` 同步。
+- M-04：新增 `identity.harden_dir()`，启动时把 `.state`（及 `MOZU_STATE_DIR`）ACL 收紧到
+  当前用户 SID + SYSTEM + Administrators，失败重试 3 次并记录；`harden_file` 也改用 SID 并检查退出码。
+- M-05：WebView2 缓存改到 `%LOCALAPPDATA%\Mozunitor\webview`；旧 `.state\webview` 未删，待授权清理。
+- M-06：删除 M1K 的 `start-stage.cmd`（含明文 `MOZU_SETUP_CODE`，1.1.4 起已无代码读取），
+  内容存档在本地 `temp/m1k-start-stage-removed.cmd`。
+- N-01：部署目录保留 `Mozunitor-<版本>.exe` 与 `VERSION.txt`，回滚方式写进 README。
+- N-02：`app.out` 超过 4 MB 轮转为 `app.out.1`。
+- 部署与实测：1.3.1 构建后本机与 M1K 都替换并重启；`/api/setup/status`、`Server` 头、exe 属性、
+  `app.out` 首行、设置页标题均为 1.3.1；两台 `.state` ACL 只剩当前用户/SYSTEM/Administrators；
+  `security.jsonl` 新记录为 `+08:00`；M1K 面板说明与自更新日志路径已修正；故障注入验证
+  `config_load_failed` 落盘。全量测试 11 个脚本 exit 0（ui_fileshare 68 PASS）。
+- 遗留：旧 `.state\webview` 缓存（本机与 M1K 各约 71 MB）未删；M1K 的 WebDAV 单文件上限仍为
+  默认 50 MB；N-03（Server 头含版本）与 N-04（旧清单并存）按接受处理，未改。
