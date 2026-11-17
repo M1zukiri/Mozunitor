@@ -28,6 +28,10 @@ _ILLEGAL = '\\/:*?"<>|'
 _ID_RE = re.compile(r"^[0-9a-f]{6}$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 STAT_KEYS = ("files", "bytes_in", "bytes_out", "conflicts", "deletes")
+STATES = ("idle", "scanning", "transferring", "waiting", "retrying",
+          "paused", "error")
+MAX_ATTEMPTS = 5
+BACKOFF_S = (5.0, 30.0, 120.0, 600.0)
 
 
 class SyncError(ValueError):
@@ -36,6 +40,16 @@ class SyncError(ValueError):
 
 def _new_stats() -> dict:
     return {key: 0 for key in STAT_KEYS}
+
+
+def _is_waiting_error(exc: Exception) -> bool:
+    """对端不可达（连接类）值得退避重试；其余异常按任务错误处理。"""
+    if isinstance(exc, FileshareError):
+        return exc.code == "E_CONN"
+    if isinstance(exc, ConnectionError):
+        return True
+    status = getattr(exc, "status", None)          # mesh 隧道的 5xx 也算不可达
+    return isinstance(status, int) and status >= 500
 
 
 def _norm(path) -> str:
@@ -72,6 +86,18 @@ def _clean_remote(value) -> str:
     if any(ord(ch) < 32 for ch in "".join(parts)):
         raise SyncError("远端子目录不能含控制字符")
     return "/".join(parts)
+
+
+def _clean_state(value, default: str = "idle") -> str:
+    text = str(value or default)
+    return text if text in STATES else default
+
+
+def _clean_float(value) -> float:
+    try:
+        return max(0.0, float(value or 0))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _clean_label(value, fallback: str = "") -> str:
@@ -127,7 +153,8 @@ class SyncStore:
 
     _UPDATABLE = {"name", "local_path", "peer_id", "peer_name", "share_id",
                   "share_name", "remote_path", "mode", "enabled", "error",
-                  "last_run", "last_ok", "stats"}
+                  "last_run", "last_ok", "stats", "state", "waiting_reason",
+                  "next_try"}
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -195,6 +222,9 @@ class SyncStore:
             "last_run": float(row.get("last_run") or 0),
             "last_ok": float(row.get("last_ok") or 0),
             "error": str(row.get("error") or "")[:300],
+            "state": _clean_state(row.get("state")),
+            "waiting_reason": str(row.get("waiting_reason") or "")[:300],
+            "next_try": _clean_float(row.get("next_try")),
             "stats": clean_stats,
         }
 
@@ -282,7 +312,9 @@ class SyncEngine:
         self.fileshare_dir = self.state_dir / "fileshare"
         self.base_dir = self.fileshare_dir / "sync"
         self.archive_dir = self.fileshare_dir / "archive"
+        self.xfer_dir = self.fileshare_dir / "xfer"
         self._lock = threading.RLock()
+        self._retry: dict[str, int] = {}
         self._progress_map: dict[str, dict] = {}
         self._running: set[str] = set()
         self._stop = threading.Event()
@@ -314,25 +346,49 @@ class SyncEngine:
                 print(f"[文件共享] 同步调度异常：{type(exc).__name__}: {exc}")
 
     def run_now(self, task_id: str) -> None:
-        """手动触发一次；已在运行则忽略。"""
+        """手动触发一次：绕过 next_try、清除等待态；已在运行则忽略。"""
         task = self.store.get(str(task_id))
         if task is None:
             raise SyncError("没有这个同步任务")
+        with self._lock:
+            self._retry.pop(task["id"], None)
+        try:
+            self.store.update(task["id"], next_try=0.0, waiting_reason="")
+        except (SyncError, OSError):
+            pass
         if not self._claim(task["id"]):
             return
         self._spawn(task)
 
     def status(self) -> list[dict]:
         with self._lock:
-            snapshot = {tid: {key: value for key, value in row.items()
-                              if not key.startswith("_")}
-                        for tid, row in self._progress_map.items()}
+            snapshot = {tid: dict(row) for tid, row in self._progress_map.items()}
         rows = []
         for task in self.store.list():
             row = dict(task)
             row["stats"] = dict(task.get("stats") or {})
-            progress = snapshot.get(row["id"])
-            row["progress"] = dict(progress) if progress else self._empty_progress()
+            raw = snapshot.get(row["id"]) or {}
+            progress = {key: value for key, value in raw.items()
+                        if not key.startswith("_")}
+            if not progress:
+                progress = self._empty_progress()
+            row["progress"] = progress
+            state = str(row.get("state") or "idle")
+            if not row.get("enabled", True) and not progress.get("running"):
+                state = "paused"
+            row["state"] = state
+            row["waiting_reason"] = str(row.get("waiting_reason") or "")
+            row["next_try"] = float(row.get("next_try") or 0)
+            resume_done = int(raw.get("_resume_done") or 0)
+            resume_total = int(raw.get("_resume_total") or 0)
+            row["resume"] = ({"done": resume_done, "total": resume_total}
+                             if resume_total and progress.get("running") else 0)
+            try:
+                attempts = [int(rec.get("attempts") or 0)
+                            for rec in self._load_xfer(row["id"]).values()]
+                row["attempts"] = max(attempts) if attempts else 0
+            except OSError:
+                row["attempts"] = 0
             rows.append(row)
         return rows
 
@@ -363,11 +419,14 @@ class SyncEngine:
         for task in self.store.list():
             if not task.get("enabled", True):
                 continue
+            if float(task.get("next_try") or 0) > now:
+                continue
             if now - float(task.get("last_run") or 0) < RUN_GAP_S:
                 continue
             if not self._claim(task["id"]):
                 continue
             self._spawn(task)
+
 
     # ------------------------------------------------------------ 单任务执行
     def _execute(self, task: dict) -> None:
@@ -381,16 +440,24 @@ class SyncEngine:
         self._progress_begin(tid)
         base_path = self.base_dir / f"{tid}.json"
         base = self._load_base(base_path)
+        xfer = self._load_xfer(tid)
         errors: list[str] = []
+        max_attempts = 0
         client = None
         try:
+            self._set_task_state(tid, "scanning")
             peer = self._peer(task["peer_id"])
             if peer is None:
-                raise SyncError("设备不在节点列表中")
+                return self._wait_task(tid, "设备不在节点列表中")
             if not peer.get("online", True):
-                raise SyncError("设备离线")
-            client = self.client_factory(peer)
+                return self._wait_task(tid, "设备离线")
+            try:
+                client = self.client_factory(peer)
+            except Exception as exc:                     # noqa: BLE001 —— 连接类失败
+                return self._wait_task(tid, f"连接失败：{exc}")
             share = self._share(client, task["share_id"])
+            with self._lock:
+                self._retry.pop(tid, None)
             writable = (str(share.get("access") or "") == "write"
                         and str(task.get("mode") or "both") != "pull")
             local_root = Path(str(task["local_path"]))
@@ -399,29 +466,76 @@ class SyncEngine:
             local = self._scan_local(local_root, base, tid)
             remote = self._scan_remote(client, task, base, tid, len(local))
             plan = self._plan(local, remote, base, writable)
+            if plan:
+                self._set_task_state(tid, "transferring")
             self._progress(tid, total=len(plan), done=0)
-            self._apply_plan(task, client, local_root, base, plan, stats, tid, errors)
+            max_attempts = self._apply_plan(task, client, local_root, base, plan,
+                                            stats, tid, errors, xfer)
             self._save_base(base_path, base)
+            self._save_xfer(tid, xfer)
             now = time.time()
-            self.store.update(tid, last_run=now,
-                              last_ok=now if not errors else float(task.get("last_ok") or 0),
-                              error=errors[0] if errors else "", stats=stats)
-        except (SyncError, FileshareError, OSError) as exc:
+            if errors:
+                state = "error" if max_attempts >= MAX_ATTEMPTS else "retrying"
+                self.store.update(tid, last_run=now, state=state,
+                                  waiting_reason="", next_try=0.0,
+                                  error=errors[-1][:300], stats=stats)
+            else:
+                with self._lock:
+                    self._retry.pop(tid, None)
+                self.store.update(tid, last_run=now, last_ok=now, state="idle",
+                                  waiting_reason="", next_try=0.0, error="",
+                                  stats=stats)
+        except FileshareError as exc:
+            if _is_waiting_error(exc):
+                self._wait_task(tid, f"连接失败：{exc}")
+            else:
+                self._fail_task(tid, exc)
+        except SyncError as exc:
             self._fail_task(tid, exc)
+        except OSError as exc:
+            if _is_waiting_error(exc):
+                self._wait_task(tid, f"连接失败：{exc}")
+            else:
+                self._fail_task(tid, exc)
         except Exception as exc:                         # noqa: BLE001 —— 单任务异常不能杀线程
-            self._fail_task(tid, SyncError(f"{type(exc).__name__}: {exc}"))
+            if _is_waiting_error(exc):
+                self._wait_task(tid, f"连接失败：{exc}")
+            else:
+                self._fail_task(tid, SyncError(f"{type(exc).__name__}: {exc}"))
         finally:
             if client is not None:
                 try:
                     client.close()
                 except OSError:
                     pass
+            self._save_xfer(tid, xfer)
             self._progress_finish(tid)
 
     def _fail_task(self, task_id: str, exc: Exception) -> None:
         message = str(exc) or type(exc).__name__
         try:
-            self.store.update(task_id, last_run=time.time(), error=message[:300])
+            self.store.update(task_id, last_run=time.time(), state="error",
+                              waiting_reason="", next_try=0.0,
+                              error=message[:300])
+        except (SyncError, OSError):
+            pass
+
+    def _wait_task(self, task_id: str, reason: str) -> None:
+        """对端不可达：等待退避重试，不写 error（5/30/120/600 秒）。"""
+        with self._lock:
+            step = min(int(self._retry.get(task_id, 0)), len(BACKOFF_S) - 1)
+            self._retry[task_id] = min(step + 1, len(BACKOFF_S) - 1)
+        now = time.time()
+        try:
+            self.store.update(task_id, last_run=now, state="waiting",
+                              waiting_reason=reason[:300], error="",
+                              next_try=now + BACKOFF_S[step])
+        except (SyncError, OSError):
+            pass
+
+    def _set_task_state(self, task_id: str, state: str) -> None:
+        try:
+            self.store.update(task_id, state=state)
         except (SyncError, OSError):
             pass
 
@@ -582,21 +696,28 @@ class SyncEngine:
     # ------------------------------------------------------------ 执行计划
     def _apply_plan(self, task: dict, client, local_root: Path, base: dict,
                     plan: list[dict], stats: dict, tid: str,
-                    errors: list[str]) -> None:
+                    errors: list[str], xfer: dict) -> int:
         phases = {"push": "push", "conflict_local_win": "push", "pull": "pull",
                   "conflict_remote_win": "pull", "delete_local": "delete",
                   "delete_remote": "delete"}
+        max_attempts = 0
         for index, action in enumerate(plan):
             phase = phases.get(action["op"], "scan")
             self._progress(tid, phase=phase, done=index)
             try:
-                self._apply_action(task, client, local_root, base, action, stats, tid)
+                self._apply_action(task, client, local_root, base, action, stats,
+                                   tid, xfer)
+                self._xfer_drop(xfer, action["rel"])
             except Exception as exc:                     # noqa: BLE001 —— 单文件失败继续
                 errors.append(f"{action['rel']}：{exc}")
-            self._progress(tid, done=index + 1)
+                attempts = self._bump_attempts(xfer, action["rel"], action["op"])
+                max_attempts = max(max_attempts, attempts)
+            self._progress(tid, done=index + 1, _resume_done=0, _resume_total=0)
+            self._save_xfer(tid, xfer)
+        return max_attempts
 
     def _apply_action(self, task: dict, client, local_root: Path, base: dict,
-                      action: dict, stats: dict, tid: str) -> None:
+                      action: dict, stats: dict, tid: str, xfer: dict) -> None:
         share = str(task["share_id"])
         root = str(task.get("remote_path") or "")
         rel = action["rel"]
@@ -615,7 +736,8 @@ class SyncEngine:
             remote_rel = _join(root, rel)
             self._ensure_remote_dirs(client, share, remote_rel)
             sent = self._push_file(client, share, remote_rel, local_file,
-                                   int(left["size"]))
+                                   int(left["size"]), str(left["hash"]),
+                                   int(left["mtime_ns"]), xfer, tid, rel)
             mtime_ns = self._remote_mtime(client, share, remote_rel,
                                           int(left["mtime_ns"]))
             self._align_mtime(local_file, int(left["mtime_ns"]), mtime_ns)
@@ -631,7 +753,8 @@ class SyncEngine:
             right = action["remote"]
             remote_rel = _join(root, rel)
             got = self._pull_file(client, share, remote_rel, local_file,
-                                  int(right["size"]), int(right["mtime_ns"]))
+                                  int(right["size"]), int(right["mtime_ns"]),
+                                  str(right["hash"]), xfer, tid, rel)
             base[rel] = {"hash": right["hash"], "size": int(right["size"]),
                          "mtime_ns": int(right["mtime_ns"])}
             stats["files"] += 1
@@ -661,47 +784,108 @@ class SyncEngine:
 
     # ------------------------------------------------------------ 文件传输
     def _push_file(self, client, share: str, remote_rel: str, local_file: Path,
-                   size: int) -> int:
+                   size: int, sha256: str = "", mtime_ns: int = 0,
+                   xfer: dict | None = None, tid: str = "",
+                   rel: str = "") -> int:
+        """上传本地文件；xfer 非 None 时按远端分片续传，返回本次新传字节数。"""
+        start = 0
+        if xfer is not None and rel:
+            record = xfer.get(rel) or {}
+            same = (str(record.get("dir") or "") == "up"
+                    and int(record.get("size") or 0) == size
+                    and str(record.get("sha256") or "") == sha256)
+            if same:
+                try:
+                    part = int(client.part(share, remote_rel))
+                except Exception:                        # noqa: BLE001 —— 查不到就从头
+                    part = 0
+                if 0 <= part <= size:
+                    start = part
+            else:
+                xfer.pop(rel, None)
         if size == 0:
             client.write(share, remote_rel, 0, 0, b"")
+            if xfer is not None and rel:
+                xfer.pop(rel, None)
             return 0
-        offset = 0
+        if xfer is not None and rel:
+            self._xfer_touch(xfer, rel, tid=tid, dir="up", offset=start,
+                             size=size, mtime_ns=mtime_ns, sha256=sha256)
+            self._progress(tid, _resume_done=start, _resume_total=size)
+        if start == size:
+            # 分片已完整但没来得及 rename：补一个零字节收尾写触发原子替换
+            client.write(share, remote_rel, size, size, b"")
+            if xfer is not None and rel:
+                xfer.pop(rel, None)
+            return 0
+        offset = start
         with open(local_file, "rb") as handle:
+            handle.seek(offset)
             while offset < size:
                 block = handle.read(min(CHUNK, size - offset))
                 if not block:
                     raise SyncError("本地文件在同步过程中变短")
                 client.write(share, remote_rel, offset, size, block)
                 offset += len(block)
-        return offset
+                if xfer is not None and rel:
+                    self._xfer_touch(xfer, rel, tid=tid, dir="up", offset=offset,
+                                     size=size, mtime_ns=mtime_ns, sha256=sha256)
+                self._progress(tid, _resume_done=offset, _resume_total=size)
+        if xfer is not None and rel:
+            xfer.pop(rel, None)
+        return offset - start
 
     def _pull_file(self, client, share: str, remote_rel: str, local_file: Path,
-                   size: int, mtime_ns: int) -> int:
+                   size: int, mtime_ns: int, sha256: str = "",
+                   xfer: dict | None = None, tid: str = "",
+                   rel: str = "") -> int:
+        """下载远端文件；xfer 非 None 时按本地分片续传，返回本次新拉字节数。"""
         local_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = local_file.with_name(local_file.name + PART_SUFFIX)
-        written = 0
-        try:
-            with open(tmp, "wb") as handle:
-                while written < size:
-                    data, _total, _eof = client.read(share, remote_rel, written,
-                                                     min(CHUNK, size - written))
-                    if not data:
-                        raise SyncError("远端文件提前结束")
-                    handle.write(data)
-                    written += len(data)
-            os.replace(tmp, local_file)
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+        start = 0
+        if xfer is not None and rel:
+            record = xfer.get(rel) or {}
+            same = (str(record.get("dir") or "") == "down"
+                    and int(record.get("size") or 0) == size
+                    and int(record.get("mtime_ns") or 0) == mtime_ns)
+            if same and sha256 and record.get("sha256") \
+                    and str(record["sha256"]) != sha256:
+                same = False
+            if same:
+                try:
+                    part = tmp.stat().st_size if tmp.is_file() else 0
+                except OSError:
+                    part = 0
+                if 0 <= part <= size:
+                    start = part
+            else:
+                xfer.pop(rel, None)
+            self._xfer_touch(xfer, rel, tid=tid, dir="down", offset=start,
+                             size=size, mtime_ns=mtime_ns, sha256=sha256)
+            self._progress(tid, _resume_done=start, _resume_total=size)
+        written = start
+        with open(tmp, "ab" if start else "wb") as handle:
+            while written < size:
+                data, _total, _eof = client.read(share, remote_rel, written,
+                                                 min(CHUNK, size - written))
+                if not data:
+                    raise SyncError("远端文件提前结束")
+                handle.write(data)
+                written += len(data)
+                if xfer is not None and rel:
+                    self._xfer_touch(xfer, rel, tid=tid, dir="down",
+                                     offset=written, size=size,
+                                     mtime_ns=mtime_ns, sha256=sha256)
+                self._progress(tid, _resume_done=written, _resume_total=size)
+        os.replace(tmp, local_file)
         if mtime_ns:
             try:
                 os.utime(local_file, ns=(mtime_ns, mtime_ns))
             except OSError:
                 pass
-        return written
+        if xfer is not None and rel:
+            xfer.pop(rel, None)
+        return written - start
 
     @staticmethod
     def _align_mtime(path: Path, expected_mtime_ns: int, mtime_ns: int) -> None:
@@ -754,12 +938,14 @@ class SyncEngine:
             # 远端旧版改名为冲突副本，再把本地新版本推上去
             client.move(share, remote_rel, remote_conf)
             sent = self._push_file(client, share, remote_rel, local_src,
-                                   int(left["size"]))
+                                   int(left["size"]), str(left["hash"]),
+                                   int(left["mtime_ns"]))
             canonical_mtime = self._remote_mtime(client, share, remote_rel,
                                                  int(right["mtime_ns"]))
             self._align_mtime(local_src, int(left["mtime_ns"]), canonical_mtime)
             got = self._pull_file(client, share, remote_conf, local_conf,
-                                  int(right["size"]), int(right["mtime_ns"]))
+                                  int(right["size"]), int(right["mtime_ns"]),
+                                  str(right["hash"]))
             base[rel] = {"hash": left["hash"], "size": int(left["size"]),
                          "mtime_ns": canonical_mtime}
             base[conf_rel] = {"hash": right["hash"], "size": int(right["size"]),
@@ -769,9 +955,11 @@ class SyncEngine:
             local_conf.parent.mkdir(parents=True, exist_ok=True)
             os.replace(local_src, local_conf)
             got = self._pull_file(client, share, remote_rel, local_src,
-                                  int(right["size"]), int(right["mtime_ns"]))
+                                  int(right["size"]), int(right["mtime_ns"]),
+                                  str(right["hash"]))
             sent = self._push_file(client, share, remote_conf, local_conf,
-                                   int(left["size"]))
+                                   int(left["size"]), str(left["hash"]),
+                                   int(left["mtime_ns"]))
             conf_mtime = self._remote_mtime(client, share, remote_conf,
                                             int(left["mtime_ns"]))
             try:
@@ -866,6 +1054,72 @@ class SyncEngine:
                 if when < cutoff:
                     shutil.rmtree(day_dir, ignore_errors=True)
 
+    # ------------------------------------------------------------ xfer 续传状态
+    def _load_xfer(self, task_id: str) -> dict:
+        path = self.xfer_dir / f"{task_id}.json"
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        files = raw.get("files") if isinstance(raw, dict) else None
+        if not isinstance(files, dict):
+            return {}
+        clean: dict[str, dict] = {}
+        for rel, row in files.items():
+            if not isinstance(row, dict):
+                continue
+            try:
+                clean[str(rel)] = {
+                    "dir": str(row.get("dir") or ""),
+                    "offset": max(0, int(row.get("offset") or 0)),
+                    "size": max(0, int(row.get("size") or 0)),
+                    "mtime_ns": max(0, int(row.get("mtime_ns") or 0)),
+                    "sha256": str(row.get("sha256") or ""),
+                    "attempts": max(0, int(row.get("attempts") or 0)),
+                    "at": float(row.get("at") or 0),
+                }
+            except (TypeError, ValueError):
+                continue
+        return clean
+
+    def _save_xfer(self, task_id: str, files: dict) -> None:
+        try:
+            self.xfer_dir.mkdir(parents=True, exist_ok=True)
+            path = self.xfer_dir / f"{task_id}.json"
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"files": files}, ensure_ascii=False),
+                           encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _xfer_touch(self, files: dict, rel: str, *, tid: str = "",
+                    **fields) -> dict:
+        record = dict(files.get(rel) or {})
+        record.setdefault("attempts", 0)
+        record.update(fields)
+        record["at"] = time.time()
+        files[rel] = record
+        if tid:
+            self._save_xfer(tid, files)
+        return record
+
+    @staticmethod
+    def _xfer_drop(files: dict, rel: str) -> None:
+        files.pop(rel, None)
+
+    def _bump_attempts(self, files: dict, rel: str, op: str) -> int:
+        record = dict(files.get(rel) or {})
+        for key, default in (("dir", "up" if op == "push" else
+                             "down" if op == "pull" else ""),
+                             ("offset", 0), ("size", 0), ("mtime_ns", 0),
+                             ("sha256", ""), ("attempts", 0)):
+            record.setdefault(key, default)
+        record["attempts"] = int(record.get("attempts") or 0) + 1
+        record["at"] = time.time()
+        files[rel] = record
+        return int(record["attempts"])
+
     # ------------------------------------------------------------ base 快照
     @staticmethod
     def _load_base(path: Path) -> dict:
@@ -908,7 +1162,8 @@ class SyncEngine:
         with self._lock:
             self._progress_map[task_id] = {"running": True, "phase": "scan", "done": 0,
                                        "total": 0, "bytes": 0, "speed_bps": 0.0,
-                                       "_started": time.monotonic(), "_bytes0": 0}
+                                       "_started": time.monotonic(), "_bytes0": 0,
+                                       "_resume_done": 0, "_resume_total": 0}
 
     def _progress_finish(self, task_id: str) -> None:
         with self._lock:

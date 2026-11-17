@@ -39,14 +39,15 @@ def _err(code: str, message: str) -> dict:
 
 
 # ---------------------------------------------------------------- 服务端
-def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict) -> tuple[dict, bytes]:
+def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
+              archive=None) -> tuple[dict, bytes]:
     op = str(req.get("op") or "")
     if op == "hello":
         return {"ok": True, "proto": PROTO, "fileshare": 1, "node": node}, b""
     if op == "shares":
         return {"ok": True, "shares": store.public_list()}, b""
     if op not in ("list", "stat", "read", "write", "mkdir", "move", "delete", "hash",
-                  "manifest"):
+                  "manifest", "part"):
         raise FileshareError("E_OP", f"未知操作：{op}")
 
     share, target = store.resolve(str(req.get("share") or ""), str(req.get("path") or ""))
@@ -54,6 +55,11 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict) -> tuple[d
     readonly = share["access"] != "write"
     if readonly and op in WRITE_OPS:
         raise FileshareError("E_READONLY", "该共享是只读的")
+
+    if op == "part":
+        part_path = target + PART_SUFFIX
+        offset = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+        return {"ok": True, "offset": int(offset)}, b""
 
     if op == "manifest":
         if not os.path.isdir(target):
@@ -137,6 +143,8 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict) -> tuple[d
         parent = os.path.dirname(target)
         if parent and not os.path.isdir(parent):
             raise FileshareError("E_NOTFOUND", "目标目录不存在")
+        if offset == 0 and os.path.exists(target):
+            _archive_safe(archive, share, rel)
         part = target + PART_SUFFIX
         if offset == 0:
             with open(part, "wb"):
@@ -163,10 +171,14 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict) -> tuple[d
         parent = os.path.dirname(dst)
         if parent and not os.path.isdir(parent):
             raise FileshareError("E_NOTFOUND", "目标目录不存在")
+        if os.path.exists(dst):
+            _archive_safe(archive, dst_share, str(req.get("to") or ""))
         os.replace(target, dst)
         return {"ok": True}, b""
 
     if op == "delete":
+        if os.path.exists(target):
+            _archive_safe(archive, share, rel)
         if os.path.isdir(target):
             os.rmdir(target)
         else:
@@ -190,7 +202,8 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict) -> tuple[d
 
 
 def serve_connection(conn: socket.socket, *, store: ShareStore, peer_id: str,
-                     node: dict, audit=None, timeout: float = 300.0) -> None:
+                     node: dict, audit=None, archive=None,
+                     timeout: float = 300.0) -> None:
     """在一条已升级的隧道连接上跑协议，直到对端关闭或超时。"""
     conn.settimeout(timeout)
     reader = conn.makefile("rb")
@@ -215,7 +228,7 @@ def serve_connection(conn: socket.socket, *, store: ShareStore, peer_id: str,
                 break
             req["_body"] = _read_exact(reader, size) if size else b""
             try:
-                reply, body = _dispatch(req, store, peer_id, node)
+                reply, body = _dispatch(req, store, peer_id, node, archive)
             except ShareError as exc:
                 reply, body = _err("E_TRAVERSAL", str(exc)), b""
             except FileshareError as exc:
@@ -241,6 +254,16 @@ def serve_connection(conn: socket.socket, *, store: ShareStore, peer_id: str,
             reader.close()
         except OSError:
             pass
+
+
+def _archive_safe(callback, share: dict, rel: str) -> None:
+    """覆盖/删除前通知共享级归档；归档失败不能影响协议主流程。"""
+    if callback is None:
+        return
+    try:
+        callback(share, str(rel))
+    except Exception:                              # noqa: BLE001 —— 归档尽力而为
+        pass
 
 
 def _send(conn: socket.socket, reply: dict, body: bytes = b"") -> bool:
@@ -330,6 +353,11 @@ class FileshareClient:
         reply, _ = self.request("manifest", share=share, path=path)
         rows = [e for e in (reply.get("entries") or []) if isinstance(e, dict)]
         return rows, bool(reply.get("truncated"))
+
+    def part(self, share: str, path: str) -> int:
+        """返回远端 ``.mozu-part`` 已写入的字节数，没有分片返回 0。"""
+        reply, _ = self.request("part", share=share, path=path)
+        return int(reply.get("offset") or 0)
 
     def stat(self, share: str, path: str) -> dict:
         reply, _ = self.request("stat", share=share, path=path)

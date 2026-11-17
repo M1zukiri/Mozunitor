@@ -270,6 +270,9 @@ FILESHARE_MOUNT_PATH = FILESHARE_DIR / "mount.json"
 FILESHARE_WEBDAV = None
 FILESHARE_SYNC_STORE = None
 FILESHARE_SYNC_ENGINE = None
+FILESHARE_SNAPSHOT_THREAD = None
+FILESHARE_SNAPSHOT_STOP: threading.Event | None = None
+FILESHARE_SNAPSHOT_TICK_S = 300.0
 FILESHARE_PEER_CACHE: dict[str, dict] = {}
 FILESHARE_LOCK = threading.RLock()
 FILESHARE_NO_MOUNT = os.environ.get("MOZU_FILESHARE_NO_MOUNT") == "1"
@@ -3772,8 +3775,74 @@ def _fileshare_restore_mount() -> None:
         FILESHARE_WEBDAV.set_readonly(bool(info.get("readonly")))
 
 
+def _fileshare_archive(share: dict, rel: str) -> None:
+    """协议层的破坏性操作前回调：把即将被删/被覆盖的文件复制进共享归档。"""
+    try:
+        days = int(share.get("archive_days") or 0)
+        if days <= 0:
+            return
+        root = str(share.get("path") or "")
+        parts = [p for p in str(rel or "").split("/") if p]
+        if not root or not parts or any(p in (".", "..") for p in parts):
+            return
+        target = os.path.normpath(os.path.join(root, *parts))
+        if not target.startswith(os.path.normpath(root) + os.sep):
+            return
+        if not os.path.isfile(target):
+            return
+        from mozunitor.fileshare import snapshot
+        snapshot.archive_copy(SECURITY.state_dir, str(share.get("id") or ""),
+                              Path(target), "/".join(parts))
+    except Exception as exc:                          # noqa: BLE001 —— 归档失败不能挡删除
+        print(f"[文件共享] 归档失败：{type(exc).__name__}: {exc}")
+
+
+def _fileshare_snapshot_round() -> None:
+    """按共享的快照频率/保留份数巡检；归档按保留天数清理。"""
+    from mozunitor.fileshare import snapshot
+    now = time.time()
+    for share in FILESHARE_STORE.list():
+        sid = str(share.get("id") or "")
+        if not sid or not share.get("enabled") or not os.path.isdir(str(share.get("path") or "")):
+            continue
+        try:
+            hours = int(share.get("snapshot_hours") or 0)
+            snapshots = snapshot.list_snapshots(SECURITY.state_dir, sid)
+            latest = float(snapshots[0]["at"]) if snapshots else 0.0
+            if hours > 0 and now - latest >= hours * 3600:
+                snapshot.create_snapshot(share, SECURITY.state_dir)
+            snapshot.prune_snapshots(SECURITY.state_dir, sid,
+                                     int(share.get("snapshot_keep") or 7))
+            snapshot.prune_archive(SECURITY.state_dir, sid,
+                                   int(share.get("archive_days") or 0))
+        except snapshot.SnapshotError as exc:
+            print(f"[文件共享] 快照巡检跳过「{share.get('name')}」：{exc}")
+        except Exception as exc:                      # noqa: BLE001
+            print(f"[文件共享] 快照巡检异常：{type(exc).__name__}: {exc}")
+
+
+def _fileshare_snapshot_loop() -> None:
+    assert FILESHARE_SNAPSHOT_STOP is not None
+    while not FILESHARE_SNAPSHOT_STOP.wait(FILESHARE_SNAPSHOT_TICK_S):
+        try:
+            _fileshare_snapshot_round()
+        except Exception as exc:                      # noqa: BLE001 —— 巡检不能死
+            print(f"[文件共享] 快照线程异常：{type(exc).__name__}: {exc}")
+
+
 def fileshare_start() -> None:
     global FILESHARE_WEBDAV, FILESHARE_SYNC_STORE, FILESHARE_SYNC_ENGINE
+    global FILESHARE_SNAPSHOT_THREAD, FILESHARE_SNAPSHOT_STOP
+    if FILESHARE_SNAPSHOT_THREAD is None:
+        try:
+            from mozunitor.fileshare import snapshot  # noqa: F401 —— 模块缺失时跳过快照
+            FILESHARE_SNAPSHOT_STOP = threading.Event()
+            thread = threading.Thread(target=_fileshare_snapshot_loop, daemon=True,
+                                      name="fileshare-snapshot")
+            thread.start()
+            FILESHARE_SNAPSHOT_THREAD = thread
+        except ImportError:
+            pass
     if FILESHARE_SYNC_ENGINE is None:
         try:
             FILESHARE_SYNC_STORE = fileshare_sync.SyncStore(FILESHARE_DIR / "sync.json")
@@ -3817,6 +3886,16 @@ def fileshare_start() -> None:
 
 def fileshare_stop() -> None:
     global FILESHARE_WEBDAV, FILESHARE_SYNC_ENGINE
+    global FILESHARE_SNAPSHOT_THREAD, FILESHARE_SNAPSHOT_STOP
+    if FILESHARE_SNAPSHOT_STOP is not None:
+        FILESHARE_SNAPSHOT_STOP.set()
+        FILESHARE_SNAPSHOT_STOP = None
+    if FILESHARE_SNAPSHOT_THREAD is not None:
+        try:
+            FILESHARE_SNAPSHOT_THREAD.join(timeout=3)
+        except RuntimeError:
+            pass
+        FILESHARE_SNAPSHOT_THREAD = None
     if FILESHARE_SYNC_ENGINE is not None:
         try:
             FILESHARE_SYNC_ENGINE.stop()
@@ -4849,6 +4928,7 @@ DEFAULT_LEVELS = {
     "/api/fileshare/unmount": "write",
     "/api/fileshare/limit": "write",
     "/api/fileshare/sync": "write",
+    "/api/fileshare/snapshot": "write",
 }
 LEVELS: dict = {**DEFAULT_LEVELS, **((ACCESS.get("levels") or {}))}
 LEVEL_RANK = {"": 0, "read": 1, "write": 2, "admin": 3}
@@ -5933,6 +6013,7 @@ class Handler(BaseHTTPRequestHandler):
             fileshare_protocol.serve_connection(
                 self.connection, store=FILESHARE_STORE, peer_id=peer_id,
                 node={"id": NODE_ID, "name": NODE_NAME},
+                archive=_fileshare_archive,
                 audit=lambda op, share, ok: SECURITY.audit.write(
                     "fileshare_op", peer=peer_id, op=op, share=share, ok=ok))
         finally:
@@ -6002,16 +6083,83 @@ class Handler(BaseHTTPRequestHandler):
         SECURITY.audit.write(f"fileshare_sync_{op}", ip=self._client_ip())
         self._send(200, {"ok": True, "tasks": _fileshare_sync_status()})
 
+    def _handle_fileshare_snapshot_get(self, query: dict) -> None:
+        from mozunitor.fileshare import snapshot
+        share_id = str((query.get("share") or [""])[0])
+        share = FILESHARE_STORE.get(share_id)
+        if share is None:
+            self._send(404, {"ok": False, "error": "没有这个共享"})
+            return
+        try:
+            rows = snapshot.list_snapshots(SECURITY.state_dir, share_id)
+        except snapshot.SnapshotError as exc:
+            self._send(400, {"ok": False, "error": str(exc)})
+            return
+        self._send(200, {"ok": True,
+                         "share": {"id": share["id"], "name": share["name"]},
+                         "snapshots": rows})
+
+    def _handle_fileshare_snapshot(self, payload: dict) -> None:
+        from mozunitor.fileshare import snapshot
+        share_id = str(payload.get("share") or "")
+        share = FILESHARE_STORE.get(share_id)
+        if share is None:
+            self._send(404, {"ok": False, "error": "没有这个共享"})
+            return
+        op = str(payload.get("op") or "")
+        try:
+            if op == "create":
+                row = snapshot.create_snapshot(share, SECURITY.state_dir)
+                SECURITY.audit.write("fileshare_snapshot_create", share=share_id,
+                                     ip=self._client_ip())
+                self._send(200, {"ok": True, "snapshot": row})
+                return
+            if op == "remove":
+                removed = snapshot.remove_snapshot(SECURITY.state_dir, share_id,
+                                                   str(payload.get("ts") or ""))
+                self._send(200 if removed else 404,
+                           {"ok": removed, "error": "" if removed else "没有这个快照"})
+                return
+            ts = str(payload.get("ts") or "")
+            plan = snapshot.plan_restore(share, SECURITY.state_dir, ts)
+            if op == "plan":
+                self._send(200, {"ok": True, "plan": plan})
+                return
+            if op == "restore":
+                raw_paths = payload.get("paths")
+                if not isinstance(raw_paths, list):
+                    self._send(400, {"ok": False, "error": "缺少恢复名单"})
+                    return
+                allowed = {str(f["path"]) for f in plan.get("files") or []
+                           if f.get("action") in ("restore", "overwrite")}
+                wanted = [str(p) for p in raw_paths if str(p) in allowed]
+                if not wanted:
+                    self._send(400, {"ok": False, "error": "恢复名单为空或与快照不匹配"})
+                    return
+                result = snapshot.apply_restore(
+                    share, SECURITY.state_dir, ts, wanted,
+                    archive_days=int(share.get("archive_days") or 0))
+                SECURITY.audit.write("fileshare_snapshot_restore", share=share_id,
+                                     files=len(wanted), ip=self._client_ip())
+                self._send(200, {"ok": True, "result": result})
+                return
+            self._send(400, {"ok": False, "error": "未知操作"})
+        except snapshot.SnapshotError as exc:
+            self._send(400, {"ok": False, "error": str(exc)})
+
     def _handle_fileshare_share(self, payload: dict) -> None:
         op = str(payload.get("op") or "")
         try:
             if op == "add":
+                extras = {k: payload[k] for k in ("archive_days", "snapshot_hours",
+                                                  "snapshot_keep") if k in payload}
                 FILESHARE_STORE.add(str(payload.get("name") or ""),
                                     str(payload.get("path") or ""),
-                                    str(payload.get("access") or "read"))
+                                    str(payload.get("access") or "read"), **extras)
             elif op == "update":
-                fields = {k: payload[k] for k in ("name", "path", "access", "enabled")
-                          if k in payload}
+                fields = {k: payload[k] for k in ("name", "path", "access", "enabled",
+                                                  "archive_days", "snapshot_hours",
+                                                  "snapshot_keep") if k in payload}
                 FILESHARE_STORE.update(str(payload.get("id") or ""), **fields)
             elif op == "remove":
                 if not FILESHARE_STORE.remove(str(payload.get("id") or "")):
@@ -6250,6 +6398,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_fileshare_limit_get()
         elif path == "/api/fileshare/sync":
             self._handle_fileshare_sync_get()
+        elif path == "/api/fileshare/snapshot":
+            self._handle_fileshare_snapshot_get(query)
         else:
             self._send(404, {"error": "not found"})
 
@@ -6350,6 +6500,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/fileshare/sync":
             self._handle_fileshare_sync(payload)
+            return
+        if path == "/api/fileshare/snapshot":
+            self._handle_fileshare_snapshot(payload)
             return
 
         if path in ("/api/restart", "/api/stop"):

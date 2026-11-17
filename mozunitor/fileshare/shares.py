@@ -97,8 +97,22 @@ class ShareStore:
         access = str(row.get("access") or "read")
         if access not in ACCESS:
             raise ShareError("权限只能是 read 或 write")
+        try:
+            archive_days = int(row.get("archive_days", 30))
+            snapshot_hours = int(row.get("snapshot_hours", 24))
+            snapshot_keep = int(row.get("snapshot_keep", 7))
+        except (TypeError, ValueError):
+            raise ShareError("归档天数与快照设置必须是整数")
+        if not (0 <= archive_days <= 3650):
+            raise ShareError("归档保留天数需在 0-3650 之间")
+        if not (0 <= snapshot_hours <= 720):
+            raise ShareError("快照频率需在 0-720 小时之间")
+        if not (1 <= snapshot_keep <= 100):
+            raise ShareError("快照保留份数需在 1-100 之间")
         return {"id": sid, "name": name, "path": os.path.normpath(path),
                 "access": access, "enabled": bool(row.get("enabled", True)),
+                "archive_days": archive_days, "snapshot_hours": snapshot_hours,
+                "snapshot_keep": snapshot_keep,
                 "created_at": int(row.get("created_at") or time.time())}
 
     def _check_root(self, path: str) -> None:
@@ -152,10 +166,15 @@ class ShareStore:
             return any(s["enabled"] and os.path.isdir(s["path"]) for s in self._shares)
 
     # ---------------------------------------------------------------- 变更
-    def add(self, name: str, path: str, access: str = "read") -> dict:
+    def add(self, name: str, path: str, access: str = "read",
+            archive_days: int = 30, snapshot_hours: int = 24,
+            snapshot_keep: int = 7) -> dict:
         with self._lock:
             row = self._clean({"id": secrets.token_hex(3), "name": name,
-                               "path": path, "access": access}, check_path=True)
+                               "path": path, "access": access,
+                               "archive_days": archive_days,
+                               "snapshot_hours": snapshot_hours,
+                               "snapshot_keep": snapshot_keep}, check_path=True)
             self._check_overlap(_norm(row["path"]))
             self._shares.append(row)
             self._save()
@@ -167,7 +186,8 @@ class ShareStore:
                 if old["id"] != sid:
                     continue
                 merged = dict(old)
-                for key in ("name", "path", "access", "enabled"):
+                for key in ("name", "path", "access", "enabled",
+                            "archive_days", "snapshot_hours", "snapshot_keep"):
                     if key in fields:
                         merged[key] = fields[key]
                 row = self._clean(merged, check_path="path" in fields)
