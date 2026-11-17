@@ -38,6 +38,12 @@ def check(name: str, cond: bool, detail: str = "") -> bool:
     return bool(cond)
 
 
+def fail_group(names, reason: str) -> None:
+    """一组断言因前置条件不满足而无法执行时，逐条报 FAIL 并写清原因（不抛栈）。"""
+    for name in names:
+        check(name, False, reason)
+
+
 def build_config(path: Path) -> None:
     """最小配置：一个旧式服务占住面板，mesh 关闭，不影响文件共享窗口。"""
     svc = {"id": "panel", "name": "本机面板", "group": "local", "tier": "core",
@@ -221,9 +227,14 @@ def main() -> int:
                     check("窗口：盘符默认 Z",
                           (page.input_value("#fs-letter") or "").upper() == "Z")
                     check("空状态：还没有共享目录", "还没有共享目录" in body, body[:120])
+                    check("同步：区块与空状态",
+                          "同步任务" in body and "还没有同步任务" in body,
+                          body[-160:])
                 else:
                     check("窗口：后端未就绪时给出明确原因",
                           "不可用" in body and "fileshare" in body, body[:120])
+                    check("同步：区块存在（后端未就绪时降级）",
+                          "同步任务" in body, body[-120:])
 
                 # ---- 添加共享（文本路径回退；仅后端就绪时验证落库与卡片）
                 page.click("#fs-add-toggle")
@@ -301,6 +312,73 @@ def main() -> int:
                     page.fill("#fs-name", "")
                     page.click("#fs-cancel")
 
+                # ---- 同步任务：路由就绪 + 直接 fetch 建一条（隔离实例没有对端，后端允许先建）
+                sync_ready = False
+                sync_task_created = False
+                try:
+                    sync_probe = page.evaluate(
+                        "async () => (await fetch('/api/fileshare/sync')).status")
+                except Exception as exc:              # noqa: BLE001
+                    sync_probe = f"error: {exc}"
+                sync_ready = sync_probe in (200, 405)
+                check("后端路由 /api/fileshare/sync 就绪", sync_ready,
+                      f"HTTP {sync_probe}" + ("" if sync_ready else "（期望 200/405 = 路由已登记）"))
+                sync_checks = ["同步：POST add 返回 200", "同步：任务行出现", "同步：模式徽标",
+                               "同步：状态显示空闲或错误", "同步：本地目录 title 全路径",
+                               "同步：显示对端·共享", "同步：1280×720 无横向溢出",
+                               "同步：1280×720 窗口不越界"]
+                if backend_ready and sync_ready:
+                    payload = {
+                        "op": "add", "name": "UI 同步", "local_path": str(share_dir),
+                        "peer_id": "ui-peer", "peer_name": "UI-Peer",
+                        "share_id": "ui-share", "share_name": "文档", "mode": "both",
+                    }
+                    created = page.evaluate(
+                        """async (payload) => {
+                            const s = window.__mozunitor.sessionInfo() || {};
+                            const r = await fetch('/api/fileshare/sync', {
+                                method: 'POST',
+                                headers: {'Content-Type': 'application/json',
+                                          'X-Mozunitor-CSRF': s.csrf || ''},
+                                body: JSON.stringify(payload)});
+                            return {status: r.status, body: (await r.text()).slice(0, 300)};
+                        }""", payload)
+                    ok_create = created.get("status") == 200
+                    check("同步：POST add 返回 200", ok_create, str(created)[:300])
+                    if ok_create:
+                        try:
+                            page.wait_for_selector(".fs-task", timeout=15000)
+                            sync_task_created = True
+                        except Exception:             # noqa: BLE001
+                            pass
+                    if sync_task_created:
+                        sync_text = page.inner_text("#fs-sync-list")
+                        check("同步：任务行出现", "UI 同步" in sync_text, sync_text[:120])
+                        check("同步：模式徽标", "双向" in sync_text)
+                        check("同步：状态显示空闲或错误",
+                              "空闲" in sync_text or "错误" in sync_text)
+                        sync_title = page.get_attribute(".fs-task .fs-path", "title")
+                        check("同步：本地目录 title 全路径",
+                              bool(sync_title and Path(sync_title) == share_dir),
+                              str(sync_title))
+                        check("同步：显示对端·共享",
+                              "UI-Peer" in sync_text and "文档" in sync_text)
+                        page.screenshot(path=str(tmp / "fileshare-sync.png"))
+                        page.set_viewport_size({"width": 1280, "height": 720})
+                        page.wait_for_timeout(300)
+                        check("同步：1280×720 无横向溢出", no_overflow(page))
+                        check("同步：1280×720 窗口不越界",
+                              modal_fits(page, "#fileshare .modal-box"))
+                        page.screenshot(path=str(tmp / "fileshare-sync-1280.png"))
+                        page.set_viewport_size({"width": 1440, "height": 900})
+                        page.wait_for_timeout(300)
+                    else:
+                        fail_group(sync_checks[1:],
+                                   "创建后 15s 内列表没有出现任务行（可看 fileshare-sync.png）")
+                else:
+                    fail_group(sync_checks,
+                               f"前置未就绪：state={backend_ready} sync路由={sync_ready}")
+
                 # ---- 布局：两种分辨率无横向溢出，窗口不越界
                 for width, height, shot in ((1440, 900, "fileshare-1440.png"),
                                             (1280, 720, "fileshare-1280.png")):
@@ -351,8 +429,55 @@ def main() -> int:
                     " return b ? b.disabled : false; }")
                 check("只读：添加共享按钮禁用", bool(add_disabled))
                 check("只读：保存按钮禁用", bool(save_disabled))
+                if sync_task_created:
+                    try:
+                        page_ro.wait_for_selector(".fs-task", timeout=15000)
+                        ro_task = True
+                    except Exception:                 # noqa: BLE001
+                        ro_task = False
+                    check("只读：同步任务行可见", ro_task)
+                    if ro_task:
+                        flags = page_ro.evaluate(
+                            """() => {
+                                const btns = [...document.querySelectorAll(
+                                    '[data-fs-sync-run], [data-fs-sync-toggle], [data-fs-sync-remove]')];
+                                return {n: btns.length,
+                                        disabled: btns.length > 0 && btns.every((b) => b.disabled)};
+                            }""")
+                        check("只读：同步操作按钮禁用",
+                              bool(flags.get("disabled")), f"buttons={flags.get('n')}")
+                        check("只读：同步提示含同步", "同步" in ro_body)
+                else:
+                    fail_group(["只读：同步任务行可见", "只读：同步操作按钮禁用"],
+                               "没有可验证的同步任务（同步路由或文件共享后端未就绪）")
                 page_ro.screenshot(path=str(tmp / "fileshare-readonly.png"))
                 ctx_ro.close()
+
+                # ---- 同步任务删除：回到控制会话，确认层若出现要点确认
+                if sync_task_created:
+                    ctx_del = browser.new_context(viewport={"width": 1440, "height": 900})
+                    page_del = ctx_del.new_page()
+                    page_del.goto(base)
+                    login_control(page_del)
+                    open_window(page_del)
+                    try:
+                        page_del.wait_for_selector(".fs-task", timeout=15000)
+                        page_del.click("[data-fs-sync-remove]")
+                        try:
+                            page_del.wait_for_selector("#confirm:not([hidden])", timeout=3000)
+                            page_del.click("#confirm-yes")
+                        except Exception:             # noqa: BLE001 —— 无确认层则直接删除
+                            pass
+                        page_del.wait_for_selector(".fs-task", state="detached", timeout=15000)
+                        check("同步：删除后任务行消失",
+                              "UI 同步" not in page_del.inner_text("#fs-sync-list"))
+                    except Exception as exc:          # noqa: BLE001
+                        check("同步：删除后任务行消失", False,
+                              f"{type(exc).__name__}: {exc}")
+                    page_del.screenshot(path=str(tmp / "fileshare-sync-deleted.png"))
+                    ctx_del.close()
+                else:
+                    check("同步：删除后任务行消失", False, "没有同步任务可删除")
             finally:
                 browser.close()
     except Exception as exc:                          # noqa: BLE001 —— 验收脚本不抛栈

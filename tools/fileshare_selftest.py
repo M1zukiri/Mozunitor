@@ -345,6 +345,62 @@ def main() -> int:
         code, _, _ = dav(b, "GET", doc_href + "..%2F..%2Fsecret.txt")
         check("WebDAV：路径穿越被拒", code in (400, 404), str(code))
 
+        # ---- 阶段二：双实例真实同步（B 的本地目录 ↔ A 的「文档」共享）
+        code, apayload = a.req("GET", "/api/fileshare/state", headers=a.admin())
+        share_id = next((s["id"] for s in (apayload.get("shares") or [])
+                         if s.get("name") == "文档"), "")
+        sync_local = Path(tempfile.mkdtemp(prefix="mozu-sync-local-"))
+        code, payload = b.req("POST", "/api/fileshare/sync",
+                              body={"op": "add", "name": "同步文档",
+                                    "local_path": str(sync_local),
+                                    "peer_id": "node-a", "share_id": share_id,
+                                    "peer_name": "node-a", "share_name": "文档",
+                                    "mode": "both"}, headers=b.admin())
+        tasks = payload.get("tasks") or []
+        task_id = str(tasks[0].get("id") or "") if tasks else ""
+        check("同步：创建任务", code == 200 and bool(task_id), str(payload)[:160])
+        check("同步：任务出现在 state",
+              any(t.get("id") == task_id
+                  for t in (b.req("GET", "/api/fileshare/state", headers=b.admin())[1]
+                            .get("sync", {}).get("tasks") or [])), task_id)
+
+        (sync_local / "local-sync.txt").write_bytes(b"from local\n")
+        got = wait_for(lambda: (share_root / "local-sync.txt").exists()
+                       and (share_root / "local-sync.txt").read_bytes() == b"from local\n",
+                       40)
+        check("同步：本地新建上传到对端", bool(got))
+
+        (share_root / "remote-sync.txt").write_bytes(b"from remote\n")
+        got = wait_for(lambda: (sync_local / "remote-sync.txt").exists()
+                       and (sync_local / "remote-sync.txt").read_bytes() == b"from remote\n",
+                       40)
+        check("同步：远端新建拉回本地", bool(got))
+
+        (sync_local / "local-sync.txt").unlink()
+        got = wait_for(lambda: not (share_root / "local-sync.txt").exists(), 40)
+        check("同步：本地删除传播到对端", bool(got))
+
+        (sync_local / "conflict.txt").write_bytes(b"base\n")
+        got = wait_for(lambda: (share_root / "conflict.txt").exists(), 40)
+        check("同步：冲突用例基线就绪", bool(got))
+        (sync_local / "conflict.txt").write_bytes(b"local-v2\n")
+        (share_root / "conflict.txt").write_bytes(b"remote-v2\n")
+
+        def _conflict_copy():
+            local = [p.name for p in sync_local.glob("conflict.conflict-*")]
+            remote = [p.name for p in share_root.glob("conflict.conflict-*")]
+            return local + remote
+
+        got = wait_for(_conflict_copy, 60)
+        check("同步：双侧修改产生冲突副本", bool(got), str(got)[:120])
+
+        code, payload = b.req("POST", "/api/fileshare/sync",
+                              body={"op": "remove", "id": task_id},
+                              headers=b.admin())
+        check("同步：删除任务", code == 200
+              and all(t.get("id") != task_id for t in (payload.get("tasks") or [])),
+              str(payload)[:120])
+
         # A 重启后自动恢复
         a.stop()
         time.sleep(1.0)
