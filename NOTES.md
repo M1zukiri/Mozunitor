@@ -392,3 +392,23 @@
   增加真实双实例同步（上传、拉取、删除传播、冲突副本、删除任务）全 PASS；全量回归
   security 188、http 69、mesh 22、mesh_discovery 16、service_interface 17、ui_mesh 17、ui_fileshare 47。
 - 下一步：exe 打包与两台真机部署、版本号待用户确认；真实 UAC 点击仍需在默认 50 MB 的机器上验证一次。
+
+## 2026-11-18 · 文件共享打磨：共享级快照/归档 + 断点续传与异常交互
+
+- 需求补充：共享目录创建时配置归档保留与快照策略、快捷恢复快照；断点续传与对端离线等异常交互要
+  按常态设计。用户定稿：配置放共享目录；默认快照 24 小时/保留 7 份；安全恢复（只补缺失/覆盖不同，
+  不删快照后新增）并在恢复前列完整名单；续传落盘跨重启；离线自动退避并显示「等待对端」。
+- 后端：`shares.py` 增加 `archive_days/snapshot_hours/snapshot_keep`；新增 `fileshare/snapshot.py`
+  （快照硬链接去重、安全恢复 plan/apply、归档 copy/list/prune、磁盘保护）；协议加 `part` 与破坏性
+  操作前的归档回调；`sync.py` 加 `.state/fileshare/xfer/<task>.json` 续传、5/30/120/600 s 退避、
+  `state/waiting_reason/next_try/attempts/resume`；`monitor_server.py` 加 `300 s` 快照/清理巡检、
+  `/api/fileshare/snapshot`（create/remove/plan/restore）与归档回调接线。
+- 前端：共享表单增加归档天数/快照频率/保留份数（可编辑）、卡片徽标、「快照」面板、恢复确认层
+  （完整名单 + extra 提示）；同步任务按 waiting/retrying/transferring/paused/error 渲染，waiting 带
+  倒计时；只读禁用。
+- 测试：`fileshare_snapshot_selftest` 56 PASS；`fileshare_sync_selftest` 71 PASS（含中断续传、校验
+  不一致重传、5 次失败转 error、离线 waiting）；`fileshare_selftest` 增加双实例快照恢复与「删除前
+  进共享归档」实测；`ui_fileshare_check` 67 PASS；全量回归 security/http/mesh/mesh_discovery/
+  service_interface/ui_mesh 全部 PASS。
+- 遗留：硬链接去重对「就地修改同一 inode」的快照不严格；快照列举按需遍历，十万级文件共享巡检有
+  秒级 stat 开销；退避档位只在内存计数（next_try 持久化），冲突副本改名不续传。

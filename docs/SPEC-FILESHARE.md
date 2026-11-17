@@ -48,6 +48,7 @@
 | `delete` | `share, path` | `{ok}` |
 | `hash` | `share, path` | `{ok, sha256, size}`（阶段二） |
 | `manifest` | `share, path, limit` | `{ok, entries:[{path,dir,size,mtime_ns}], truncated}`；递归清单，默认 2 万条 |
+| `part` | `share, path` | `{ok, offset}`；`<path>.mozu-part` 已有字节数，用于断点续传 |
 
 错误统一为 `{ok:false, code, error}`：`E_AUTH`、`E_NOSHARE`、`E_NOTFOUND`、`E_TRAVERSAL`、
 `E_READONLY`、`E_IO`、`E_LIMIT`。
@@ -127,23 +128,32 @@
 | 路由 | 方法 | 作用 |
 | --- | --- | --- |
 | `/api/fileshare/state` | GET | 本机共享（含绝对路径，仅本机 UI 可见）、挂载状态、peer 在线与远端共享列表 |
-| `/api/fileshare/share` | POST | `add` / `update` / `remove`，参数 id/name/path/access/enabled |
+| `/api/fileshare/share` | POST | `add` / `update` / `remove`，参数 id/name/path/access/enabled/archive_days/snapshot_hours/snapshot_keep |
 | `/api/fileshare/mount` | POST | `letter`，创建盘符映射 |
 | `/api/fileshare/unmount` | POST | 删除盘符映射 |
 | `/api/fileshare/limit` | GET / POST | 读取单文件上限；POST 经 UAC 提权写入并重启 WebClient，随后重挂盘符 |
 | `/api/fileshare/sync` | GET / POST | 读取同步任务与进度；POST 做 `add/update/remove/run`（`run` 异步触发） |
+| `/api/fileshare/snapshot` | GET / POST | GET 列快照；POST `create/remove/plan/restore`（restore 需带确认后的 paths） |
 
 `/api/fileshare/state` 的响应：
 
 ```jsonc
 {
   "shares": [{"id": "f3a1c2", "name": "文档", "path": "D:\\Docs",
-              "access": "write", "enabled": true, "error": ""}],
+              "access": "write", "enabled": true,
+              "archive_days": 30, "snapshot_hours": 24, "snapshot_keep": 7,
+              "error": ""}],
   "peers": [{"id": "m1kbox-pc", "name": "M1K", "online": true,
              "last_ok_at": 1730000000, "fileshare": true,
              "shares": [{"id": "f3a1c2", "name": "文档", "access": "write"}]}],
   "mount": {"letter": "Z", "mounted": true, "port": 38101, "error": ""},
-  "limit": {"limit": 50000000, "default": 50000000, "unlocked": false, "admin": false}
+  "limit": {"limit": 50000000, "default": 50000000, "unlocked": false, "admin": false},
+  "sync": {"tasks": [{"id": "a1b2c3", "name": "文档同步", "local_path": "D:\\Docs",
+             "peer_id": "node-a", "share_id": "f3a1c2", "mode": "both",
+             "state": "waiting", "waiting_reason": "对端离线", "next_try": 1730000000,
+             "resume": 0, "attempts": 0, "error": "",
+             "progress": {"running": false, "phase": "", "done": 0, "total": 0,
+                          "bytes": 0, "speed_bps": 0}}]}
 }
 ```
 
@@ -194,6 +204,32 @@
 - 进度：阶段（scan/pull/push/delete）、done/total、累计字节、粗略速率，随 `/api/fileshare/state`
   的 `sync.tasks[].progress` 上报；`/api/fileshare/sync` 另有 GET 与 `add/update/remove/run`。
 
+### 7.1 断点续传与异常交互
+
+- 上传：服务端保留 `<文件>.mozu-part`，协议 `part` 返回已收字节；续传状态落
+  `.state/fileshare/xfer/<任务>.json`（方向、offset、size、mtime_ns、sha256、attempts、at），
+  进程重启后按记录与实际分片续传；本地 size+sha256 或远端 size+mtime 对不上就截断从头，不拼接错内容。
+- 下载：本地 `.mozu-part` 续传，完成后原子替换并按远端 mtime 落盘。
+- 任务状态机：`idle / scanning / transferring / waiting / retrying / paused / error`。
+- 对端离线、`client_factory` 连接失败、`E_CONN` 都归为 `waiting`：不写 error，退避 5/30/120/600 s
+  （任务级 `next_try`），上线自动继续；`run_now` 绕过退避。
+- 单文件失败 → `retrying`（`attempts` 累加，最多 5 次后 `error`，但保留进度与分片，下一轮仍会入队）。
+- 本地文件被占用等单文件错误只跳过该文件，任务末尾汇总提示，不中断其它文件。
+
+### 7.2 共享级快照与归档
+
+- 共享目录创建/编辑时配置：`archive_days`（归档保留天数，0=不归档）、`snapshot_hours`
+  （快照频率，0=关闭）、`snapshot_keep`（保留份数）。默认 30 天 / 24 小时 / 7 份。
+- 快照落 `.state/fileshare/snapshots/<共享>/<YYYYMMDD-HHMMSS>/`；与上一份快照同路径且
+  size+mtime 相同的文件用硬链接，其余复制；跳过符号链接/重解析点与 `*.mozu-part`；
+  剩余空间 < 2 GB 或 < 5% 时跳过快照并提示。
+- 归档落 `.state/fileshare/archive/<共享>/<YYYY-MM-DD>/<相对路径>`；协议层在删除、覆盖写、
+  MOVE 覆盖已有目标前回调归档；按 `archive_days` 清理（0=不保留归档）。
+- 安全恢复：`plan` 返回完整名单（restore=目标缺失，overwrite=内容不同，skip=相同）与 `extra`
+  （快照之后新增、不会被删除）；`restore` 只接受确认后的 paths，覆盖前先归档当前内容。
+- 调度：后台每 300 s 巡检每个共享，按 `snapshot_hours` 决定是否建快照，并按 `snapshot_keep`、
+  `archive_days` 清理。快照统计（文件数/字节）在列举时遍历快照树，不写 sidecar。
+
 ## 8. 兼容
 
 - 1.2.x 节点收到 `fileshare` 隧道请求返回 404：表现为「该设备无文件共享」，不影响既有服务隧道。
@@ -212,6 +248,12 @@
 - 端点是匿名回环：依赖随机令牌与「同用户」信任边界，不做跨用户隔离。
 - 盘符只在交互会话可见；服务会话/非交互计划任务下不可见。
 - 仅同一账号（同口令）节点可访问文件；不同用户名节点看不到文件共享。
+- 快照用硬链接去重：若共享里的文件被就地修改（不换 inode），旧快照会跟着变；同步引擎与多数
+  编辑器走「临时文件 + 替换」，不受影响。需要严格时间点时不要依赖硬链接去重。
+- 快照列举按需遍历快照树统计文件数/字节，十万级文件 × 多份快照的共享在巡检时会有秒级 stat 开销。
+- 退避计数只在内存里（`next_try` 持久化）；进程重启后从 5 s 档重新开始。冲突副本的改名/复制
+  仍从头传输，不续传。
+- `manifest` 单次上限 2 万条，超出部分（`truncated`）暂不同步。
 
 ## 10. 验收
 
@@ -234,6 +276,9 @@
 | `FileSizeLimitInBytes` 默认 50,000,000 | 超限读取报 `The file size exceeds the limit allowed and cannot be saved`；服务端省略长度不能绕过 |
 | 改为 4 GiB−1 并重启 WebClient | 60 MB 读 1.36 s（约 46 MB/s）、写 1.55 s（约 40 MB/s） |
 | 设置页「解锁上限」 | 子进程参数解析、状态文件回写、非管理员拒绝、状态路径白名单已单测；UAC 确认后调用同一 `apply_limit()`（写入与重启已由管理员脚本实测） |
-| 阶段二同步（双实例真实隧道） | 本地上传、远端拉取、本地删除传播、双侧修改生成 `conflict.conflict-<节点名>-<时间>.txt`、删除任务均通过；引擎单测 35 项（冲突/归档/只拉取/离线恢复）与 UI 47 项通过 |
+| 阶段二同步（双实例真实隧道） | 本地上传、远端拉取、本地删除传播、双侧修改生成 `conflict.conflict-<节点名>-<时间>.txt`、删除任务均通过；引擎单测 71 项（冲突/归档/只拉取/离线/续传）与 UI 67 项通过 |
+| 共享级快照/恢复（双实例真实隧道） | 创建快照 → 改文件 → plan（overwrite 1 / skip 1 / extra 1）→ 安全恢复旧内容、新增文件保留；覆盖前写入共享归档（archived=1） |
+| 断点续传 | 故障注入：上传/下载中断后按实际分片偏移续传且内容一致；校验不一致从头重传；连续 5 次失败转 error，恢复后回 idle |
+| 离线状态机 | 对端停止后任务 `waiting`、error 为空、`next_try` 递增；重启或 `run_now` 后自动追平 |
 | 双实例真实盘符 | 挂载某设备后 `Z:\` 列出设备目录，读文件、写文件（写入落到提供方共享目录）、进入子目录均正常；卸载后盘符消失 |
 | 盘符只在交互会话 | `net use` 创建的映射属于当前用户会话；非交互计划任务下不可见（部署需注意） |
