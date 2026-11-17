@@ -305,7 +305,8 @@ class SecurityState:
                               scope=auth.scope, via=auth.via)
 
         return AuthResult(scope=auth.scope, session=auth.session, route=route,
-                          via=auth.via)
+                          via=auth.via, device_id=auth.device_id,
+                          node_id=auth.node_id)
 
     # ---------------------------------------------------------------- 登录/初始化
     def _rate_key(self, client_ip: str) -> str:

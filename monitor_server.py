@@ -37,6 +37,10 @@ from mozunitor.net.listeners import stop as stop_network_server
 from mozunitor.mesh import client as mesh_client
 from mozunitor.mesh import tunnel as mesh_tunnel
 from mozunitor.mesh.discovery import Discovery, DiscoveryOptions
+from mozunitor.fileshare import mount as fileshare_mount
+from mozunitor.fileshare import protocol as fileshare_protocol
+from mozunitor.fileshare import webdav as fileshare_webdav
+from mozunitor.fileshare.shares import ShareError, ShareStore
 from mozunitor.security import mesh as meshsec
 from mozunitor.security import nodes as peer_nodes
 from mozunitor.security.state import AuthError as SecurityAuthError
@@ -254,6 +258,18 @@ SECURITY = SecurityState(
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
 SERVER_VERSION = "Mozunitor/1.2.0"
+
+# 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
+FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
+FILESHARE_STORE = ShareStore(FILESHARE_DIR / "shares.json",
+                             forbidden=(str(SECURITY.state_dir), str(ROOT)))
+FILESHARE_HTTP_PATH = FILESHARE_DIR / "webdav.json"
+FILESHARE_MOUNT_PATH = FILESHARE_DIR / "mount.json"
+FILESHARE_WEBDAV = None
+FILESHARE_PEER_CACHE: dict[str, dict] = {}
+FILESHARE_LOCK = threading.RLock()
+FILESHARE_NO_MOUNT = os.environ.get("MOZU_FILESHARE_NO_MOUNT") == "1"
+FILESHARE_CACHE_TTL = 5.0
 
 
 # 远端 Ollama 的模型状态：直接走 HTTP，不经 SSH。expires_at 是绝对时间戳、倒计时由前端算，
@@ -3547,6 +3563,240 @@ def mesh_restart() -> None:
     mesh_start()
 
 
+# ---------------------------------------------------------------- 1.3 文件共享
+def _fileshare_load_http() -> dict:
+    try:
+        raw = json.loads(FILESHARE_HTTP_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _fileshare_save_http(token: str, port: int) -> None:
+    try:
+        FILESHARE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = FILESHARE_HTTP_PATH.with_name(FILESHARE_HTTP_PATH.name + ".tmp")
+        tmp.write_text(json.dumps({"token": token, "port": int(port)},
+                                  ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, FILESHARE_HTTP_PATH)
+    except OSError:
+        pass
+
+
+def _fileshare_token() -> str:
+    return str(_fileshare_load_http().get("token") or "")
+
+
+def _fileshare_webdav_peers() -> list[dict]:
+    """给 WebDAV 代理的设备清单；不在这里发网络请求。"""
+    rows = []
+    for rec in SECURITY.mesh_peers.list():
+        st = MESH_PEER_STATE.get(rec.id) or {}
+        rows.append({"id": rec.id, "name": rec.name, "online": bool(st.get("online")),
+                     "fileshare": True})
+    return rows
+
+
+def _fileshare_client(peer: dict) -> fileshare_protocol.FileshareClient:
+    pid = str(peer.get("id") or "")
+    rec = SECURITY.mesh_peers.get(pid)
+    if rec is None:
+        raise fileshare_protocol.FileshareError("E_CONN", "节点不存在")
+    try:
+        info = _mesh_auth({"id": rec.id, "name": rec.name, "url": rec.url,
+                           "fingerprint": rec.fingerprint, "source": rec.source})
+    except (OSError, RuntimeError) as exc:
+        raise fileshare_protocol.FileshareError("E_CONN", f"无法认证节点：{exc}") from exc
+    if str(info.get("scope") or "") != "write":
+        raise fileshare_protocol.FileshareError("E_AUTH", "需要控制级凭据才能访问文件")
+
+    def _opener(_peer: dict):
+        return mesh_client.open_tunnel(rec.url, info["token"], "fileshare",
+                                       expected_fp=str(info.get("fp") or ""))[0]
+
+    return fileshare_protocol.FileshareClient(peer, _opener)
+
+
+def _fileshare_probe_peer(rec) -> dict:
+    """拉一次远端共享清单并缓存；老节点（隧道 404）标记为不支持。"""
+    result = {"at": time.time(), "fileshare": True, "shares": []}
+    try:
+        client = _fileshare_client({"id": rec.id, "name": rec.name})
+        try:
+            hello = client.hello()
+            result["fileshare"] = bool(hello.get("fileshare"))
+            if result["fileshare"]:
+                result["shares"] = client.shares()
+        finally:
+            client.close()
+    except mesh_client.MeshError as exc:
+        result["fileshare"] = exc.status != 404
+    except fileshare_protocol.FileshareError as exc:
+        result["fileshare"] = exc.code != "E_CONN"
+        with FILESHARE_LOCK:
+            return dict(FILESHARE_PEER_CACHE.get(rec.id) or result)
+    except Exception:                                 # noqa: BLE001 —— 探测失败不该 500
+        with FILESHARE_LOCK:
+            return dict(FILESHARE_PEER_CACHE.get(rec.id) or result)
+    with FILESHARE_LOCK:
+        FILESHARE_PEER_CACHE[rec.id] = result
+    return result
+
+
+def _fileshare_peer_rows() -> list[dict]:
+    now = time.time()
+    rows = []
+    for rec in SECURITY.mesh_peers.list():
+        st = MESH_PEER_STATE.get(rec.id) or {}
+        online = bool(st.get("online"))
+        with FILESHARE_LOCK:
+            cache = dict(FILESHARE_PEER_CACHE.get(rec.id) or {})
+        if online and now - float(cache.get("at") or 0) >= FILESHARE_CACHE_TTL:
+            cache = _fileshare_probe_peer(rec)
+        rows.append({"id": rec.id, "name": rec.name, "online": online,
+                     "last_ok_at": float(st.get("at") or 0),
+                     "fileshare": bool(cache.get("fileshare", True)),
+                     "shares": [s for s in (cache.get("shares") or [])
+                                if isinstance(s, dict)]})
+    return rows
+
+
+def _fileshare_shares_view() -> list[dict]:
+    rows = []
+    for share in FILESHARE_STORE.list():
+        row = dict(share)
+        row["error"] = "" if os.path.isdir(share["path"]) else "目录不存在"
+        rows.append(row)
+    return rows
+
+
+def _fileshare_mount_view() -> dict:
+    info = fileshare_mount.load_mount(FILESHARE_MOUNT_PATH)
+    port = int(FILESHARE_WEBDAV.port) if FILESHARE_WEBDAV is not None else 0
+    if not info:
+        return {"letter": "", "mounted": False, "port": port, "error": ""}
+    letter = str(info.get("letter") or "").upper()
+    url = fileshare_mount.mapping_url(letter, info.get("port") or 0, info.get("token") or "")
+    try:
+        remote = fileshare_mount.list_mappings().get(letter, "")
+    except OSError:
+        remote = ""
+    current_port = int(FILESHARE_WEBDAV.port) if FILESHARE_WEBDAV is not None else 0
+    # Windows 在 net use 列表里会省掉 DavWWWRoot 段（只留 @port\r\token）。
+    prefixes = (f"\\\\127.0.0.1@{current_port}\\DavWWWRoot\\r\\",
+                f"\\\\127.0.0.1@{current_port}\\r\\")
+    mounted = remote == url or (
+        bool(current_port) and any(remote.startswith(p) for p in prefixes))
+    return {"letter": letter, "mounted": mounted, "port": port, "error": ""}
+
+
+def _fileshare_apply_mount(letter: str) -> tuple[bool, str]:
+    if FILESHARE_NO_MOUNT:
+        return False, "测试环境禁用了盘符操作"
+    if FILESHARE_WEBDAV is None:
+        return False, "WebDAV 代理未启动"
+    old = fileshare_mount.load_mount(FILESHARE_MOUNT_PATH)
+    if old and str(old.get("letter") or "").upper() != letter:
+        fileshare_mount.unmap_drive(str(old.get("letter") or ""))
+        fileshare_mount.clear_mount(FILESHARE_MOUNT_PATH)
+    ok, err = fileshare_mount.map_drive(letter, FILESHARE_WEBDAV.port,
+                                        _fileshare_token())
+    if ok:
+        fileshare_mount.save_mount(FILESHARE_MOUNT_PATH,
+                                   {"letter": letter, "port": int(FILESHARE_WEBDAV.port),
+                                    "token": _fileshare_token(), "readonly": False,
+                                    "at": time.time()})
+        FILESHARE_WEBDAV.set_readonly(False)
+    return ok, err
+
+
+def _fileshare_clear_mount() -> tuple[bool, str]:
+    info = fileshare_mount.load_mount(FILESHARE_MOUNT_PATH)
+    if not info:
+        return True, ""
+    ok, err = fileshare_mount.unmap_drive(str(info.get("letter") or ""))
+    if ok:
+        fileshare_mount.clear_mount(FILESHARE_MOUNT_PATH)
+    return ok, err
+
+
+def _fileshare_restore_mount() -> None:
+    info = fileshare_mount.load_mount(FILESHARE_MOUNT_PATH)
+    if not info or FILESHARE_NO_MOUNT or FILESHARE_WEBDAV is None:
+        return
+    letter = str(info.get("letter") or "").upper()
+    token = _fileshare_token()
+    if not letter:
+        return
+    url = fileshare_mount.mapping_url(letter, FILESHARE_WEBDAV.port, token)
+    try:
+        current = fileshare_mount.list_mappings()
+    except OSError:
+        current = {}
+    if current.get(letter) == url:
+        return
+    if letter in current:
+        fileshare_mount.unmap_drive(letter)
+    ok, err = fileshare_mount.map_drive(letter, FILESHARE_WEBDAV.port, token)
+    if not ok:
+        print(f"[文件共享] 恢复盘符 {letter}: 失败：{err}")
+        return
+    fileshare_mount.save_mount(FILESHARE_MOUNT_PATH,
+                               {"letter": letter, "port": int(FILESHARE_WEBDAV.port),
+                                "token": token, "readonly": bool(info.get("readonly")),
+                                "at": time.time()})
+    if FILESHARE_WEBDAV is not None:
+        FILESHARE_WEBDAV.set_readonly(bool(info.get("readonly")))
+
+
+def fileshare_start() -> None:
+    global FILESHARE_WEBDAV
+    if FILESHARE_WEBDAV is not None:
+        return
+    meta = _fileshare_load_http()
+    token = str(meta.get("token") or "") or secrets.token_hex(16)
+    try:
+        base = int(meta.get("port") or os.environ.get("MOZU_FILESHARE_WEBDAV_PORT")
+                   or 38101)
+    except (TypeError, ValueError):
+        base = 38101
+    server = None
+    for offset in range(0, 21):
+        candidate = base + offset
+        if candidate > 65535:
+            break
+        try:
+            server = fileshare_webdav.WebDAVServer(
+                token=token, get_peers=_fileshare_webdav_peers,
+                client_factory=_fileshare_client, port=candidate)
+            server.start()
+            break
+        except OSError:
+            server = None
+    if server is None:
+        print("[文件共享] WebDAV 代理端口不可用，盘符映射停用")
+        return
+    FILESHARE_WEBDAV = server
+    _fileshare_save_http(token, server.port)
+    print(f"[文件共享] WebDAV 代理 127.0.0.1:{server.port}")
+    _fileshare_restore_mount()
+
+
+def fileshare_stop() -> None:
+    global FILESHARE_WEBDAV
+    if FILESHARE_WEBDAV is not None:
+        try:
+            FILESHARE_WEBDAV.stop()
+        except Exception:                             # noqa: BLE001
+            pass
+        FILESHARE_WEBDAV = None
+    # 退出时只卸盘符、保留 mount.json，下次启动由 _fileshare_restore_mount 挂回。
+    if not FILESHARE_NO_MOUNT:
+        info = fileshare_mount.load_mount(FILESHARE_MOUNT_PATH)
+        if info:
+            fileshare_mount.unmap_drive(str(info.get("letter") or ""))
+
+
 def _mesh_forward(peer_id: str, path: str, payload: dict) -> tuple[int, dict] | None:
     """把一次控制动作转发给 mesh 节点；未配对/未认证返回 None 由调用方 404。"""
     rec = SECURITY.mesh_peers.get(peer_id)
@@ -4553,6 +4803,11 @@ DEFAULT_LEVELS = {
     # 设置：GET 是读，写入口在方法里再要求 write（命令字段还要求回环）。
     "/api/settings": "read",
     "/api/service-settings": "read",
+    # 1.3 文件共享：查看共享与挂载状态是读，改动共享/盘符是写。
+    "/api/fileshare/state": "read",
+    "/api/fileshare/share": "write",
+    "/api/fileshare/mount": "write",
+    "/api/fileshare/unmount": "write",
 }
 LEVELS: dict = {**DEFAULT_LEVELS, **((ACCESS.get("levels") or {}))}
 LEVEL_RANK = {"": 0, "read": 1, "write": 2, "admin": 3}
@@ -5573,6 +5828,9 @@ class Handler(BaseHTTPRequestHandler):
         if not sid:
             self._send(400, {"error": "缺少 service"})
             return
+        if sid == "fileshare":
+            self._handle_fileshare_tunnel()
+            return
         item = next((i for i in mesh_catalog_public() if str(i.get("id")) == sid), None)
         if item is None:
             self._send(404, {"error": "没有这个可暴露服务"})
@@ -5610,6 +5868,85 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             SECURITY.audit.write("mesh_tunnel_close", peer=peer_id, service=sid)
+
+    # -- 1.3 文件共享 ---------------------------------------------------
+    def _handle_fileshare_tunnel(self) -> None:
+        if not FILESHARE_STORE.has_enabled():
+            self._send(404, {"error": "本节点没有开放文件共享"})
+            return
+        peer_id = str(getattr(self._auth, "node_id", "") or "")
+        if not peer_id:
+            self._send(403, {"error": "缺少节点身份"})
+            return
+        SECURITY.audit.write("fileshare_tunnel_open", peer=peer_id,
+                             ip=self._client_ip())
+        self.send_response(200)
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            self.wfile.flush()
+        except OSError:
+            pass
+        self.close_connection = True
+        try:
+            fileshare_protocol.serve_connection(
+                self.connection, store=FILESHARE_STORE, peer_id=peer_id,
+                node={"id": NODE_ID, "name": NODE_NAME},
+                audit=lambda op, share, ok: SECURITY.audit.write(
+                    "fileshare_op", peer=peer_id, op=op, share=share, ok=ok))
+        finally:
+            SECURITY.audit.write("fileshare_tunnel_close", peer=peer_id)
+
+    def _handle_fileshare_state(self) -> None:
+        self._send(200, {"shares": _fileshare_shares_view(),
+                         "peers": _fileshare_peer_rows(),
+                         "mount": _fileshare_mount_view()})
+
+    def _handle_fileshare_share(self, payload: dict) -> None:
+        op = str(payload.get("op") or "")
+        try:
+            if op == "add":
+                FILESHARE_STORE.add(str(payload.get("name") or ""),
+                                    str(payload.get("path") or ""),
+                                    str(payload.get("access") or "read"))
+            elif op == "update":
+                fields = {k: payload[k] for k in ("name", "path", "access", "enabled")
+                          if k in payload}
+                FILESHARE_STORE.update(str(payload.get("id") or ""), **fields)
+            elif op == "remove":
+                if not FILESHARE_STORE.remove(str(payload.get("id") or "")):
+                    self._send(404, {"ok": False, "error": "没有这个共享"})
+                    return
+            else:
+                self._send(400, {"ok": False, "error": "未知操作"})
+                return
+        except ShareError as exc:
+            self._send(400, {"ok": False, "error": str(exc)})
+            return
+        SECURITY.audit.write(f"fileshare_share_{op}", ip=self._client_ip())
+        self._send(200, {"ok": True, "shares": _fileshare_shares_view()})
+
+    def _handle_fileshare_mount(self, payload: dict) -> None:
+        letter = str(payload.get("letter") or "").strip().upper().rstrip(":")
+        if not re.fullmatch(r"[A-Z]", letter):
+            self._send(400, {"ok": False, "error": "盘符必须是单个字母"})
+            return
+        ok, err = _fileshare_apply_mount(letter)
+        if not ok:
+            self._send(409, {"ok": False, "error": err or "挂载失败"})
+            return
+        SECURITY.audit.write("fileshare_mount", letter=letter, ip=self._client_ip())
+        view = _fileshare_mount_view()
+        view["mounted"] = True                 # net use 已返回 0，列表刷新有延迟
+        self._send(200, {"ok": True, "mount": view})
+
+    def _handle_fileshare_unmount(self) -> None:
+        ok, err = _fileshare_clear_mount()
+        if not ok:
+            self._send(409, {"ok": False, "error": err or "卸载失败"})
+            return
+        SECURITY.audit.write("fileshare_unmount", ip=self._client_ip())
+        self._send(200, {"ok": True, "mount": _fileshare_mount_view()})
 
     def _handle_mesh_connect(self, payload: dict) -> None:
         if not SECURITY.account.exists():
@@ -5807,6 +6144,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_mesh_announce()
         elif path == "/api/mesh/services":
             self._handle_mesh_services()
+        elif path == "/api/fileshare/state":
+            self._handle_fileshare_state()
         else:
             self._send(404, {"error": "not found"})
 
@@ -5892,6 +6231,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/mesh/port":
             self._handle_mesh_port(payload)
+            return
+        if path == "/api/fileshare/share":
+            self._handle_fileshare_share(payload)
+            return
+        if path == "/api/fileshare/mount":
+            self._handle_fileshare_mount(payload)
+            return
+        if path == "/api/fileshare/unmount":
+            self._handle_fileshare_unmount()
             return
 
         if path in ("/api/restart", "/api/stop"):
@@ -6212,6 +6560,7 @@ def main() -> int:
             print(f"[网络] 网络入口启动失败，仅保留本机入口：{exc}")
             NETWORK_CFG = NetworkConfig()
             SECURITY.set_network(NETWORK_CFG)
+    fileshare_start()
     mesh_start()
 
     httpd = ThreadingHTTPServer((host, port), Handler)
@@ -6222,6 +6571,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
+        fileshare_stop()
         mesh_stop()
         stop_network_listener()
     return 0

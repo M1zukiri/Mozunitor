@@ -120,6 +120,14 @@ ROUTES: tuple[Route, ...] = (
        content_type="json", audit=True),
     _r("POST", r"^/api/mesh/port$", "admin", listener="local", csrf=True,
        content_type="json", audit=True, note="覆盖隧道本地端口，空值回默认"),
+    # ---- 1.3 文件共享（仅本机；远端只能经 mesh 隧道读写共享目录）
+    _r("GET", r"^/api/fileshare/state$", "read", listener="local"),
+    _r("POST", r"^/api/fileshare/share$", "write", listener="local", csrf=True,
+       content_type="json", audit=True),
+    _r("POST", r"^/api/fileshare/mount$", "write", listener="local", csrf=True,
+       content_type="json", audit=True),
+    _r("POST", r"^/api/fileshare/unmount$", "write", listener="local", csrf=True,
+       content_type="json", audit=True),
 )
 
 # 1.0.0 的旧通道：明确下线，返回 410 并指向新流程；不再接受任何凭据。

@@ -211,6 +211,23 @@ class Api:
             log(f"开子窗口失败：{type(exc).__name__}: {exc}")
             return False
 
+    def choose_folder(self) -> str | None:
+        """文件共享窗口的「浏览…」；无窗口（后端模式）时返回 None 由前端回退手输。"""
+        try:
+            import webview
+            windows = getattr(webview, "windows", None) or []
+            if not windows:
+                return None
+            picked = windows[0].create_file_dialog(webview.FOLDER_DIALOG)
+            if not picked:
+                return None
+            if isinstance(picked, (list, tuple)):
+                return str(picked[0]) if picked else None
+            return str(picked)
+        except Exception as exc:            # noqa: BLE001
+            log(f"目录选择失败：{type(exc).__name__}: {exc}")
+            return None
+
 
 def own_main_hwnd() -> int | None:
     """本进程里标题为 TITLE 的可见顶层窗口句柄。"""
