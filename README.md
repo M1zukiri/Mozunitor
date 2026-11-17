@@ -136,12 +136,14 @@ python monitor_server.py
 4. 只读共享在服务端拒绝写入；对端离线时盘符访问报网络错误，恢复后自动可用。
 5. 盘符在 Mozunitor 启动时按上次状态恢复、退出时卸载；它只属于当前登录会话。
 
-WebDAV 客户端默认单文件上限 50 MB。要放开，用管理员 PowerShell 执行一次（改完重启 WebClient）：
+WebDAV 客户端默认单文件上限 50 MB。需要更大文件时，在 设置 → 文件共享 点「解锁上限」：
+Windows 会弹一次 UAC，确认后程序自行写入注册表并重启 WebClient，随后自动重新挂载盘符；
+不需要命令行。想退回默认值，用管理员 PowerShell 执行一次（改完重启 WebClient）：
 
 ```powershell
 $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
   'SYSTEM\CurrentControlSet\Services\WebClient\Parameters', $true)
-$k.SetValue('FileSizeLimitInBytes', 0xFFFFFFFF, 'DWord')   # 默认 50000000
+$k.SetValue('FileSizeLimitInBytes', 50000000, 'DWord')   # 默认值；解锁值是 4294967295
 $k.Close(); Restart-Service WebClient -Force
 ```
 

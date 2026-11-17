@@ -365,3 +365,14 @@
   http 69、mesh 22、mesh_discovery 16、service_interface 17、ui_mesh 17 全部 PASS。
 - 下一步：阶段二双向同步（冲突副本、删除传播、30 天归档）；exe 打包与版本号待用户确认
   （当前 `SERVER_VERSION` 仍为 1.2.0）。
+
+## 2026-11-17 · 文件共享：WebDAV 单文件上限的授权解锁
+
+- 需求：单 exe、无 Agent 辅助时也能解除 WebDAV 50 MB 上限；默认保持 50 MB，由用户在设置里授权。
+- 实现：`mozunitor/fileshare/limit.py` + `app.py --webdav-limit-unlock` 临时子进程。设置 → 文件共享 →
+  「解锁上限」用 `ShellExecuteW("runas")` 发起一次 UAC，子进程写注册表并重启 WebClient，父进程读状态
+  文件并自动重挂盘符；子进程只接受状态目录下的固定状态路径与固定目标值，不能当任意文件写入口。
+- 验证：子进程非管理员分支、非法状态路径（exit 2）、状态回写；`fileshare_selftest` 增加 limit 接口与
+  拒绝断言；UI 33 PASS；默认未解锁时窗口顶部提示上限与设置入口。
+- 未验证：真实 UAC 点「是」后的完整链路——本机已是解锁状态，设置里按钮显示「已解锁」；在默认 50 MB
+  的机器上首次使用时走一遍即可确认。

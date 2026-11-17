@@ -129,6 +129,7 @@
 | `/api/fileshare/share` | POST | `add` / `update` / `remove`，参数 id/name/path/access/enabled |
 | `/api/fileshare/mount` | POST | `letter`，创建盘符映射 |
 | `/api/fileshare/unmount` | POST | 删除盘符映射 |
+| `/api/fileshare/limit` | GET / POST | 读取单文件上限；POST 经 UAC 提权写入并重启 WebClient，随后重挂盘符 |
 
 `/api/fileshare/state` 的响应：
 
@@ -139,7 +140,8 @@
   "peers": [{"id": "m1kbox-pc", "name": "M1K", "online": true,
              "last_ok_at": 1730000000, "fileshare": true,
              "shares": [{"id": "f3a1c2", "name": "文档", "access": "write"}]}],
-  "mount": {"letter": "Z", "mounted": true, "port": 38101, "error": ""}
+  "mount": {"letter": "Z", "mounted": true, "port": 38101, "error": ""},
+  "limit": {"limit": 50000000, "default": 50000000, "unlocked": false, "admin": false}
 }
 ```
 
@@ -187,8 +189,11 @@
 ## 9. 已知限制
 
 - WebDAV 重定向器单文件上限由 `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters\FileSizeLimitInBytes`
-  控制，默认 50,000,000 字节；已在本机改为 4 GiB−1 并重启 WebClient。新机器需执行同一操作，
-  否则超过 50 MB 的文件读写报 `The file size exceeds the limit allowed`。
+  控制，默认 50,000,000 字节。设置页提供「解锁上限」：程序用 `ShellExecuteW("runas")` 拉起自己的
+  临时子进程（`--webdav-limit-unlock`），由用户在 UAC 弹窗确认后写入 4 GiB−1 并重启 WebClient，
+  父进程只读状态文件、不要求用户敲命令。子进程只接受状态目录下的固定状态路径与固定目标值，
+  不能当作任意写入口。解锁会断开已有 WebDAV 映射，完成后自动重挂；未解锁时超过 50 MB 的文件
+  读写报 `The file size exceeds the limit allowed`。
 - 大目录列举受 WebDAV 重定向器性能限制；列举仍走隧道单请求，不会预取整棵树。
 - 端点是匿名回环：依赖随机令牌与「同用户」信任边界，不做跨用户隔离。
 - 盘符只在交互会话可见；服务会话/非交互计划任务下不可见。
@@ -214,5 +219,6 @@
 | Digest + 大文件写入 | 不采用：重定向器在新连接上不重试认证，60 MB `PUT` 直接失败；补齐重试需双倍传输 |
 | `FileSizeLimitInBytes` 默认 50,000,000 | 超限读取报 `The file size exceeds the limit allowed and cannot be saved`；服务端省略长度不能绕过 |
 | 改为 4 GiB−1 并重启 WebClient | 60 MB 读 1.36 s（约 46 MB/s）、写 1.55 s（约 40 MB/s） |
+| 设置页「解锁上限」 | 子进程参数解析、状态文件回写、非管理员拒绝、状态路径白名单已单测；UAC 确认后调用同一 `apply_limit()`（写入与重启已由管理员脚本实测） |
 | 双实例真实盘符 | 挂载某设备后 `Z:\` 列出设备目录，读文件、写文件（写入落到提供方共享目录）、进入子目录均正常；卸载后盘符消失 |
 | 盘符只在交互会话 | `net use` 创建的映射属于当前用户会话；非交互计划任务下不可见（部署需注意） |
