@@ -47,7 +47,9 @@
 | `move` | `share, path, to` | `{ok}` |
 | `delete` | `share, path` | `{ok}` |
 | `hash` | `share, path` | `{ok, sha256, size}`（阶段二） |
-| `manifest` | `share, path, limit` | `{ok, entries:[{path,dir,size,mtime_ns}], truncated}`；递归清单，默认 2 万条 |
+| `manifest` | `share, path, limit` | `{ok, entries:[{path,dir,size,mtime_ns}], truncated}`；递归清单，默认 2 万条（旧接口） |
+| `manifest_sig` | `share, path` | `{ok, sig, count}`；服务端快照签名，30 s 缓存，写/删/移动即时失效 |
+| `manifest_page` | `share, path, sig?, cursor, limit` | `{ok, entries, sig, next}`；分页读取快照，`next=0` 结束，翻页期间变更返回 `reset` |
 | `part` | `share, path` | `{ok, offset}`；`<path>.mozu-part` 已有字节数，用于断点续传 |
 
 错误统一为 `{ok:false, code, error}`：`E_AUTH`、`E_NOSHARE`、`E_NOTFOUND`、`E_TRAVERSAL`、
@@ -186,10 +188,13 @@
   `.state/fileshare/sync.json`，字段：id（6 位 hex）、name、local_path、peer_id/peer_name、
   share_id/share_name、remote_path（共享内相对子目录）、mode（`both` 双向 / `pull` 只拉取）、
   enabled、created_at、last_run/last_ok、error、stats（files/bytes_in/bytes_out/conflicts/deletes）。
-- 引擎后台每 2 s 巡检：enabled、peer 在线、距上次运行 ≥ 5 s 的任务执行；同一任务用 claim 集合防并发。
+- 引擎后台每 2 s 巡检：enabled、peer 在线、距上次运行 ≥ 间隔的任务执行；间隔按规模自适应（≤5000 文件 5 s、
+  ≤5 万 30 s、更大 60 s）；同一任务用 claim 集合防并发。
 - 每个任务一份 base 快照 `.state/fileshare/sync/<id>.json`（`path → {hash, size, mtime_ns}`）。
-- 本地扫描递归跳过符号链接/重解析点与 `*.mozu-part`；远端用 `client.manifest(share, remote_path)`
-  拉清单（entries 相对 `remote_path`），变化文件才算 SHA-256。
+- 本地扫描递归跳过符号链接/重解析点与 `*.mozu-part`，只收元数据；远端先拉 `manifest_sig`（签名不变就复用内存清单），
+  变了才用 `manifest_page` 分页拉全（entries 相对 `remote_path`）。
+- 首同步懒哈希：`prev` 为空且两侧 size+mtime 相同直接 adopt，不读内容；size 相同但 mtime 不同才本地/远端各算一次
+  SHA-256；有 base 时只有变化侧才哈希。传输时顺流算 SHA-256 回写 base，不额外读一遍。
 - 三方比较：
   - 只有一侧变化 → 推送/拉取；
   - 两侧都变且 hash 不同 → 新者保留原名，旧者存为 `原名.conflict-<节点名>-YYYYMMDD-HHMMSS.ext`；
@@ -253,7 +258,7 @@
 - 快照列举按需遍历快照树统计文件数/字节，十万级文件 × 多份快照的共享在巡检时会有秒级 stat 开销。
 - 退避计数只在内存里（`next_try` 持久化）；进程重启后从 5 s 档重新开始。冲突副本的改名/复制
   仍从头传输，不续传。
-- `manifest` 单次上限 2 万条，超出部分（`truncated`）暂不同步。
+- 旧 `manifest` 单次上限 2 万条；引擎走 `manifest_page` 分页，不再受该限制。
 
 ## 10. 验收
 
