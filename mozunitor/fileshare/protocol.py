@@ -45,7 +45,8 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict) -> tuple[d
         return {"ok": True, "proto": PROTO, "fileshare": 1, "node": node}, b""
     if op == "shares":
         return {"ok": True, "shares": store.public_list()}, b""
-    if op not in ("list", "stat", "read", "write", "mkdir", "move", "delete", "hash"):
+    if op not in ("list", "stat", "read", "write", "mkdir", "move", "delete", "hash",
+                  "manifest"):
         raise FileshareError("E_OP", f"未知操作：{op}")
 
     share, target = store.resolve(str(req.get("share") or ""), str(req.get("path") or ""))
@@ -53,6 +54,35 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict) -> tuple[d
     readonly = share["access"] != "write"
     if readonly and op in WRITE_OPS:
         raise FileshareError("E_READONLY", "该共享是只读的")
+
+    if op == "manifest":
+        if not os.path.isdir(target):
+            raise FileshareError("E_NOTFOUND", "目录不存在")
+        limit = int(req.get("limit") or 20000)
+        if not (1 <= limit <= 50000):
+            raise FileshareError("E_LIMIT", "清单条数超限")
+        rows: list[dict] = []
+        truncated = False
+        for root, dirs, files in os.walk(target):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            for name in files:
+                full = os.path.join(root, name)
+                if os.path.islink(full):
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                rows.append({"path": os.path.relpath(full, target).replace(os.sep, "/"),
+                             "dir": False, "size": int(st.st_size),
+                             "mtime_ns": int(st.st_mtime_ns)})
+                if len(rows) >= limit:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        rows.sort(key=lambda r: r["path"].lower())
+        return {"ok": True, "entries": rows, "truncated": truncated}, b""
 
     if op == "list":
         if not os.path.isdir(target):
@@ -294,6 +324,12 @@ class FileshareClient:
     def list_dir(self, share: str, path: str) -> list[dict]:
         reply, _ = self.request("list", share=share, path=path)
         return [e for e in (reply.get("entries") or []) if isinstance(e, dict)]
+
+    def manifest(self, share: str, path: str = "") -> tuple[list[dict], bool]:
+        """递归清单（阶段二同步用）；返回 (entries, truncated)。"""
+        reply, _ = self.request("manifest", share=share, path=path)
+        rows = [e for e in (reply.get("entries") or []) if isinstance(e, dict)]
+        return rows, bool(reply.get("truncated"))
 
     def stat(self, share: str, path: str) -> dict:
         reply, _ = self.request("stat", share=share, path=path)

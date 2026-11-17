@@ -38,6 +38,7 @@ from mozunitor.mesh import client as mesh_client
 from mozunitor.mesh import tunnel as mesh_tunnel
 from mozunitor.mesh.discovery import Discovery, DiscoveryOptions
 from mozunitor.fileshare import limit as fileshare_limit
+from mozunitor.fileshare import sync as fileshare_sync
 from mozunitor.fileshare import mount as fileshare_mount
 from mozunitor.fileshare import protocol as fileshare_protocol
 from mozunitor.fileshare import webdav as fileshare_webdav
@@ -267,6 +268,8 @@ FILESHARE_STORE = ShareStore(FILESHARE_DIR / "shares.json",
 FILESHARE_HTTP_PATH = FILESHARE_DIR / "webdav.json"
 FILESHARE_MOUNT_PATH = FILESHARE_DIR / "mount.json"
 FILESHARE_WEBDAV = None
+FILESHARE_SYNC_STORE = None
+FILESHARE_SYNC_ENGINE = None
 FILESHARE_PEER_CACHE: dict[str, dict] = {}
 FILESHARE_LOCK = threading.RLock()
 FILESHARE_NO_MOUNT = os.environ.get("MOZU_FILESHARE_NO_MOUNT") == "1"
@@ -3670,6 +3673,17 @@ def _fileshare_limit_view() -> dict:
             "admin": fileshare_limit.is_admin()}
 
 
+def _fileshare_sync_status() -> list[dict]:
+    engine = FILESHARE_SYNC_ENGINE
+    if engine is None:
+        return []
+    try:
+        return engine.status()
+    except Exception as exc:                      # noqa: BLE001 —— 同步状态不能拖垮面板
+        print(f"[文件共享] 同步状态读取失败：{type(exc).__name__}: {exc}")
+        return []
+
+
 def _fileshare_shares_view() -> list[dict]:
     rows = []
     for share in FILESHARE_STORE.list():
@@ -3759,7 +3773,17 @@ def _fileshare_restore_mount() -> None:
 
 
 def fileshare_start() -> None:
-    global FILESHARE_WEBDAV
+    global FILESHARE_WEBDAV, FILESHARE_SYNC_STORE, FILESHARE_SYNC_ENGINE
+    if FILESHARE_SYNC_ENGINE is None:
+        try:
+            FILESHARE_SYNC_STORE = fileshare_sync.SyncStore(FILESHARE_DIR / "sync.json")
+            engine = fileshare_sync.SyncEngine(
+                state_dir=SECURITY.state_dir, store=FILESHARE_SYNC_STORE,
+                client_factory=_fileshare_client, peers=_fileshare_webdav_peers)
+            engine.start()
+            FILESHARE_SYNC_ENGINE = engine
+        except Exception as exc:                  # noqa: BLE001 —— 同步起不来不影响映射
+            print(f"[文件共享] 同步引擎启动失败：{type(exc).__name__}: {exc}")
     if FILESHARE_WEBDAV is not None:
         return
     meta = _fileshare_load_http()
@@ -3792,7 +3816,13 @@ def fileshare_start() -> None:
 
 
 def fileshare_stop() -> None:
-    global FILESHARE_WEBDAV
+    global FILESHARE_WEBDAV, FILESHARE_SYNC_ENGINE
+    if FILESHARE_SYNC_ENGINE is not None:
+        try:
+            FILESHARE_SYNC_ENGINE.stop()
+        except Exception:                             # noqa: BLE001
+            pass
+        FILESHARE_SYNC_ENGINE = None
     if FILESHARE_WEBDAV is not None:
         try:
             FILESHARE_WEBDAV.stop()
@@ -4818,6 +4848,7 @@ DEFAULT_LEVELS = {
     "/api/fileshare/mount": "write",
     "/api/fileshare/unmount": "write",
     "/api/fileshare/limit": "write",
+    "/api/fileshare/sync": "write",
 }
 LEVELS: dict = {**DEFAULT_LEVELS, **((ACCESS.get("levels") or {}))}
 LEVEL_RANK = {"": 0, "read": 1, "write": 2, "admin": 3}
@@ -5911,6 +5942,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"shares": _fileshare_shares_view(),
                          "peers": _fileshare_peer_rows(),
                          "limit": _fileshare_limit_view(),
+                         "sync": {"tasks": _fileshare_sync_status()},
                          "mount": _fileshare_mount_view()})
 
     def _handle_fileshare_limit_get(self) -> None:
@@ -5927,6 +5959,48 @@ class Handler(BaseHTTPRequestHandler):
             _fileshare_restore_mount()
         self._send(200 if ok else 409,
                    {"ok": ok, "error": err, **_fileshare_limit_view()})
+
+    def _handle_fileshare_sync_get(self) -> None:
+        self._send(200, {"tasks": _fileshare_sync_status()})
+
+    def _handle_fileshare_sync(self, payload: dict) -> None:
+        store = FILESHARE_SYNC_STORE
+        engine = FILESHARE_SYNC_ENGINE
+        if store is None:
+            self._send(400, {"ok": False, "error": "同步引擎未启动"})
+            return
+        op = str(payload.get("op") or "")
+        try:
+            if op == "add":
+                store.add(name=str(payload.get("name") or ""),
+                          local_path=str(payload.get("local_path") or ""),
+                          peer_id=str(payload.get("peer_id") or ""),
+                          share_id=str(payload.get("share_id") or ""),
+                          peer_name=str(payload.get("peer_name") or ""),
+                          share_name=str(payload.get("share_name") or ""),
+                          remote_path=str(payload.get("remote_path") or ""),
+                          mode=str(payload.get("mode") or "both"))
+            elif op == "update":
+                fields = {k: payload[k] for k in ("name", "local_path", "remote_path",
+                                                  "mode", "enabled") if k in payload}
+                store.update(str(payload.get("id") or ""), **fields)
+            elif op == "remove":
+                if not store.remove(str(payload.get("id") or "")):
+                    self._send(404, {"ok": False, "error": "没有这个同步任务"})
+                    return
+            elif op == "run":
+                if engine is None:
+                    self._send(400, {"ok": False, "error": "同步引擎未启动"})
+                    return
+                engine.run_now(str(payload.get("id") or ""))
+            else:
+                self._send(400, {"ok": False, "error": "未知操作"})
+                return
+        except fileshare_sync.SyncError as exc:
+            self._send(400, {"ok": False, "error": str(exc)})
+            return
+        SECURITY.audit.write(f"fileshare_sync_{op}", ip=self._client_ip())
+        self._send(200, {"ok": True, "tasks": _fileshare_sync_status()})
 
     def _handle_fileshare_share(self, payload: dict) -> None:
         op = str(payload.get("op") or "")
@@ -6174,6 +6248,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_fileshare_state()
         elif path == "/api/fileshare/limit":
             self._handle_fileshare_limit_get()
+        elif path == "/api/fileshare/sync":
+            self._handle_fileshare_sync_get()
         else:
             self._send(404, {"error": "not found"})
 
@@ -6271,6 +6347,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/fileshare/limit":
             self._handle_fileshare_limit()
+            return
+        if path == "/api/fileshare/sync":
+            self._handle_fileshare_sync(payload)
             return
 
         if path in ("/api/restart", "/api/stop"):

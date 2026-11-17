@@ -131,6 +131,9 @@ ROUTES: tuple[Route, ...] = (
     _r("GET", r"^/api/fileshare/limit$", "read", listener="local"),
     _r("POST", r"^/api/fileshare/limit$", "write", listener="local", csrf=True,
        content_type="json", audit=True, note="经 UAC 提权解锁 WebDAV 单文件上限"),
+    _r("GET", r"^/api/fileshare/sync$", "read", listener="local"),
+    _r("POST", r"^/api/fileshare/sync$", "write", listener="local", csrf=True,
+       content_type="json", audit=True, note="同步任务增删改与立即同步"),
 )
 
 # 1.0.0 的旧通道：明确下线，返回 410 并指向新流程；不再接受任何凭据。
