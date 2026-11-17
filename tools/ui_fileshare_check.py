@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""1.3 文件共享前端验收：顶栏按钮顺序、窗口、空状态、添加/删除共享、只读禁用、无横向溢出。
+
+用法::
+
+    python tools/ui_fileshare_check.py
+
+需要 Playwright（本机 Edge）。隔离实例走 8362 端口，不碰真实配置。
+后端 /api/fileshare/* 未就绪时给清晰 FAIL 并继续跑 UI 部分（不抛栈）；全 PASS 返回 0。
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+PORT = 8362
+USER, PASSWORD = "uifile0001", "UiPass12345"
+FAILS: list[str] = []
+PASSES = 0
+
+
+def check(name: str, cond: bool, detail: str = "") -> bool:
+    global PASSES
+    print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f"  {detail}" if detail else ""))
+    if cond:
+        PASSES += 1
+    else:
+        FAILS.append(name)
+    return bool(cond)
+
+
+def build_config(path: Path) -> None:
+    """最小配置：一个旧式服务占住面板，mesh 关闭，不影响文件共享窗口。"""
+    svc = {"id": "panel", "name": "本机面板", "group": "local", "tier": "core",
+           "probe": {"kind": "tcp", "host": "127.0.0.1", "port": PORT},
+           "restart": {"kind": "none"}}
+    cfg = {
+        "listen": {"local": {"host": "127.0.0.1", "port": PORT}},
+        "node": {"id": "ui-fileshare", "name": "UI-FileShare"},
+        "mesh": {"enabled": False},
+        "peers": {"list": [], "discover": {"tailscale": False}},
+        "forwards": {"bind": "127.0.0.1", "ports": []},
+        "intervals": {"probe_local_ms": 1500, "sample_local_ms": 60000,
+                      "sample_remote_ms": 60000, "peer_poll_ms": 60000,
+                      "keepalive_ms": 60000},
+        "ui": {}, "relay": {"enabled": False},
+        "groups": [{"id": "local", "title": "本地"}],
+        "services": [svc],
+    }
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def launch(pw):
+    for kwargs in ({"channel": "msedge"}, {}):
+        try:
+            return pw.chromium.launch(headless=True, **kwargs)
+        except Exception:                             # noqa: BLE001
+            continue
+    raise RuntimeError("没有可用的 Chromium/Edge")
+
+
+def open_gate(page) -> None:
+    page.wait_for_selector("#gate:not(.hidden)", timeout=15000)
+
+
+def page_ready(page) -> None:
+    page.wait_for_selector("#board .svc", state="attached", timeout=20000)
+
+
+def login_control(page) -> None:
+    """首启：用户名 + 口令 + 确认口令，进入控制会话。"""
+    open_gate(page)
+    page.fill("#gate-user", USER)
+    page.fill("#gate-pass", PASSWORD)
+    if page.is_visible("#gate-pass2"):
+        page.fill("#gate-pass2", PASSWORD)
+    page.click("#gate-go")
+    page_ready(page)
+
+
+def login_readonly(page) -> None:
+    """只给用户名：只读会话。"""
+    open_gate(page)
+    page.fill("#gate-user", USER)
+    page.click("#gate-go")
+    page_ready(page)
+
+
+def open_window(page) -> None:
+    page.click("#fileshare-open")
+    page.wait_for_selector("#fileshare:not(.hidden)", timeout=5000)
+    page.wait_for_timeout(400)
+
+
+def close_window(page) -> None:
+    page.click("#fileshare-close")
+    page.wait_for_selector("#fileshare.hidden", state="attached", timeout=5000)
+
+
+def no_overflow(page) -> bool:
+    return bool(page.evaluate(
+        "() => document.documentElement.scrollWidth"
+        " <= document.documentElement.clientWidth + 1"))
+
+
+def startup_detail(log_name: str, exit_code) -> str:
+    """启动失败时给出端口与日志尾巴：后端并行改造中也能一眼看出原因。"""
+    tail = ""
+    try:
+        with open(log_name, "r", encoding="utf-8", errors="replace") as fh:
+            tail = " | ".join(line.strip() for line in fh.readlines()[-3:] if line.strip())
+    except OSError:
+        pass
+    return f"PORT={PORT} 退出码={exit_code} 日志={log_name}" + (f" 末尾：{tail}" if tail else "")
+
+
+def modal_fits(page, selector: str) -> bool:
+    return bool(page.evaluate(
+        "sel => { const el = document.querySelector(sel); if (!el) return false;"
+        " const b = el.getBoundingClientRect();"
+        " return b.left >= -1 && b.right <= window.innerWidth + 1; }", selector))
+
+
+def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:                                 # noqa: BLE001 —— 老 Python 没有这接口
+        pass
+    print("=== ui fileshare check (1.3) ===")
+    tmp = Path(tempfile.mkdtemp(prefix="ui-fileshare-", dir=str(ROOT / "temp")))
+    cfg = tmp / "services.json"
+    state = tmp / "state"
+    # 共享目录放在系统临时目录：仓库内（程序目录）会被后端按安全规则拒绝共享
+    share_dir = Path(tempfile.mkdtemp(prefix="mozu-fs-share-"))
+    build_config(cfg)
+    env = dict(os.environ)
+    env.update({"MOZU_CONFIG": str(cfg), "MOZU_STATE_DIR": str(state),
+                "MOZU_ACTION_LOG": str(tmp / "actions.jsonl"),
+                "MOZU_NET_CATEGORY": "Private", "PYTHONIOENCODING": "utf-8",
+                # 验收不碰真实盘符与真实 WebDAV 端口
+                "MOZU_FILESHARE_NO_MOUNT": "1",
+                "MOZU_FILESHARE_WEBDAV_PORT": "38111",
+                "MOZU_LAUNCH_TOKEN": "ui-fileshare-token-0001"})
+    log = (tmp / "server.log").open("ab")
+    proc = subprocess.Popen([sys.executable, "-u", str(ROOT / "monitor_server.py")],
+                            cwd=str(ROOT), env=env, stdout=log, stderr=log)
+    base = f"http://127.0.0.1:{PORT}/"
+    backend_ready = False
+    try:
+        up = False
+        for _ in range(80):
+            try:
+                with urllib.request.urlopen(base + "api/setup/status", timeout=1) as r:
+                    if r.status == 200:
+                        up = True
+                        break
+            except Exception:                         # noqa: BLE001
+                time.sleep(0.25)
+        if not check("实例启动", up, startup_detail(log.name, proc.poll())):
+            return report(tmp)
+        with sync_playwright() as pw:
+            browser = launch(pw)
+            try:
+                ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+                page = ctx.new_page()
+                page.goto(base)
+                login_control(page)
+                check("登录：首启用户名+口令进入面板", True)
+
+                # ---- 顶栏：顺序 [时间] [文件共享] [刷新] [设置]
+                check("顶栏：文件共享按钮存在",
+                      page.is_visible("#fileshare-open"))
+                check("顶栏：按钮文案「文件共享」",
+                      "文件共享" in (page.inner_text("#fileshare-open") or ""))
+                stamp = page.locator("#stamp").bounding_box()
+                fs_btn = page.locator("#fileshare-open").bounding_box()
+                refresh_btn = page.locator("#refresh").bounding_box()
+                settings_btn = page.locator("#open-settings").bounding_box()
+                check("顶栏：时间在文件共享左侧",
+                      bool(stamp and fs_btn
+                           and stamp["x"] + stamp["width"] <= fs_btn["x"] + 1),
+                      f"stamp={stamp['x'] if stamp else None} btn={fs_btn['x'] if fs_btn else None}")
+                check("顶栏：顺序 文件共享→刷新→设置",
+                      bool(fs_btn and refresh_btn and settings_btn
+                           and fs_btn["x"] < refresh_btn["x"] < settings_btn["x"]))
+                page.screenshot(path=str(tmp / "statusbar-1440.png"))
+
+                # ---- 后端路由是否就绪（未就绪时给清晰 FAIL，不崩溃）
+                try:
+                    status = page.evaluate(
+                        "async () => { const r = await fetch('/api/fileshare/state');"
+                        " return r.status; }")
+                except Exception as exc:              # noqa: BLE001
+                    status = f"error: {exc}"
+                backend_ready = status == 200
+                check("后端路由 /api/fileshare/state 就绪", backend_ready,
+                      f"HTTP {status}" + ("" if backend_ready else "（后端并行实现中）"))
+
+                # ---- 打开窗口
+                open_window(page)
+                check("窗口：打开 #fileshare", page.is_visible("#fileshare"))
+                check("窗口：标题「文件共享」",
+                      "文件共享" in (page.inner_text("#fileshare-title") or ""))
+                body = page.inner_text("#fileshare-body")
+                check("窗口：含本机共享与设备两列",
+                      "本机共享" in body and "设备与共享" in body, body[:80])
+                if backend_ready:
+                    check("窗口：未挂载状态可见",
+                          page.is_visible("#fs-mount-state")
+                          and "未挂载" in page.inner_text("#fs-mount-state"))
+                    check("窗口：盘符默认 Z",
+                          (page.input_value("#fs-letter") or "").upper() == "Z")
+                    check("空状态：还没有共享目录", "还没有共享目录" in body, body[:120])
+                else:
+                    check("窗口：后端未就绪时给出明确原因",
+                          "不可用" in body and "fileshare" in body, body[:120])
+
+                # ---- 添加共享（文本路径回退；仅后端就绪时验证落库与卡片）
+                page.click("#fs-add-toggle")
+                page.wait_for_selector("#fs-form:not([hidden])", timeout=5000)
+                check("添加：表单展开", page.is_visible("#fs-name"))
+                page.fill("#fs-name", "测试共享")
+                page.fill("#fs-path", str(share_dir))
+                page.select_option("#fs-access", "read")
+                share_resp: dict = {}
+
+                def on_share(resp):
+                    if "/api/fileshare/share" in resp.url:
+                        share_resp["status"] = resp.status
+                        try:
+                            share_resp["body"] = resp.text()[:300]
+                        except Exception:             # noqa: BLE001
+                            share_resp["body"] = ""
+                page.on("response", on_share)
+                page.click("#fs-save")
+                page.wait_for_timeout(1200)
+                if backend_ready:
+                    added = share_resp.get("status") == 200
+                    check("添加：POST /api/fileshare/share 返回 200", added,
+                          str(share_resp)[:300])
+                    card = False
+                    if added:
+                        try:
+                            page.wait_for_selector(".fs-share", timeout=15000)
+                            card = True
+                        except Exception:             # noqa: BLE001
+                            pass
+                    if not card:
+                        try:
+                            msg = page.inner_text("#fs-form-msg") or "（空）"
+                        except Exception:             # noqa: BLE001
+                            msg = "（读不到表单提示）"
+                        check("添加：共享卡片出现", False, f"表单提示：{msg}")
+                    else:
+                        shares_text = page.inner_text("#fs-shares")
+                        check("添加：共享卡片出现", "测试共享" in shares_text,
+                              shares_text[:80])
+                        check("添加：显示只读徽标", "只读" in shares_text)
+                        path_title = page.get_attribute(".fs-share .fs-path", "title")
+                        check("添加：路径 title 是全路径",
+                              bool(path_title and Path(path_title) == share_dir),
+                              str(path_title))
+                        page.screenshot(path=str(tmp / "fileshare-added.png"))
+
+                        # ---- 删除
+                        page.click(".fs-share [data-fs-remove]")
+                        page.wait_for_selector("#confirm:not([hidden])", timeout=5000)
+                        page.click("#confirm-yes")
+                        page.wait_for_selector(".fs-share", state="detached", timeout=20000)
+                        check("删除：卡片消失",
+                              "测试共享" not in page.inner_text("#fs-shares"))
+
+                    # ---- 挂载：测试环境禁用盘符操作 → 409 按普通错误展示
+                    page.click("[data-fs-mount]")
+                    try:
+                        page.wait_for_function(
+                            "() => ((document.querySelector('#fs-mount-error')||{})"
+                            ".textContent||'').length > 0", timeout=10000)
+                        mount_err = page.inner_text("#fs-mount-error")
+                    except Exception:                 # noqa: BLE001
+                        mount_err = ""
+                    check("挂载：失败错误按普通错误展示（非致命）",
+                          "盘符" in mount_err, mount_err[:120])
+                    check("挂载：失败后按钮恢复可点",
+                          page.evaluate(
+                              "() => { const b = document.querySelector('[data-fs-mount]');"
+                              " return !!b && !b.disabled; }"))
+                else:
+                    check("添加：路由未就绪，跳过落库断言", False,
+                          "后端 /api/fileshare/share 未实现")
+                    page.fill("#fs-name", "")
+                    page.click("#fs-cancel")
+
+                # ---- 布局：两种分辨率无横向溢出，窗口不越界
+                for width, height, shot in ((1440, 900, "fileshare-1440.png"),
+                                            (1280, 720, "fileshare-1280.png")):
+                    page.set_viewport_size({"width": width, "height": height})
+                    page.wait_for_timeout(300)
+                    check(f"布局：{width}×{height} 无横向溢出", no_overflow(page))
+                    check(f"布局：{width}×{height} 窗口不越界",
+                          modal_fits(page, "#fileshare .modal-box"))
+                    page.screenshot(path=str(tmp / shot))
+                close_window(page)
+                check("窗口：关闭后隐藏", not page.is_visible("#fileshare"))
+                ctx.close()
+
+                # ---- 只读会话：写操作禁用
+                ctx_ro = browser.new_context(viewport={"width": 1440, "height": 900})
+                page_ro = ctx_ro.new_page()
+                page_ro.goto(base)
+                login_readonly(page_ro)
+                check("只读：顶栏只读标记可见", page_ro.is_visible("#stat-scope"))
+                open_window(page_ro)
+                ro_body = page_ro.inner_text("#fileshare-body")
+                check("只读：窗口提示禁用原因",
+                      "只读" in ro_body and "禁用" in ro_body, ro_body[:80])
+                add_disabled = page_ro.evaluate(
+                    "() => { const b = document.querySelector('#fs-add-toggle');"
+                    " return b ? b.disabled : false; }")
+                save_disabled = page_ro.evaluate(
+                    "() => { const b = document.querySelector('#fs-save');"
+                    " return b ? b.disabled : false; }")
+                check("只读：添加共享按钮禁用", bool(add_disabled))
+                check("只读：保存按钮禁用", bool(save_disabled))
+                page_ro.screenshot(path=str(tmp / "fileshare-readonly.png"))
+                ctx_ro.close()
+            finally:
+                browser.close()
+    except Exception as exc:                          # noqa: BLE001 —— 验收脚本不抛栈
+        check("测试执行", False, f"{type(exc).__name__}: {exc}")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    return report(tmp)
+
+
+def report(tmp: Path) -> int:
+    total = PASSES + len(FAILS)
+    print(f"\n=== {PASSES} PASS / {len(FAILS)} FAIL（共 {total} 项）===")
+    if FAILS:
+        print("失败项：" + "；".join(FAILS))
+    print(f"截图与隔离配置：{tmp}")
+    return 0 if not FAILS else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
