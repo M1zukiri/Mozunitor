@@ -41,7 +41,7 @@
 | --- | --- |
 | `Mozunitor-1.1.5-portable.exe` | 最近一版发布资产；1.2.0 与 1.3.0 从源码运行或按「构建」一节自行生成 |
 
-> 1.3.0 是本仓库当前源码版本：新增文件共享（WebDAV 映射、双向同步、快照与归档）；
+> 1.3.1 是本仓库当前源码版本：新增文件共享（WebDAV 映射、双向同步、快照与归档）；
 > 便携版 exe 未随本次源码改动重建。首次运行初始化会要求**用户名 + 口令**（口令至少 8 位），
 > 之后可用「用户名只读 / 用户名 + 口令控制」两种登录方式。
 
@@ -172,13 +172,19 @@ $k.Close(); Restart-Service WebClient -Force
 ```powershell
 python -m pip install pyinstaller
 python tools\make_icon.py --ico temp\mozunitor.ico
+python tools\make_version_file.py temp\mozunitor_version.txt
 python -m PyInstaller --noconfirm --clean --onefile --windowed --name Mozunitor `
+  --version-file "$PWD\temp\mozunitor_version.txt" `
   --icon "$PWD\temp\mozunitor.ico" `
   --add-data "$PWD\static;static" --add-data "$PWD\tools;tools" `
   --add-data "$PWD\services.example.json;." app.py
 ```
 
 完整命令（含体积优化用的 `--exclude-module`）与发布流程见 `AGENTS.md`。
+
+部署目录里保留 `Mozunitor-<版本>.exe` 作为回滚点，`VERSION.txt` 记录当前在跑的版本；
+exe 属性的 FileVersion 与面板「设置」标题都会显示版本，启动日志第一行也带版本号。
+回滚：停掉进程，把对应版本的 exe 改名为 `Mozunitor.exe` 再启动。
 
 ## 安全说明
 
