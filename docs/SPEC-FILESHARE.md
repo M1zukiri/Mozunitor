@@ -47,6 +47,7 @@
 | `move` | `share, path, to` | `{ok}` |
 | `delete` | `share, path` | `{ok}` |
 | `hash` | `share, path` | `{ok, sha256, size}`（阶段二） |
+| `manifest` | `share, path, limit` | `{ok, entries:[{path,dir,size,mtime_ns}], truncated}`；递归清单，默认 2 万条 |
 
 错误统一为 `{ok:false, code, error}`：`E_AUTH`、`E_NOSHARE`、`E_NOTFOUND`、`E_TRAVERSAL`、
 `E_READONLY`、`E_IO`、`E_LIMIT`。
@@ -130,6 +131,7 @@
 | `/api/fileshare/mount` | POST | `letter`，创建盘符映射 |
 | `/api/fileshare/unmount` | POST | 删除盘符映射 |
 | `/api/fileshare/limit` | GET / POST | 读取单文件上限；POST 经 UAC 提权写入并重启 WebClient，随后重挂盘符 |
+| `/api/fileshare/sync` | GET / POST | 读取同步任务与进度；POST 做 `add/update/remove/run`（`run` 异步触发） |
 
 `/api/fileshare/state` 的响应：
 
@@ -162,23 +164,35 @@
     （名称 + 只读/读写）；不可达设备保留上次列表并标灰；没有文件共享的旧节点标「不支持文件共享」。
   - 只读会话：所有写按钮禁用并提示原因。
   - 空状态：未创建账号、无共享、无在线设备分别给文案。
+- 「同步任务」区块在窗口底部：每行显示名称、本地目录（title 全路径）、`对端 · 共享`、模式徽标、
+  运行中/空闲/错误与最近成功时间、`done/total 文件 · 字节 · 速率`（运行中带进度条），以及
+  「立即同步 / 暂停·继续 / 删除」；远端共享行有「同步…」入口，选本地目录与模式后创建任务。
 - 添加流程：选择目录（原生对话框，回退文本输入并校验）→ 名称 → 权限 → 保存。
 - 刷新：窗口打开时 5 s 轮询 `/api/fileshare/state`，关闭即停；单次挂载/卸载后立即刷新。
 
-## 7. 同步（阶段二）
+## 7. 同步（阶段二，已实现）
 
-- 同步任务 = 本机目录 ↔ 一个远端共享目录；不允许同一本地目录加入两个任务。
-- 每个任务一份 base 快照 `.state/fileshare/sync/<id>.json`（`path → {hash, size, mtime_ns, side}`）。
+- 同步任务 = 本机目录 ↔ 一个远端共享目录；同一本机目录只能进一个任务。任务存
+  `.state/fileshare/sync.json`，字段：id（6 位 hex）、name、local_path、peer_id/peer_name、
+  share_id/share_name、remote_path（共享内相对子目录）、mode（`both` 双向 / `pull` 只拉取）、
+  enabled、created_at、last_run/last_ok、error、stats（files/bytes_in/bytes_out/conflicts/deletes）。
+- 引擎后台每 2 s 巡检：enabled、peer 在线、距上次运行 ≥ 5 s 的任务执行；同一任务用 claim 集合防并发。
+- 每个任务一份 base 快照 `.state/fileshare/sync/<id>.json`（`path → {hash, size, mtime_ns}`）。
+- 本地扫描递归跳过符号链接/重解析点与 `*.mozu-part`；远端用 `client.manifest(share, remote_path)`
+  拉清单（entries 相对 `remote_path`），变化文件才算 SHA-256。
 - 三方比较：
-  - 只有一侧变化 → 传输；
-  - 两侧都变且 hash 不同 → 新者保留原名，旧者存为 `name.conflict-<节点名>-<时间>`；
-  - 一侧删除、另一侧未变 → 删除；
-  - 一侧删除、另一侧修改 → 保留修改并记冲突，不删除。
-- 写入统一「临时文件 + `os.replace`」，保留 mtime；临时文件与元数据目录不参与扫描。
-- 删除先进 `.state/fileshare/archive/<task>/<YYYY-MM-DD>/`，保留 30 天，窗口可恢复。
-- 触发：后台每 5 s 扫描（size+mtime 快路径，变化文件才哈希），窗口打开时 2 s；另有「立即同步」。
-- 进度：文件数/字节/速率/最近成功时间，经 `/api/fileshare/sync` 上报。
-- 远端只读 → 只允许拉取，窗口明确标注「只拉取」。
+  - 只有一侧变化 → 推送/拉取；
+  - 两侧都变且 hash 不同 → 新者保留原名，旧者存为 `原名.conflict-<节点名>-YYYYMMDD-HHMMSS.ext`；
+  - 一侧删除、另一侧未变 → 删除传播；
+  - 一侧删除、另一侧修改 → 保留修改并写回被删一侧，记一次 conflict；
+  - 新文件 → 按所在侧推送/拉取。
+- 写入统一「临时文件 + `os.replace`」；本地按远端 mtime 保留；推送后远端无法设 mtime，取回远端
+  mtime 对齐本地，保证两侧增量快路径命中。
+- 删除前把被删内容复制进 `.state/fileshare/archive/<task>/<YYYY-MM-DD>/`，保留 30 天并在启动时清理。
+- 只拉取（`mode=pull` 或远端只读）：以远端为准覆盖本地，不上传、不删除远端；远端删除仍传播到本地
+  并归档；本地删除在该模式下不处理。
+- 进度：阶段（scan/pull/push/delete）、done/total、累计字节、粗略速率，随 `/api/fileshare/state`
+  的 `sync.tasks[].progress` 上报；`/api/fileshare/sync` 另有 GET 与 `add/update/remove/run`。
 
 ## 8. 兼容
 
@@ -220,5 +234,6 @@
 | `FileSizeLimitInBytes` 默认 50,000,000 | 超限读取报 `The file size exceeds the limit allowed and cannot be saved`；服务端省略长度不能绕过 |
 | 改为 4 GiB−1 并重启 WebClient | 60 MB 读 1.36 s（约 46 MB/s）、写 1.55 s（约 40 MB/s） |
 | 设置页「解锁上限」 | 子进程参数解析、状态文件回写、非管理员拒绝、状态路径白名单已单测；UAC 确认后调用同一 `apply_limit()`（写入与重启已由管理员脚本实测） |
+| 阶段二同步（双实例真实隧道） | 本地上传、远端拉取、本地删除传播、双侧修改生成 `conflict.conflict-<节点名>-<时间>.txt`、删除任务均通过；引擎单测 35 项（冲突/归档/只拉取/离线恢复）与 UI 47 项通过 |
 | 双实例真实盘符 | 挂载某设备后 `Z:\` 列出设备目录，读文件、写文件（写入落到提供方共享目录）、进入子目录均正常；卸载后盘符消失 |
 | 盘符只在交互会话 | `net use` 创建的映射属于当前用户会话；非交互计划任务下不可见（部署需注意） |

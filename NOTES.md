@@ -376,3 +376,19 @@
   拒绝断言；UI 33 PASS；默认未解锁时窗口顶部提示上限与设置入口。
 - 未验证：真实 UAC 点「是」后的完整链路——本机已是解锁状态，设置里按钮显示「已解锁」；在默认 50 MB
   的机器上首次使用时走一遍即可确认。
+
+## 2026-11-17 · 文件共享阶段二：双向同步
+
+- 引擎：`mozunitor/fileshare/sync.py`（SyncStore + SyncEngine）。任务存 `.state/fileshare/sync.json`，
+  base 快照 `.state/fileshare/sync/<id>.json`，删除归档 `.state/fileshare/archive/<id>/<日期>/`（30 天）。
+  后台 2 s 巡检、同任务 5 s 间隔；推送/拉取/删除/冲突副本/只拉取/离线恢复。
+- 协议补 `manifest`（递归清单，entries 相对 `remote_path`）；推送后取远端 mtime 对齐本地，避免每轮
+  重复哈希；冲突副本 `原名.conflict-<节点名>-YYYYMMDD-HHMMSS.ext`。
+- 接线：`/api/fileshare/sync`（GET 状态、POST add/update/remove/run），`/api/fileshare/state` 带
+  `sync.tasks[].progress`；引擎随 `fileshare_start()` 启动、`fileshare_stop()` 停止。
+- UI：远端共享行「同步…」创建任务；窗口底部「同步任务」区块显示模式、状态、进度与立即同步/暂停/
+  删除；只读会话禁用。`ui_fileshare_check` 47 PASS。
+- 测试：`fileshare_sync_selftest` 35 PASS（冲突/归档/只拉取/离线恢复/校验）；`fileshare_selftest`
+  增加真实双实例同步（上传、拉取、删除传播、冲突副本、删除任务）全 PASS；全量回归
+  security 188、http 69、mesh 22、mesh_discovery 16、service_interface 17、ui_mesh 17、ui_fileshare 47。
+- 下一步：exe 打包与两台真机部署、版本号待用户确认；真实 UAC 点击仍需在默认 50 MB 的机器上验证一次。
