@@ -246,6 +246,11 @@ def main() -> int:
         check("mesh：A 面板看到 B（写权限）",
               any(p.get("id") == "node-b" and p.get("scope") == "write" for p in peers),
               str(peers)[:160])
+        row_b = next((p for p in peers if p.get("id") == "node-b"), {})
+        check("mesh：A 记录的是 B 的入口地址",
+              row_b.get("url") == f"https://127.0.0.1:{B_NET}", str(row_b)[:120])
+        check("mesh：A 不把自己注册成对端",
+              all(p.get("id") != "node-a" for p in peers), str(peers)[:120])
 
         # 连接后对端快照进入「设备栏」：A 用 mesh 会话轮询 B 的 /api/node
         deadline = time.time() + 12
@@ -291,16 +296,22 @@ def main() -> int:
         check("mesh：忘记节点 200", code == 200, str(code))
         settle(7.0)
         check("隧道：忘记后端口关闭", http_get(port_override)[0] == -1)
+        _, sp = b.req("GET", "/api/state", headers=b.admin())
+        check("设备栏：忘记后旧快照移除",
+              "node-a" not in ((sp.get("peers") or {})), str(list((sp.get("peers") or {})))[:80])
 
-        # A 重启后 B 重连并恢复端口
+        # A 重启后 B 不手动重连：巡检应凭 mesh 账号自动恢复端口
         a.stop()
         a.start([service_stub(stub_port), service_panel(A_LOCAL)], "node-a")
-        code, _ = b.req("POST", "/api/mesh/connect",
-                        body={"ip": "127.0.0.1", "port": A_NET}, headers=b.admin())
-        check("重连：A 重启后 B 重新连接 200", code == 200, str(code))
-        settle(8.0)
-        row = find_tunnel(b, "node-a")
-        check("重连：本地端口恢复", bool(row) and row.get("state") == "listening", str(row))
+        deadline = time.time() + 25
+        row = None
+        while time.time() < deadline:
+            row = find_tunnel(b, "node-a")
+            if row and row.get("state") == "listening":
+                break
+            time.sleep(1.0)
+        check("重连：A 重启后自动恢复端口（无需手动连接）",
+              bool(row) and row.get("state") == "listening", str(row))
     finally:
         for inst in (a, b, c, d):
             inst.stop()

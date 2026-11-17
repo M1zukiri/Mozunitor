@@ -709,6 +709,12 @@ class State:
                                "latency_ms": None, "snapshot": prev.get("snapshot"),
                                "snap_at": prev.get("snap_at")}
 
+    def prune_peers(self, keep: set[str]) -> None:
+        """节点被忘记/移出配置后，旧快照不能继续留在设备栏冒充在线。"""
+        with self.lock:
+            for pid in [pid for pid in self.peers if pid not in keep]:
+                del self.peers[pid]
+
     def record_probe(self, sid: str, status: str, latency: float, detail: str) -> None:
         with self.lock:
             prev = self.probes.get(sid)
@@ -1284,7 +1290,9 @@ def peer_poll_loop() -> None:
     """
     while True:
         t0 = time.time()
-        for peer in effective_peers():
+        peers = effective_peers()
+        STATE.prune_peers({str(peer.get("id") or peer.get("url")) for peer in peers})
+        for peer in peers:
             pid = str(peer.get("id") or peer["url"])
             try:
                 t1 = time.time()
@@ -3397,6 +3405,21 @@ def mesh_snapshot() -> dict:
     }
 
 
+def _self_net_url() -> str:
+    """本机网络入口地址；对端拿它保存「从哪台节点打过来」。"""
+    if not (NETWORK_CFG.enabled and NETWORK_CFG.bind):
+        return ""
+    return f"https://{NETWORK_CFG.bind}:{NETWORK_CFG.port}"
+
+
+def _mesh_prune_self_peers() -> None:
+    """清掉旧版本留下的自身记录/把本机地址写成对端地址的脏记录。"""
+    own_url = _self_net_url()
+    for rec in SECURITY.mesh_peers.list():
+        if rec.id == NODE_ID or (own_url and str(rec.url or "").rstrip("/") == own_url):
+            SECURITY.mesh_peers.forget(rec.id)
+
+
 def _mesh_auth(peer: dict) -> dict:
     """向对端证明身份；token 缓存到过期前 30 s。失败抛异常，由调用方标记离线。"""
     pid = str(peer.get("id") or "")
@@ -3413,7 +3436,7 @@ def _mesh_auth(peer: dict) -> dict:
     res = mesh_client.authenticate(
         url, node_id=NODE_ID, node_name=NODE_NAME, account=SECURITY.account,
         client_fp=SECURITY.identity.fingerprint(), expected_fp=fp,
-        want_control=True)
+        want_control=True, client_url=_self_net_url())
     info = {"token": str(res.get("token") or ""),
             "scope": str(res.get("scope") or "read"),
             "fp": str(res.get("tls_fp") or fp), "expires_at": now + 540.0}
@@ -3473,6 +3496,7 @@ def mesh_start() -> None:
         return
     if not SECURITY.account.exists():
         return
+    _mesh_prune_self_peers()
     if MESH_DISCOVERY is None and MESH_DISCOVERY_ON:
         opts = DiscoveryOptions(
             node_id=NODE_ID, node_name=NODE_NAME, version=SERVER_VERSION,
@@ -5492,6 +5516,11 @@ class Handler(BaseHTTPRequestHandler):
         if not cid or not read_proof:
             self._send(400, {"error": "缺少节点 id 或读证明"})
             return
+        if cid == NODE_ID:
+            self._send(400, {"error": "节点 id 与本机冲突"})
+            return
+        if curl and not curl.startswith("https://"):
+            curl = ""
         if not nonce or not SECURITY.mesh_challenges.consume(nonce):
             SECURITY.limiter.fail(key)
             self._send(401, {"error": "挑战不存在或已过期"})
@@ -5607,7 +5636,7 @@ class Handler(BaseHTTPRequestHandler):
             res = mesh_client.authenticate(
                 url, node_id=NODE_ID, node_name=NODE_NAME, account=SECURITY.account,
                 client_fp=SECURITY.identity.fingerprint(), expected_fp=fp,
-                want_control=True)
+                want_control=True, client_url=_self_net_url())
         except mesh_client.MeshError as exc:
             status = exc.status if exc.status in (400, 401, 403, 429) else 502
             self._send(status, {"error": exc.message})

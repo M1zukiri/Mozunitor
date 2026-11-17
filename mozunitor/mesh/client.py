@@ -57,8 +57,12 @@ def challenge(url: str, node: dict, expected_fp: str = "") -> dict:
 
 def authenticate(url: str, *, node_id: str, node_name: str, account,
                  client_fp: str, expected_fp: str = "",
-                 want_control: bool = True) -> dict:
-    """向对端证明「同用户名（读）」与「同口令（控制）」，返回会话与对端信息。"""
+                 want_control: bool = True, client_url: str = "") -> dict:
+    """向对端证明「同用户名（读）」与「同口令（控制）」，返回会话与对端信息。
+
+    ``url`` 是要连接的对方地址；``client_url`` 是本机在网络入口上的地址，
+    写进认证报文供对端持久化（不能拿对方地址冒充自己）。
+    """
     payload = challenge(url, {"id": node_id, "name": node_name}, expected_fp)
     nonce = str(payload.get("nonce") or "")
     server_id = str((payload.get("node") or {}).get("id") or "")
@@ -69,7 +73,8 @@ def authenticate(url: str, *, node_id: str, node_name: str, account,
                      if want_control else "")
     body = {
         "nonce": nonce,
-        "node": {"id": node_id, "name": node_name, "url": str(url), "fp": client_fp},
+        "node": {"id": node_id, "name": node_name, "url": str(client_url or ""),
+                 "fp": client_fp},
         "read_proof": read_proof,
         "control_proof": control_proof,
     }

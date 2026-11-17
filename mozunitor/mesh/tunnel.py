@@ -253,8 +253,10 @@ class TunnelManager:
 
     # ---------------------------------------------------------------- 编排
     def reconcile(self) -> None:
+        # 不按「上次是否在线」过滤：对端重启后旧 token 失效、在线标记为 False，
+        # 若因此跳过尝试就永远等不到自愈；失败会记进 _errors，代价只是一次超时。
         peers = [p for p in (self.get_peers() or [])
-                 if str(p.get("scope") or "") == "write" and p.get("online", True)]
+                 if str(p.get("scope") or "") == "write"]
         desired: set[tuple[str, str]] = set()
         taken = set()
         with self._lock:
