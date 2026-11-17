@@ -93,5 +93,6 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 ## 文档分工
 
 `README.md` 管使用；`docs/SPEC.md` 管设计依据与实测记录；`docs/SPEC-1.2.md` 管 1.2 节点互联与服务接入；
+`docs/SPEC-FILESHARE.md` 管文件共享、WebDAV 映射与同步；
 `docs/SERVICE-INTERFACE.md` 管服务 interface 契约与示例；`docs/MESH-TUNNEL.md` 管 mesh 隧道使用与排查；
 `docs/MIGRATION-1.1.md` 管 1.0 → 1.1 升级；`NOTES.md` 按日期追加进度与历史；本文件管硬约束与坑。

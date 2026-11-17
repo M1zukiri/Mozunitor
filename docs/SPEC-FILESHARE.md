@@ -1,0 +1,192 @@
+# SPEC-FILESHARE · 文件共享与映射
+
+> 面向实现与验收：文件共享复用 1.2 的 mesh 隧道，不新增发现、认证或网络入口；本机用
+> 一个 WebDAV 代理把远端共享目录映射成盘符，使任意 Win32 应用可以像普通目录一样选中。
+> 阶段一交付共享、浏览与映射；阶段二交付双向同步。
+
+## 1. 范围
+
+| 阶段 | 内容 |
+| --- | --- |
+| 一 | 本机共享声明、远端共享浏览、单盘符映射（只读/读写）、顶栏按钮与文件共享窗口 |
+| 二 | 本地目录 ↔ 远端共享目录的双向同步：冲突副本、删除传播、30 天归档 |
+
+不在范围：块级增量同步、文件版本历史、符号链接/挂载点的共享、跨账号（不同口令）访问。
+
+## 2. 传输：复用 mesh 隧道
+
+- 保留服务 id `fileshare`。它不写进 `services.json`，不出现在 `/api/mesh/services` 的服务目录里，
+  也不进隧道端口表。
+- 服务端 `Handler._handle_mesh_tunnel` 先判断 `service == "fileshare"`：命中则在该 HTTP 升级连接上
+  直接跑文件协议；其余服务的「查目录 → 连回环目标」逻辑不变，SSRF 边界不变。
+- 消费端用 `mesh_client.open_tunnel(peer_url, token, "fileshare")` 建一条长连接，按请求复用；
+  失败按 1 s / 2 s / 4 s 退避重连三次，之后该设备标记「不可达」。
+- 鉴权沿用隧道：`/api/mesh/tunnel` 要求写权限（同口令）。服务端从 `self._auth` 得到 peer id，
+  协议内不再传令牌；读级节点根本打不开隧道，因此看不到文件共享。
+- 一条连接同一时刻只处理一个请求；浏览与映射按需建连，同步阶段最多并行两条。
+
+### 2.1 协议 `mozf1`
+
+请求与响应都是「一行 UTF-8 JSON 头 + 可选二进制体」，二进制体长度由头部的 `body` 字段声明。
+
+```
+→ {"v":1,"op":"read","share":"docs","path":"a/b.bin","offset":0,"len":65536}\n
+← {"ok":true,"body":65536,"size":123456}\n
+  <65536 字节>
+```
+
+| op | 参数 | 响应 |
+| --- | --- | --- |
+| `hello` | — | `{ok, node:{id,name}, version, fileshare:1}` |
+| `shares` | — | `{ok, shares:[{id,name,access}]}` |
+| `list` | `share, path` | `{ok, entries:[{name,dir,size,mtime_ns}]}`，按名称排序，一次最多 5000 条 |
+| `stat` | `share, path` | `{ok, entry:{...}}` |
+| `read` | `share, path, offset, len` | 头部 `{ok, body, eof, size}` + 二进制体 |
+| `write` | `share, path, offset, size` | 二进制体随请求；`{ok, size}`；写临时文件后原子替换 |
+| `mkdir` | `share, path` | `{ok}` |
+| `move` | `share, path, to` | `{ok}` |
+| `delete` | `share, path` | `{ok}` |
+| `hash` | `share, path` | `{ok, sha256, size}`（阶段二） |
+
+错误统一为 `{ok:false, code, error}`：`E_AUTH`、`E_NOSHARE`、`E_NOTFOUND`、`E_TRAVERSAL`、
+`E_READONLY`、`E_IO`、`E_LIMIT`。
+
+- `path` 一律相对共享根、`/` 分隔的 UTF-8；服务端拒绝 `..`、盘符、反斜杠、空段与 NUL。
+- `read` 的 `len` 上限 1 MiB；`write` 超过 64 MiB 时分段，偏移由调用方维护。
+- 断连即失败，不自动重放写请求（避免重复写）；由上层重试整个文件。
+
+## 3. 服务端共享声明
+
+`.state/fileshare/shares.json`（真实配置，不入库）：
+
+```jsonc
+{"version": 1, "shares": [
+  {"id": "f3a1c2", "name": "文档", "path": "D:\\Docs",
+   "access": "write", "enabled": true}
+]}
+```
+
+- `id` 为 6 位 hex；`name` 1–32 字符；`access` 为 `read` 或 `write`。
+- 路径校验：绝对路径、存在且是目录；拒绝盘根、exe 所在目录、`.state` 及其子目录；
+  `realpath` 后必须仍在声明根内；从根到叶逐级检查 `FILE_ATTRIBUTE_REPARSE_POINT`；
+  两条共享的根互不包含。
+- 写回走原子替换（临时文件 + `os.replace`），并记审计 `fileshare_share_add/update/remove`。
+- 删除共享只影响声明，不动用户文件。
+- 共享列表只对能打开隧道的节点可见；不可用共享（路径不存在）在列表里标 `error`，读写返回 `E_IO`。
+
+## 4. 本机 WebDAV 代理与盘符
+
+### 4.1 端点
+
+- 只监听 `127.0.0.1:<port>`；端口默认 38101，被占用则顺延，落 `.state/fileshare/webdav.json`。
+- 根路径带 128 位随机令牌：`http://127.0.0.1:<port>/r/<token>/`。令牌启动时生成并持久化，
+  不使用账号口令、不发 Cookie。端点是回环、单用户资源：同用户进程本来就能访问映射盘，
+  其他用户拿不到令牌；跨机不可达。
+- 虚拟树按需组装，不落地成本地目录：
+
+```
+/r/<token>/                     设备列表（所有已认证节点）
+/r/<token>/<peer>/              该设备可访问的共享目录
+/r/<token>/<peer>/<share>/...   目录与文件
+```
+
+### 4.2 方法与语义
+
+| WebDAV | 行为 |
+| --- | --- |
+| `OPTIONS` | `DAV: 1, 2`；`Allow` 含完整方法集 |
+| `PROPFIND` depth 0/1 | 根/设备节点由内存清单生成；共享内部转隧道 `list`；目录 href 以 `/` 结尾 |
+| `GET` / `HEAD` | 转 `read`，支持单段 `Range`，回 `206` 与 `Content-Range` |
+| `PUT` | 收 `Content-Length` 或 `Transfer-Encoding: chunked` 的完整 body，写临时文件后转 `write` |
+| `DELETE` | 转 `delete` |
+| `MKCOL` | 转 `mkdir` |
+| `MOVE` | `Destination` 解析出目标路径，转 `move`；跨设备拒绝 `502` |
+| `LOCK` / `UNLOCK` | 返回一次性假锁令牌；不持久化（单用户、WebDAV 只用于写入前的握手） |
+| `PROPPATCH` | 回空 `207`；属性不持久化 |
+
+- 读写权限：`access=read` 的共享、或挂载时选了只读 → 写方法一律 `403`，不依赖前端置灰。
+- 离线设备：`PROPFIND`/`GET` 返回 `502`，资源管理器显示网络错误；设备恢复后下一次请求自动可用。
+- 路径安全：URL 先做百分号解码与 UTF-8 校验，再按第 3 节规则校验；任何越界返回 404，不泄露真实路径。
+
+### 4.3 盘符管理
+
+- 单盘符：根下每台设备一个文件夹，设备下是其共享目录。添加映射时由用户指定盘符
+  （默认建议 `Z:`，被占用就提示换一个），记在 `.state/fileshare/mount.json`。
+- 挂载：`net use <letter>: \\127.0.0.1@<port>\DavWWWRoot\r\<token>`（匿名，无需凭据）。
+- 启动时校验：端口或令牌变化、或 `net use` 列表里已无该盘符 → 先 `net use /delete` 再重挂；
+  状态与端口一致则不动。
+- 卸载：`net use <letter>: /delete /y`，清状态；失败如实上报 `net use` 原文。
+- 环境限制：盘符属于当前用户的登录会话。托盘形态满足；若 Mozunitor 由计划任务在非交互会话运行，
+  盘符不会出现在资源管理器，文档需提示。
+
+## 5. 面板 API
+
+全部走现有安全管线（写权限、CSRF、审计），只返回共享与目录元数据，不返回绝对路径。
+
+| 路由 | 方法 | 作用 |
+| --- | --- | --- |
+| `/api/fileshare/state` | GET | 本机共享、挂载状态、peer 在线与文件共享可用性 |
+| `/api/fileshare/share` | POST | `add` / `update` / `remove`，参数 id/name/path/access |
+| `/api/fileshare/browse` | GET | `peer`、`share`、`path`，经隧道列目录（窗口内浏览用） |
+| `/api/fileshare/mount` | POST | `letter`，创建盘符映射 |
+| `/api/fileshare/unmount` | POST | 删除盘符映射 |
+| `/api/fileshare/dialog` | POST | 由 pywebview `js_api.choose_folder()` 打开原生目录选择框；浏览器访问时前端回退为文本输入 |
+
+审计事件：`fileshare_share_add/update/remove`、`fileshare_mount/unmount`、
+`fileshare_browse_denied`。
+
+## 6. 前端
+
+- 顶栏顺序 `[时间] [文件共享] [刷新] [设置]`：`.status-stamp` 去掉 `margin-left:auto`，由新按钮承接；
+  窄屏下时间隐藏，按钮保留。
+- `#fileshare` 模态（与设置/添加设备同一套结构，约 1000×640，内部滚动）：
+  - 顶部：盘符状态（已挂载 `Z:` / 未挂载）、挂载/卸载、最近错误。
+  - 左列：本机共享卡片（名称、相对显示路径、只读/读写、启用开关、编辑/删除）；底部「＋ 添加共享目录」。
+  - 右列：设备卡片（绿色=可达，红色=不可达并显示最后一次成功时间），展开列出远端共享目录；
+    每个目录可「在窗口中浏览」；只读设备/目录不显示写操作。
+  - 只读会话：所有写按钮禁用并提示原因。
+  - 空状态：未创建账号、无共享、无在线设备分别给文案。
+- 添加流程：选择目录（原生对话框，回退文本输入并校验）→ 名称 → 权限 → 保存。
+- 刷新：窗口打开时 5 s 轮询 `/api/fileshare/state`，关闭即停；单次挂载/卸载后立即刷新。
+
+## 7. 同步（阶段二）
+
+- 同步任务 = 本机目录 ↔ 一个远端共享目录；不允许同一本地目录加入两个任务。
+- 每个任务一份 base 快照 `.state/fileshare/sync/<id>.json`（`path → {hash, size, mtime_ns, side}`）。
+- 三方比较：
+  - 只有一侧变化 → 传输；
+  - 两侧都变且 hash 不同 → 新者保留原名，旧者存为 `name.conflict-<节点名>-<时间>`；
+  - 一侧删除、另一侧未变 → 删除；
+  - 一侧删除、另一侧修改 → 保留修改并记冲突，不删除。
+- 写入统一「临时文件 + `os.replace`」，保留 mtime；临时文件与元数据目录不参与扫描。
+- 删除先进 `.state/fileshare/archive/<task>/<YYYY-MM-DD>/`，保留 30 天，窗口可恢复。
+- 触发：后台每 5 s 扫描（size+mtime 快路径，变化文件才哈希），窗口打开时 2 s；另有「立即同步」。
+- 进度：文件数/字节/速率/最近成功时间，经 `/api/fileshare/sync` 上报。
+- 远端只读 → 只允许拉取，窗口明确标注「只拉取」。
+
+## 8. 兼容
+
+- 1.2.x 节点收到 `fileshare` 隧道请求返回 404：表现为「该设备无文件共享」，不影响既有服务隧道。
+- 新节点通过 `hello` 的 `fileshare:1` 判断对端是否支持；不支持则设备卡片标灰，不发起请求。
+- `services.json`、既有 mesh 目录、端口表均不变。
+
+## 9. 已知限制
+
+- WebDAV 重定向器单文件上限由 `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters\FileSizeLimitInBytes`
+  控制，默认 50,000,000 字节；已在本机改为 4 GiB−1 并重启 WebClient。新机器需执行同一操作，
+  否则超过 50 MB 的文件读写报 `The file size exceeds the limit allowed`。
+- 大目录列举受 WebDAV 重定向器性能限制；列举仍走隧道单请求，不会预取整棵树。
+- 端点是匿名回环：依赖随机令牌与「同用户」信任边界，不做跨用户隔离。
+- 盘符只在交互会话可见；服务会话/非交互计划任务下不可见。
+- 仅同一账号（同口令）节点可访问文件；不同用户名节点看不到文件共享。
+
+## 10. 验收
+
+- `tools/fileshare_selftest.py`：两实例 A/B；B 共享临时目录，A 经隧道 `shares/list/read/write/mkdir/move/delete`；
+  路径穿越、只读写入、越界 share、断线重连全部拒绝或恢复。
+- `tools/fileshare_webdav_selftest.py`：拉起代理指向一个假 peer，验证 PROPFIND/GET/PUT/DELETE/MKCOL/MOVE/
+  Range/LOCK、只读 403、离线 502、令牌错误 404；不依赖真实盘符。
+- `tools/ui_fileshare_check.py`：顶栏按钮、窗口打开、添加共享（文本路径回退）、设备绿/红、展开远端目录、
+  只读会话禁用、1280×720 无横向溢出。
+- 手工验收：资源管理器与 Word/记事本通过 `Z:` 打开、保存远端文件；断网后报错、恢复后可用；
+  卸载后盘符消失。
