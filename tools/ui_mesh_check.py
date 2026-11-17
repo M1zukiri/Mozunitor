@@ -128,7 +128,8 @@ def main() -> int:
     env = dict(os.environ)
     env.update({"MOZU_CONFIG": str(cfg), "MOZU_STATE_DIR": str(state),
                 "MOZU_ACTION_LOG": str(tmp / "actions.jsonl"),
-                "MOZU_NET_CATEGORY": "Private", "PYTHONIOENCODING": "utf-8"})
+                "MOZU_NET_CATEGORY": "Private", "PYTHONIOENCODING": "utf-8",
+                "MOZU_LAUNCH_TOKEN": "ui-launch-token-0001"})
     log = (tmp / "server.log").open("ab")
     proc = subprocess.Popen([sys.executable, "-u", str(ROOT / "monitor_server.py")],
                             cwd=str(ROOT), env=env, stdout=log, stderr=log)
@@ -203,6 +204,22 @@ def main() -> int:
                 check("布局：1280×720 无横向溢出", no_overflow)
                 page.screenshot(path=str(tmp / "board-1280.png"))
                 ctx.close()
+
+                # 壳内 launch token：自动登录；会话过期后由 authFetch 静默续期，不弹登录层
+                ctx3 = browser.new_context(viewport={"width": 1440, "height": 900})
+                page3 = ctx3.new_page()
+                page3.goto(base + "#launch=ui-launch-token-0001")
+                page3.wait_for_selector("#board .svc", state="attached", timeout=20000)
+                check("壳：launch token 自动登录", not page3.is_visible("#gate"))
+                page3.evaluate(
+                    "() => { const s = window.__mozunitor.sessionInfo();"
+                    " return fetch('/api/session/logout', {method: 'POST',"
+                    " headers: {'Content-Type': 'application/json',"
+                    " 'X-Mozunitor-CSRF': s.csrf}, body: '{}'}); }")
+                page3.wait_for_function(
+                    "async () => (await fetch('/api/session')).ok", timeout=15000)
+                check("壳：会话过期后自动续期", not page3.is_visible("#gate"))
+                ctx3.close()
 
                 ctx2 = browser.new_context(viewport={"width": 1440, "height": 900})
                 page2 = ctx2.new_page()

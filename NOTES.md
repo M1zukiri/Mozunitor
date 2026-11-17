@@ -318,3 +318,13 @@
   service_interface 17 PASS、ui 15 PASS（含添加设备入口/弹窗/只读禁用）。
 - 待办：M1K 当前 Tailscale offline，到机后执行防火墙放行（用户已授权：删 `mozunitor` 入站
   Block、加 TCP/UDP Allow），并重装本次构建做真机连接验证；M1K 侧仍是前一版 1.2.0 构建，需同步。
+
+## 2026-11-17 · 托盘会话自动续期
+
+- 现象：托盘窗口隔夜后弹登录层。原因：会话 TTL 30 分钟，而 launch token 只在页面首次加载时
+  交换一次；隔夜后轮询 401，旧逻辑直接弹登录。
+- 修复：`static/js/api.js` 在页面内存保留 launch token，`authFetch` 遇 401 先静默调用
+  `/api/session/launch` 续期再重试；登录层文案说明「托盘窗口自动登录，浏览器直接访问需口令，
+  本机只留口令按旧路径」。
+- 验收：`ui_mesh_check` 新增「壳：launch token 自动登录」「壳：会话过期后自动续期」两断言，
+  17 PASS；本机生产 1.2.0 重启后 `launch_ok` 已记录。

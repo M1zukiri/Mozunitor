@@ -6,6 +6,10 @@ export const IS_LOOPBACK = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(l
 
 const SESSION = { scope: '', csrf: '', node: null, version: '', setup_done: false };
 
+/* 壳内 launch token 只留在本页内存，用于会话过期后静默续期；不写 localStorage/URL。 */
+let LAUNCH_TOKEN = '';
+let RENEWING = null;
+
 export function sessionInfo() { return SESSION; }
 
 /* 只读会话：用户名对、口令留空登录得到 scope=read；写类控件据此禁用。 */
@@ -34,9 +38,37 @@ export function authHeaders() {
   return {};
 }
 
-/* 兼容旧调用名：验收脚本与 board/side 仍用 authFetch。 */
+/* 兼容旧调用名：验收脚本与 board/side 仍用 authFetch。
+   401 先尝试用壳 launch token 静默续期（会话 TTL 30 分钟，托盘窗口不该因此弹登录）。 */
 export async function authFetch(url, opt) {
-  return apiFetch(url, opt);
+  let r = await apiFetch(url, opt);
+  if (r.status === 401 && LAUNCH_TOKEN) {
+    const ok = await renewSession();
+    if (ok) r = await apiFetch(url, opt);
+  }
+  return r;
+}
+
+async function launchSession(token) {
+  const r = await apiFetch('/api/session/launch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
+  if (!r.ok) return false;
+  setSession(await readJSON(r));
+  return true;
+}
+
+async function renewSession() {
+  if (!LAUNCH_TOKEN) return false;
+  if (RENEWING) return RENEWING;
+  RENEWING = (async () => {
+    const ok = await launchSession(LAUNCH_TOKEN);
+    if (!ok) LAUNCH_TOKEN = '';
+    return ok;
+  })().finally(() => { RENEWING = null; });
+  return RENEWING;
 }
 
 async function readJSON(r) {
@@ -61,15 +93,11 @@ export async function bootstrap() {
   const needsSetup = !!(status && status.needs_setup);
 
   if (launch) {
-    const r = await apiFetch('/api/session/launch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: launch }),
-    });
-    if (r.ok) {
-      setSession(await readJSON(r));
+    LAUNCH_TOKEN = launch;
+    if (await launchSession(launch)) {
       return { needsSetup, session: SESSION, status, launch };
     }
+    LAUNCH_TOKEN = '';
   }
   const r = await apiFetch('/api/session');
   if (r.ok) {
