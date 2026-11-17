@@ -32,6 +32,7 @@ import {
 } from './js/actions.js';
 import { bindMeshEvents } from './js/mesh.js';
 import { bindAddDevice } from './js/adddevice.js';
+import { bindFileshare, fileshareOpen, closeFileshare } from './js/fileshare.js';
 
 const $ = (s) => document.querySelector(s);
 const coreIssues = (d) => localItems(d).filter((it) => tierOf(it) === 'core' && itemBad(it));
@@ -550,6 +551,7 @@ function bindEvents() {
     }
     if (e.key !== 'Escape') return;
     if (confirmOpen()) { settleConfirm(false); return; }
+    if (fileshareOpen()) { closeFileshare(); return; }
     if (settingsOpen()) { closeSettings(); return; }
     if (SEL) sideClose();
   });
@@ -590,6 +592,7 @@ bindConfirm();
 bindEvents();
 bindMeshEvents(refreshAfterMesh);
 bindAddDevice(refreshAfterMesh);
+bindFileshare();
 document.addEventListener('mozu:open-account', () => {
   openSettings();
   renderSettingsPage();

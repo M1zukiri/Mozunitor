@@ -51,7 +51,9 @@ body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto
 }
 .stat[data-tone="bad"] { border-color: var(--shell-danger); color: var(--shell-danger); }
 .stat[data-tone="warn"] { border-color: var(--amber); color: var(--amber); }
-.status-stamp { margin-left: auto; font-size: 11px; color: var(--shell-dim); font-variant-numeric: tabular-nums; }
+.status-stamp { font-size: 11px; color: var(--shell-dim); font-variant-numeric: tabular-nums; }
+/* 文件共享按钮承接右侧对齐：时间靠左，往后依次是文件共享 / 刷新 / 设置。 */
+#fileshare-open { margin-left: auto; }
 .statusbar .btn-sm {
   min-width: 64px; height: 26px; padding: 0 10px; font-size: 12px;
   background: transparent; border-color: var(--shell-dim); color: var(--shell-ink);
@@ -658,4 +660,98 @@ pre.optext.prose { font-family: inherit; font-size: 12px; line-height: 1.65; }
 }
 #side-body textarea:focus, .opform textarea:focus {
   outline: 2px solid var(--amber); outline-offset: -2px;
+}
+
+/* ---------------------------------------------------------------- 文件共享（1.3） */
+/* 文件共享窗口：顶部盘符状态、左右两列（本机共享 / 设备与共享）、内联添加表单。
+   所有颜色取 theme.css 的 token，换皮不需要动这里。 */
+.fileshare { z-index: 74; }
+/* 删除共享要压确认层：确认层必须在所有模态之上（否则点不到「确认」）。 */
+#confirm { z-index: 88; }
+.fs-box { width: min(1000px, 100%); max-height: 92vh; }
+.fs-body { gap: 10px; }
+.fs-ro { margin: 0; }
+.fs-status-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.fs-status-row .hint { font-size: 11px; color: var(--ink-soft); }
+.fs-err { min-height: 1.2em; margin: 0; font-size: 12px; color: var(--red-ink); }
+.fs-letter { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-soft); }
+.fs-letter input {
+  width: 46px; height: 28px; padding: 0 6px; text-align: center; text-transform: uppercase;
+  border: 2px solid var(--edge); background: var(--panel-3); color: var(--ink);
+  font: inherit; font-size: 13px;
+}
+.fs-letter input:focus { outline: 2px solid var(--amber); outline-offset: -2px; }
+
+.fs-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: start; }
+.fs-col {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  padding: 8px 10px; border: 2px solid var(--edge); background: rgba(255, 255, 255, .16);
+}
+.fs-col-head {
+  display: flex; align-items: baseline; gap: 8px;
+  padding-bottom: 4px; border-bottom: 1px solid rgba(15, 26, 28, .3);
+}
+.fs-col-head h3 { font-size: 12px; font-weight: 700; letter-spacing: .06em; }
+.fs-col-head .count {
+  margin-left: auto; font-size: 11px; color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+.fs-list { display: flex; flex-direction: column; gap: 6px; min-height: 0; max-height: 42vh; overflow-y: auto; }
+.fs-list .empty { padding: 8px 2px; }
+
+.fs-share {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 6px 8px; border: 1px solid var(--edge); background: var(--panel-3);
+}
+.fs-share-main { flex: 1; min-width: 0; }
+.fs-share-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; }
+.fs-path {
+  margin-top: 2px; font-family: var(--mono); font-size: 10.5px; color: var(--ink-faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.fs-share-err { margin-top: 2px; font-size: 11px; color: var(--red-ink); }
+
+.fs-device { padding: 6px 8px; border: 1px solid var(--edge); background: var(--panel-3); }
+.fs-device.off { opacity: .62; }
+.fs-device-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.fs-device-name {
+  min-width: 0; font-size: 12.5px; font-weight: 700;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.fs-device-meta { margin-left: auto; font-size: 10.5px; color: var(--ink-faint); white-space: nowrap; }
+.fs-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+.fs-dot[data-state="on"] { background: var(--ok); }
+.fs-remote-shares { margin-top: 4px; }
+.fs-remote-shares summary { cursor: pointer; font-size: 10.5px; color: var(--ink-faint); }
+.fs-remote-shares .empty { padding: 4px 0; }
+.fs-remote-share {
+  display: flex; align-items: center; gap: 6px;
+  padding: 2px 0 2px 10px; font-size: 11.5px;
+  border-top: 1px solid rgba(15, 26, 28, .15);
+}
+.fs-remote-share:first-of-type { border-top: 0; }
+.fs-remote-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.fs-add { padding-top: 6px; border-top: 1px solid rgba(15, 26, 28, .3); }
+.fs-form-fields { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.fs-field { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--ink-soft); }
+.fs-field-label { font-size: 10px; letter-spacing: .12em; color: var(--ink-faint); }
+.fs-field input, .fs-field select {
+  width: 100%; min-width: 0; height: 30px; padding: 0 7px;
+  border: 2px solid var(--edge); background: var(--panel-3); color: var(--ink);
+  font: inherit; font-size: 12px;
+}
+.fs-field input:focus, .fs-field select:focus { outline: 2px solid var(--amber); outline-offset: -2px; }
+.fs-path-row { display: flex; gap: 6px; min-width: 0; }
+.fs-path-row input { flex: 1; min-width: 0; }
+.fs-msg { min-height: 1.1em; margin: 0; font-size: 11.5px; color: var(--ink-soft); }
+.fs-msg[data-tone="bad"] { color: var(--red-ink); }
+.fs-msg[data-tone="warn"] { color: var(--warn-ink); }
+.fs-msg[data-tone="ok"] { color: var(--ok-ink); }
+.fs-form-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.fs-unavailable { color: var(--red-ink); }
+
+@media (max-width: 860px) {
+  .fs-cols { grid-template-columns: minmax(0, 1fr); }
+  .fs-list { max-height: none; }
 }

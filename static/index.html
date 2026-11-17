@@ -41,6 +41,7 @@ try {
     <span class="stat" id="stat-peers" data-tone="muted">对端 —</span>
   </div>
   <span class="status-stamp" id="stamp">—</span>
+  <button id="fileshare-open" class="btn btn-sm" type="button">文件共享</button>
   <button id="refresh" class="btn btn-sm" type="button">刷新</button>
   <button id="open-settings" class="btn btn-sm" type="button">设置</button>
 </header>
@@ -145,6 +146,16 @@ try {
       <button id="adddev-close" class="modal-close" type="button" aria-label="关闭">×</button>
     </div>
     <div class="modal-body" id="adddev-body"></div>
+  </div>
+</div>
+
+<div id="fileshare" class="modal fileshare hidden" hidden>
+  <div class="modal-box fs-box" role="dialog" aria-modal="true" aria-labelledby="fileshare-title">
+    <div class="modal-head">
+      <h2 id="fileshare-title">文件共享</h2>
+      <button id="fileshare-close" class="modal-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body fs-body" id="fileshare-body"></div>
   </div>
 </div>
 
