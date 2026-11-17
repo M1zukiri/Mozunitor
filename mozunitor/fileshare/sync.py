@@ -32,6 +32,9 @@ STATES = ("idle", "scanning", "transferring", "waiting", "retrying",
           "paused", "error")
 MAX_ATTEMPTS = 5
 BACKOFF_S = (5.0, 30.0, 120.0, 600.0)
+GAP_TIERS = ((5000, 5.0), (50000, 30.0), (None, 60.0))
+MANIFEST_PAGE_LIMIT = 2000
+REMOTE_FETCH_ROUNDS = 5
 
 
 class SyncError(ValueError):
@@ -40,6 +43,18 @@ class SyncError(ValueError):
 
 def _new_stats() -> dict:
     return {key: 0 for key in STAT_KEYS}
+
+
+def gap_for_count(count) -> float:
+    """按任务规模给出巡检间隔：≤5k → 5s，≤50k → 30s，更大 → 60s。"""
+    try:
+        size = max(0, int(count or 0))
+    except (TypeError, ValueError):
+        size = 0
+    for limit, gap in GAP_TIERS:
+        if limit is None or size <= limit:
+            return gap
+    return GAP_TIERS[-1][1]
 
 
 def _is_waiting_error(exc: Exception) -> bool:
@@ -315,6 +330,8 @@ class SyncEngine:
         self.xfer_dir = self.fileshare_dir / "xfer"
         self._lock = threading.RLock()
         self._retry: dict[str, int] = {}
+        self._remote_cache: dict[str, dict] = {}
+        self._scale: dict[str, int] = {}
         self._progress_map: dict[str, dict] = {}
         self._running: set[str] = set()
         self._stop = threading.Event()
@@ -414,6 +431,16 @@ class SyncEngine:
         finally:
             self._unclaim(task["id"])
 
+    def _task_gap(self, task_id: str) -> float:
+        with self._lock:
+            count = int(self._scale.get(task_id, 0) or 0)
+        return gap_for_count(count)
+
+    def _set_scale(self, task_id: str, local_count: int,
+                   remote_count: int) -> None:
+        with self._lock:
+            self._scale[task_id] = max(int(local_count), int(remote_count))
+
     def _tick(self) -> None:
         now = time.time()
         for task in self.store.list():
@@ -421,8 +448,10 @@ class SyncEngine:
                 continue
             if float(task.get("next_try") or 0) > now:
                 continue
-            if now - float(task.get("last_run") or 0) < RUN_GAP_S:
-                continue
+            if str(task.get("state") or "") != "waiting":
+                gap = self._task_gap(task["id"])
+                if now - float(task.get("last_run") or 0) < gap:
+                    continue
             if not self._claim(task["id"]):
                 continue
             self._spawn(task)
@@ -465,7 +494,9 @@ class SyncEngine:
                 raise SyncError("本地目录不存在")
             local = self._scan_local(local_root, base, tid)
             remote = self._scan_remote(client, task, base, tid, len(local))
-            plan = self._plan(local, remote, base, writable)
+            self._set_scale(tid, len(local), len(remote))
+            plan = self._plan(task, client, local_root, local, remote,
+                              base, writable)
             if plan:
                 self._set_task_state(tid, "transferring")
             self._progress(tid, total=len(plan), done=0)
@@ -557,133 +588,264 @@ class SyncEngine:
 
     # ------------------------------------------------------------ 扫描
     def _scan_local(self, root: Path, base: dict, tid: str) -> dict:
+        """os.scandir 递归收集元数据；hash 只从 base 快路径复用，不在这里读内容。"""
         entries: dict[str, dict] = {}
-        root_s = str(root)
-        for current, dirs, files in os.walk(root_s):
-            dirs[:] = [name for name in dirs
-                       if not _is_link(os.path.join(current, name))]
-            dirs.sort()
-            for name in sorted(files):
-                if name.endswith(PART_SUFFIX):
-                    continue
-                full = os.path.join(current, name)
-                if _is_link(full):
-                    continue
-                try:
-                    st = os.stat(full)
-                except OSError:
-                    continue
-                rel = os.path.relpath(full, root_s).replace(os.sep, "/")
-                size, mtime_ns = int(st.st_size), int(st.st_mtime_ns)
-                prev = base.get(rel)
-                if (prev and int(prev.get("size") or 0) == size
-                        and int(prev.get("mtime_ns") or 0) == mtime_ns):
-                    digest = str(prev.get("hash") or "")
-                    if not digest:
-                        digest = _hash_file(full)
-                else:
-                    digest = _hash_file(full)
-                entries[rel] = {"hash": digest, "size": size, "mtime_ns": mtime_ns}
-                self._progress(tid, phase="scan", done=len(entries))
+        stack: list[tuple[str, str]] = [(str(root), "")]
+        while stack:
+            current, prefix = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for item in it:
+                        try:
+                            if item.is_symlink():
+                                continue
+                            if item.is_dir(follow_symlinks=False):
+                                if _is_link(item.path):
+                                    continue
+                                rel = f"{prefix}/{item.name}" if prefix else item.name
+                                stack.append((item.path, rel))
+                                continue
+                            if item.name.endswith(PART_SUFFIX):
+                                continue
+                            st = item.stat(follow_symlinks=False)
+                            if int(getattr(st, "st_file_attributes", 0) or 0) \
+                                    & REPARSE_FLAG:
+                                continue
+                            rel = f"{prefix}/{item.name}" if prefix else item.name
+                            size, mtime_ns = int(st.st_size), int(st.st_mtime_ns)
+                            prev = base.get(rel)
+                            digest = ""
+                            if (prev and int(prev.get("size") or 0) == size
+                                    and int(prev.get("mtime_ns") or 0) == mtime_ns):
+                                digest = str(prev.get("hash") or "")
+                            entries[rel] = {"hash": digest, "size": size,
+                                            "mtime_ns": mtime_ns}
+                            self._progress(tid, phase="scan", done=len(entries))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
         return entries
+
+    def _fetch_manifest_pages(self, client, share: str, root: str, sig: str,
+                              count: int, tid: str):
+        rows: list[tuple[str, bool, int, int]] = []
+        cursor = 0
+        rounds = 0
+        while True:
+            reply = client.manifest_page(share, root, cursor=cursor, sig=sig,
+                                         limit=MANIFEST_PAGE_LIMIT)
+            if reply.get("reset"):
+                rounds += 1
+                if rounds > REMOTE_FETCH_ROUNDS:
+                    raise SyncError("远端清单频繁变化，本轮跳过")
+                sig = str(reply.get("sig") or sig)
+                rows = []
+                cursor = 0
+                self._progress(tid, phase="scan", done=0, total=count)
+                continue
+            page_sig = str(reply.get("sig") or sig)
+            if page_sig != sig:
+                rounds += 1
+                if rounds > REMOTE_FETCH_ROUNDS:
+                    raise SyncError("远端清单频繁变化，本轮跳过")
+                sig = page_sig
+                rows = []
+                cursor = 0
+                continue
+            for item in reply.get("entries") or []:
+                if not isinstance(item, dict):
+                    continue
+                rows.append((str(item.get("path") or ""),
+                             bool(item.get("dir")),
+                             int(item.get("size") or 0),
+                             int(item.get("mtime_ns") or 0)))
+            self._progress(tid, phase="scan", done=len(rows),
+                           total=max(count, len(rows)))
+            nxt = int(reply.get("next") or 0)
+            if not nxt:
+                return rows, sig
+            cursor = nxt
+
+    def _fetch_manifest(self, client, task: dict, tid: str):
+        """sig 不变复用内存清单；变化时分页重拉，返回 (rows, count, sig)。"""
+        share = str(task["share_id"])
+        root = str(task.get("remote_path") or "")
+        sig, count = client.manifest_sig(share, root)
+        cached = self._remote_cache.get(tid)
+        if (cached and cached.get("sig") == sig
+                and int(cached.get("count") or 0) == int(count)):
+            return cached["entries"], int(count), sig
+        rows, final_sig = self._fetch_manifest_pages(client, share, root, sig,
+                                                     count, tid)
+        with self._lock:
+            epoch = int((cached or {}).get("epoch") or 0) + 1
+            self._remote_cache[tid] = {"sig": final_sig, "entries": rows,
+                                       "count": len(rows), "epoch": epoch,
+                                       "at": time.time()}
+        return rows, len(rows), final_sig
 
     def _scan_remote(self, client, task: dict, base: dict, tid: str,
                      scanned: int) -> dict:
         share = str(task["share_id"])
         root = str(task.get("remote_path") or "")
         try:
-            rows, truncated = client.manifest(share, root)
+            rows, count, _sig = self._fetch_manifest(client, task, tid)
         except FileshareError as exc:
             if exc.code == "E_NOTFOUND":
                 if base:                                 # 不把「目录消失」当成远端全删
                     raise SyncError("远端同步目录不存在，本轮跳过") from exc
                 return {}
             raise
-        if truncated:
-            raise SyncError("远端文件过多，清单被截断")
         entries: dict[str, dict] = {}
-        for row in rows:
-            rel = str(row.get("path") or "").replace("\\", "/").strip("/")
+        for path, is_dir, size, mtime_ns in rows:
+            if is_dir:
+                continue
+            rel = path.replace("\\", "/").strip("/")
             parts = rel.split("/")
             if not rel or any(part in ("", ".", "..") for part in parts):
                 continue
             if parts[-1].endswith(PART_SUFFIX):
                 continue
-            size = int(row.get("size") or 0)
-            mtime_ns = int(row.get("mtime_ns") or 0)
             prev = base.get(rel)
+            digest = ""
             if (prev and int(prev.get("size") or 0) == size
                     and int(prev.get("mtime_ns") or 0) == mtime_ns):
                 digest = str(prev.get("hash") or "")
-            else:
-                digest = client.sha256(share, _join(root, rel))
             entries[rel] = {"hash": digest, "size": size, "mtime_ns": mtime_ns}
             self._progress(tid, phase="scan", done=scanned + len(entries),
-                           total=scanned + len(rows))
+                           total=scanned + max(count, len(entries)))
         return entries
 
     # ------------------------------------------------------------ 三方比较
-    def _plan(self, local: dict, remote: dict, base: dict, writable: bool) -> list[dict]:
+    @staticmethod
+    def _meta_same(meta: dict, ref: dict | None) -> bool:
+        """size+mtime 与基准一致即视为未变（不算 hash）。"""
+        return (ref is not None
+                and int(meta.get("size") or 0) == int(ref.get("size") or 0)
+                and int(meta.get("mtime_ns") or 0) == int(ref.get("mtime_ns") or 0))
+
+    def _hash_local(self, entry: dict, local_root: Path, rel: str) -> str:
+        digest = str(entry.get("hash") or "")
+        if not digest:
+            digest = _hash_file(local_root / rel.replace("/", os.sep))
+            entry["hash"] = digest
+        return digest
+
+    def _hash_remote(self, client, task: dict, entry: dict, rel: str) -> str:
+        digest = str(entry.get("hash") or "")
+        if not digest:
+            digest = client.sha256(str(task["share_id"]),
+                                   _join(str(task.get("remote_path") or ""), rel))
+            entry["hash"] = digest
+        return digest
+
+    def _plan(self, task: dict, client, local_root: Path, local: dict,
+              remote: dict, base: dict, writable: bool) -> list[dict]:
         if not writable:
-            return self._plan_pull(local, remote, base)
+            return self._plan_pull(client, task, local, remote, base)
         plan: list[dict] = []
         for rel in sorted(set(local) | set(remote) | set(base)):
             left, right, prev = local.get(rel), remote.get(rel), base.get(rel)
             if left is not None and right is not None:
                 if prev is None:
-                    if left["hash"] == right["hash"]:
+                    if int(left["size"]) != int(right["size"]):
+                        plan.append(self._conflict(rel, left, right))
+                    elif int(left["mtime_ns"]) == int(right["mtime_ns"]):
                         plan.append({"op": "adopt", "rel": rel,
                                      "local": left, "remote": right})
                     else:
-                        plan.append(self._conflict(rel, left, right))
+                        lh = self._hash_local(left, local_root, rel)
+                        rh = self._hash_remote(client, task, right, rel)
+                        if lh == rh:
+                            plan.append({"op": "adopt", "rel": rel,
+                                         "local": left, "remote": right})
+                        else:
+                            plan.append(self._conflict(rel, left, right))
                     continue
-                local_changed = left["hash"] != str(prev.get("hash") or "")
-                remote_changed = right["hash"] != str(prev.get("hash") or "")
-                if not local_changed and not remote_changed:
+                local_same = self._meta_same(left, prev)
+                remote_same = self._meta_same(right, prev)
+                if local_same and remote_same:
                     continue
-                if local_changed and not remote_changed:
-                    plan.append({"op": "push", "rel": rel, "local": left})
-                elif remote_changed and not local_changed:
-                    plan.append({"op": "pull", "rel": rel, "remote": right})
-                elif left["hash"] == right["hash"]:
-                    plan.append({"op": "adopt", "rel": rel,
-                                 "local": left, "remote": right})
+                prev_hash = str(prev.get("hash") or "")
+                if local_same:                           # 远端变化
+                    rh = self._hash_remote(client, task, right, rel)
+                    if prev_hash and rh == prev_hash:
+                        plan.append({"op": "adopt", "rel": rel,
+                                     "local": left, "remote": right})
+                    else:
+                        plan.append({"op": "pull", "rel": rel, "remote": right})
+                elif remote_same:                        # 本地变化
+                    lh = self._hash_local(left, local_root, rel)
+                    if prev_hash and lh == prev_hash:
+                        plan.append({"op": "adopt", "rel": rel,
+                                     "local": left, "remote": right})
+                    else:
+                        plan.append({"op": "push", "rel": rel, "local": left})
                 else:
-                    plan.append(self._conflict(rel, left, right))
+                    lh = self._hash_local(left, local_root, rel)
+                    rh = self._hash_remote(client, task, right, rel)
+                    if lh == rh:
+                        plan.append({"op": "adopt", "rel": rel,
+                                     "local": left, "remote": right})
+                    elif prev_hash and lh == prev_hash:
+                        plan.append({"op": "pull", "rel": rel, "remote": right})
+                    elif prev_hash and rh == prev_hash:
+                        plan.append({"op": "push", "rel": rel, "local": left})
+                    else:
+                        plan.append(self._conflict(rel, left, right))
             elif left is not None:
                 if prev is None:
                     plan.append({"op": "push", "rel": rel, "local": left})
-                elif left["hash"] == str(prev.get("hash") or ""):
+                elif self._meta_same(left, prev):
                     plan.append({"op": "delete_local", "rel": rel, "entry": prev})
-                else:                                    # 远端删除、本地修改：保留修改
-                    plan.append({"op": "push", "rel": rel, "local": left,
-                                 "conflict": True})
+                else:
+                    lh = self._hash_local(left, local_root, rel)
+                    if str(prev.get("hash") or "") and lh == str(prev["hash"]):
+                        plan.append({"op": "delete_local", "rel": rel,
+                                     "entry": prev})
+                    else:                                # 远端删除、本地修改：保留修改
+                        plan.append({"op": "push", "rel": rel, "local": left,
+                                     "conflict": True})
             elif right is not None:
                 if prev is None:
                     plan.append({"op": "pull", "rel": rel, "remote": right})
-                elif right["hash"] == str(prev.get("hash") or ""):
+                elif self._meta_same(right, prev):
                     plan.append({"op": "delete_remote", "rel": rel})
-                else:                                    # 本地删除、远端修改：保留修改
-                    plan.append({"op": "pull", "rel": rel, "remote": right,
-                                 "conflict": True})
+                else:
+                    rh = self._hash_remote(client, task, right, rel)
+                    if str(prev.get("hash") or "") and rh == str(prev["hash"]):
+                        plan.append({"op": "delete_remote", "rel": rel})
+                    else:                                # 本地删除、远端修改：保留修改
+                        plan.append({"op": "pull", "rel": rel, "remote": right,
+                                     "conflict": True})
             else:
                 plan.append({"op": "forget", "rel": rel})
         return plan
 
-    def _plan_pull(self, local: dict, remote: dict, base: dict) -> list[dict]:
+    def _plan_pull(self, client, task: dict, local: dict, remote: dict,
+                   base: dict) -> list[dict]:
         plan: list[dict] = []
         for rel in sorted(set(local) | set(remote) | set(base)):
             left, right, prev = local.get(rel), remote.get(rel), base.get(rel)
             if right is not None:
-                if (prev is None or left is None
-                        or right["hash"] != str(prev.get("hash") or "")):
+                if prev is None:
                     plan.append({"op": "pull", "rel": rel, "remote": right})
+                elif self._meta_same(right, prev):
+                    if left is None:
+                        plan.append({"op": "pull", "rel": rel, "remote": right})
+                else:
+                    rh = self._hash_remote(client, task, right, rel)
+                    if str(prev.get("hash") or "") and rh == str(prev["hash"]):
+                        plan.append({"op": "refresh_remote", "rel": rel,
+                                     "remote": right})
+                    else:
+                        plan.append({"op": "pull", "rel": rel, "remote": right})
             elif prev is not None:
                 if left is None:
                     plan.append({"op": "forget", "rel": rel})
-                elif left["hash"] != str(prev.get("hash") or ""):
-                    continue                             # 本地改动：只拉取时不处理
-                else:
+                elif left["size"] == int(prev.get("size") or 0) \
+                        and int(left["mtime_ns"]) == int(prev.get("mtime_ns") or 0):
                     plan.append({"op": "delete_local", "rel": rel, "entry": prev})
         return plan
 
@@ -707,13 +869,15 @@ class SyncEngine:
             try:
                 self._apply_action(task, client, local_root, base, action, stats,
                                    tid, xfer)
-                self._xfer_drop(xfer, action["rel"])
+                if action["rel"] in xfer:
+                    self._xfer_drop(xfer, action["rel"])
+                    self._save_xfer(tid, xfer)
             except Exception as exc:                     # noqa: BLE001 —— 单文件失败继续
                 errors.append(f"{action['rel']}：{exc}")
                 attempts = self._bump_attempts(xfer, action["rel"], action["op"])
                 max_attempts = max(max_attempts, attempts)
+                self._save_xfer(tid, xfer)
             self._progress(tid, done=index + 1, _resume_done=0, _resume_total=0)
-            self._save_xfer(tid, xfer)
         return max_attempts
 
     def _apply_action(self, task: dict, client, local_root: Path, base: dict,
@@ -724,9 +888,13 @@ class SyncEngine:
         op = action["op"]
         local_file = local_root / rel.replace("/", os.sep)
         if op == "adopt":
-            right = action["remote"]
-            base[rel] = {"hash": right["hash"], "size": int(right["size"]),
+            left, right = action["local"], action["remote"]
+            digest = str(right.get("hash") or left.get("hash") or "")
+            base[rel] = {"hash": digest, "size": int(right["size"]),
                          "mtime_ns": int(right["mtime_ns"])}
+            if int(left.get("mtime_ns") or 0) != int(right.get("mtime_ns") or 0):
+                self._align_mtime(local_file, int(left.get("mtime_ns") or 0),
+                                  int(right.get("mtime_ns") or 0))
             return
         if op == "forget":
             base.pop(rel, None)
@@ -735,9 +903,11 @@ class SyncEngine:
             left = action["local"]
             remote_rel = _join(root, rel)
             self._ensure_remote_dirs(client, share, remote_rel)
-            sent = self._push_file(client, share, remote_rel, local_file,
-                                   int(left["size"]), str(left["hash"]),
-                                   int(left["mtime_ns"]), xfer, tid, rel)
+            sent, sent_hash = self._push_file(
+                client, share, remote_rel, local_file, int(left["size"]),
+                str(left["hash"]), int(left["mtime_ns"]), xfer, tid, rel)
+            if sent_hash and not str(left.get("hash") or ""):
+                left["hash"] = sent_hash
             mtime_ns = self._remote_mtime(client, share, remote_rel,
                                           int(left["mtime_ns"]))
             self._align_mtime(local_file, int(left["mtime_ns"]), mtime_ns)
@@ -752,9 +922,11 @@ class SyncEngine:
         if op == "pull":
             right = action["remote"]
             remote_rel = _join(root, rel)
-            got = self._pull_file(client, share, remote_rel, local_file,
-                                  int(right["size"]), int(right["mtime_ns"]),
-                                  str(right["hash"]), xfer, tid, rel)
+            got, got_hash = self._pull_file(
+                client, share, remote_rel, local_file, int(right["size"]),
+                int(right["mtime_ns"]), str(right["hash"]), xfer, tid, rel)
+            if got_hash and not str(right.get("hash") or ""):
+                right["hash"] = got_hash
             base[rel] = {"hash": right["hash"], "size": int(right["size"]),
                          "mtime_ns": int(right["mtime_ns"])}
             stats["files"] += 1
@@ -762,6 +934,11 @@ class SyncEngine:
             if action.get("conflict"):
                 stats["conflicts"] += 1
             self._add_bytes(tid, got)
+            return
+        if op == "refresh_remote":
+            right = action["remote"]
+            base[rel] = {"hash": right["hash"], "size": int(right["size"]),
+                         "mtime_ns": int(right["mtime_ns"])}
             return
         if op == "delete_local":
             if local_file.exists():
@@ -786,14 +963,19 @@ class SyncEngine:
     def _push_file(self, client, share: str, remote_rel: str, local_file: Path,
                    size: int, sha256: str = "", mtime_ns: int = 0,
                    xfer: dict | None = None, tid: str = "",
-                   rel: str = "") -> int:
-        """上传本地文件；xfer 非 None 时按远端分片续传，返回本次新传字节数。"""
+                   rel: str = "") -> tuple[int, str]:
+        """上传本地文件；返回 (本次新传字节数, 从 0 起传的完整 sha256 或 "")。"""
         start = 0
-        if xfer is not None and rel:
+        resumable = bool(xfer is not None and rel and size > CHUNK)
+        if resumable:
             record = xfer.get(rel) or {}
             same = (str(record.get("dir") or "") == "up"
-                    and int(record.get("size") or 0) == size
-                    and str(record.get("sha256") or "") == sha256)
+                    and int(record.get("size") or 0) == size)
+            if same:
+                if sha256:
+                    same = str(record.get("sha256") or "") == sha256
+                else:                                    # 懒哈希：用 size+mtime 认身份
+                    same = int(record.get("mtime_ns") or 0) == int(mtime_ns)
             if same:
                 try:
                     part = int(client.part(share, remote_rel))
@@ -803,21 +985,22 @@ class SyncEngine:
                     start = part
             else:
                 xfer.pop(rel, None)
+        digest = hashlib.sha256()
         if size == 0:
             client.write(share, remote_rel, 0, 0, b"")
-            if xfer is not None and rel:
+            if resumable:
                 xfer.pop(rel, None)
-            return 0
-        if xfer is not None and rel:
+            return 0, digest.hexdigest()
+        if resumable:
             self._xfer_touch(xfer, rel, tid=tid, dir="up", offset=start,
                              size=size, mtime_ns=mtime_ns, sha256=sha256)
             self._progress(tid, _resume_done=start, _resume_total=size)
         if start == size:
             # 分片已完整但没来得及 rename：补一个零字节收尾写触发原子替换
             client.write(share, remote_rel, size, size, b"")
-            if xfer is not None and rel:
+            if resumable:
                 xfer.pop(rel, None)
-            return 0
+            return 0, ""
         offset = start
         with open(local_file, "rb") as handle:
             handle.seek(offset)
@@ -825,25 +1008,28 @@ class SyncEngine:
                 block = handle.read(min(CHUNK, size - offset))
                 if not block:
                     raise SyncError("本地文件在同步过程中变短")
+                digest.update(block)
                 client.write(share, remote_rel, offset, size, block)
                 offset += len(block)
-                if xfer is not None and rel:
+                if resumable:
                     self._xfer_touch(xfer, rel, tid=tid, dir="up", offset=offset,
                                      size=size, mtime_ns=mtime_ns, sha256=sha256)
                 self._progress(tid, _resume_done=offset, _resume_total=size)
-        if xfer is not None and rel:
+        if resumable:
             xfer.pop(rel, None)
-        return offset - start
+        full = digest.hexdigest() if start == 0 else ""
+        return offset - start, full
 
     def _pull_file(self, client, share: str, remote_rel: str, local_file: Path,
                    size: int, mtime_ns: int, sha256: str = "",
                    xfer: dict | None = None, tid: str = "",
-                   rel: str = "") -> int:
-        """下载远端文件；xfer 非 None 时按本地分片续传，返回本次新拉字节数。"""
+                   rel: str = "") -> tuple[int, str]:
+        """下载远端文件；返回 (本次新拉字节数, 从 0 起拉取的完整 sha256 或 "")。"""
         local_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = local_file.with_name(local_file.name + PART_SUFFIX)
         start = 0
-        if xfer is not None and rel:
+        resumable = bool(xfer is not None and rel and size > CHUNK)
+        if resumable:
             record = xfer.get(rel) or {}
             same = (str(record.get("dir") or "") == "down"
                     and int(record.get("size") or 0) == size
@@ -864,6 +1050,7 @@ class SyncEngine:
                              size=size, mtime_ns=mtime_ns, sha256=sha256)
             self._progress(tid, _resume_done=start, _resume_total=size)
         written = start
+        digest = hashlib.sha256()
         with open(tmp, "ab" if start else "wb") as handle:
             while written < size:
                 data, _total, _eof = client.read(share, remote_rel, written,
@@ -871,8 +1058,9 @@ class SyncEngine:
                 if not data:
                     raise SyncError("远端文件提前结束")
                 handle.write(data)
+                digest.update(data)
                 written += len(data)
-                if xfer is not None and rel:
+                if resumable:
                     self._xfer_touch(xfer, rel, tid=tid, dir="down",
                                      offset=written, size=size,
                                      mtime_ns=mtime_ns, sha256=sha256)
@@ -883,9 +1071,10 @@ class SyncEngine:
                 os.utime(local_file, ns=(mtime_ns, mtime_ns))
             except OSError:
                 pass
-        if xfer is not None and rel:
+        if resumable:
             xfer.pop(rel, None)
-        return written - start
+        full = digest.hexdigest() if start == 0 else ""
+        return written - start, full
 
     @staticmethod
     def _align_mtime(path: Path, expected_mtime_ns: int, mtime_ns: int) -> None:
@@ -937,15 +1126,19 @@ class SyncEngine:
         if action["op"] == "conflict_local_win":
             # 远端旧版改名为冲突副本，再把本地新版本推上去
             client.move(share, remote_rel, remote_conf)
-            sent = self._push_file(client, share, remote_rel, local_src,
-                                   int(left["size"]), str(left["hash"]),
-                                   int(left["mtime_ns"]))
+            sent, sent_hash = self._push_file(
+                client, share, remote_rel, local_src, int(left["size"]),
+                str(left["hash"]), int(left["mtime_ns"]))
+            if sent_hash and not str(left.get("hash") or ""):
+                left["hash"] = sent_hash
             canonical_mtime = self._remote_mtime(client, share, remote_rel,
                                                  int(right["mtime_ns"]))
             self._align_mtime(local_src, int(left["mtime_ns"]), canonical_mtime)
-            got = self._pull_file(client, share, remote_conf, local_conf,
-                                  int(right["size"]), int(right["mtime_ns"]),
-                                  str(right["hash"]))
+            got, got_hash = self._pull_file(
+                client, share, remote_conf, local_conf, int(right["size"]),
+                int(right["mtime_ns"]), str(right["hash"]))
+            if got_hash and not str(right.get("hash") or ""):
+                right["hash"] = got_hash
             base[rel] = {"hash": left["hash"], "size": int(left["size"]),
                          "mtime_ns": canonical_mtime}
             base[conf_rel] = {"hash": right["hash"], "size": int(right["size"]),
@@ -954,12 +1147,16 @@ class SyncEngine:
             # 本地旧版改名为冲突副本，再拉远端新版本覆盖
             local_conf.parent.mkdir(parents=True, exist_ok=True)
             os.replace(local_src, local_conf)
-            got = self._pull_file(client, share, remote_rel, local_src,
-                                  int(right["size"]), int(right["mtime_ns"]),
-                                  str(right["hash"]))
-            sent = self._push_file(client, share, remote_conf, local_conf,
-                                   int(left["size"]), str(left["hash"]),
-                                   int(left["mtime_ns"]))
+            got, got_hash = self._pull_file(
+                client, share, remote_rel, local_src, int(right["size"]),
+                int(right["mtime_ns"]), str(right["hash"]))
+            if got_hash and not str(right.get("hash") or ""):
+                right["hash"] = got_hash
+            sent, sent_hash = self._push_file(
+                client, share, remote_conf, local_conf, int(left["size"]),
+                str(left["hash"]), int(left["mtime_ns"]))
+            if sent_hash and not str(left.get("hash") or ""):
+                left["hash"] = sent_hash
             conf_mtime = self._remote_mtime(client, share, remote_conf,
                                             int(left["mtime_ns"]))
             try:
@@ -1134,8 +1331,6 @@ class SyncEngine:
             if not isinstance(row, dict):
                 continue
             digest = str(row.get("hash") or "")
-            if not digest:
-                continue
             try:
                 base[str(rel)] = {"hash": digest,
                                   "size": int(row.get("size") or 0),

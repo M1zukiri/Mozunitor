@@ -9,15 +9,23 @@ import hashlib
 import json
 import os
 import socket
+import threading
+import time
 
 from .shares import ShareError, ShareStore
 
 PROTO = 1
-MAX_HEADER = 65536
+MAX_HEADER = 8 * 1024 * 1024          # 分页清单单页最多 2 万条，头部需放宽
 MAX_CHUNK = 1024 * 1024
 MAX_LIST = 5000
 WRITE_OPS = {"write", "mkdir", "move", "delete"}
 PART_SUFFIX = ".mozu-part"
+REPARSE_FLAG = 0x400
+MANIFEST_TTL_S = 30.0
+MANIFEST_PAGE_DEFAULT = 2000
+MANIFEST_PAGE_MAX = 20000
+MANIFEST_OLD_LIMIT = 20000
+MANIFEST_CACHE_MAX = 4
 
 
 class FileshareError(RuntimeError):
@@ -38,6 +46,107 @@ def _err(code: str, message: str) -> dict:
     return {"ok": False, "code": code, "error": message}
 
 
+
+# ---------------------------------------------------------------- 递归快照缓存
+_MANIFEST_LOCK = threading.Lock()
+_MANIFEST_CACHE: dict[tuple[str, str], dict] = {}
+_SHARE_EPOCH: dict[str, int] = {}
+
+
+def _manifest_key(share_id: str, rel: str) -> tuple[str, str]:
+    parts = [part for part in str(rel or "").split("/") if part]
+    return str(share_id), "/".join(parts)
+
+
+def _invalidate_manifest(share_id: str) -> None:
+    """共享发生写/删/建目录/移动后调用：epoch 自增并丢弃该共享的快照。"""
+    sid = str(share_id)
+    with _MANIFEST_LOCK:
+        _SHARE_EPOCH[sid] = int(_SHARE_EPOCH.get(sid, 0)) + 1
+        for key in [key for key in _MANIFEST_CACHE if key[0] == sid]:
+            _MANIFEST_CACHE.pop(key, None)
+
+
+def _walk_manifest(target: str) -> list[tuple[str, bool, int, int]]:
+    """递归元数据快照：条目 (path, dir, size, mtime_ns)；含空目录。"""
+    rows: list[tuple[str, bool, int, int]] = []
+    stack: list[tuple[str, str]] = [(target, "")]
+    while stack:
+        current, prefix = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for item in it:
+                    try:
+                        if item.is_symlink():
+                            continue
+                        if item.is_dir(follow_symlinks=False):
+                            st = item.stat(follow_symlinks=False)
+                            if int(getattr(st, "st_file_attributes", 0) or 0) \
+                                    & REPARSE_FLAG:
+                                continue
+                            rel = f"{prefix}/{item.name}" if prefix else item.name
+                            rows.append((rel, True, 0, 0))
+                            stack.append((item.path, rel))
+                            continue
+                        if item.name.endswith(PART_SUFFIX):
+                            continue
+                        st = item.stat(follow_symlinks=False)
+                        if int(getattr(st, "st_file_attributes", 0) or 0) \
+                                & REPARSE_FLAG:
+                            continue
+                        rel = f"{prefix}/{item.name}" if prefix else item.name
+                        rows.append((rel, False, int(st.st_size),
+                                     int(st.st_mtime_ns)))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    rows.sort(key=lambda row: row[0])
+    return rows
+
+
+def _manifest_digest(entries: list[tuple[str, bool, int, int]]) -> str:
+    hasher = hashlib.sha256()
+    for path, _is_dir, size, mtime_ns in entries:
+        hasher.update(path.encode("utf-8", "surrogatepass"))
+        hasher.update(b"\0")
+        hasher.update(str(size).encode("ascii", "replace"))
+        hasher.update(b"\0")
+        hasher.update(str(mtime_ns).encode("ascii", "replace"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
+def _manifest_record(share: dict, target: str, rel: str) -> dict:
+    """取 (share,path) 的快照；epoch 变了或超过 TTL 就重建。"""
+    sid = str(share.get("id") or "")
+    key = _manifest_key(sid, rel)
+    while True:
+        with _MANIFEST_LOCK:
+            epoch = int(_SHARE_EPOCH.get(sid, 0))
+            record = _MANIFEST_CACHE.get(key)
+            if (record is not None and record.get("epoch") == epoch
+                    and time.time() - float(record.get("built_at") or 0)
+                    <= MANIFEST_TTL_S):
+                return record
+        entries = _walk_manifest(target)
+        built_at = time.time()
+        record = {"entries": entries, "sig": _manifest_digest(entries),
+                  "epoch": epoch, "built_at": built_at,
+                  "count": len(entries)}
+        with _MANIFEST_LOCK:
+            if int(_SHARE_EPOCH.get(sid, 0)) != epoch:
+                continue                                   # 构建期间有写入，重来
+            _MANIFEST_CACHE[key] = record
+            if len(_MANIFEST_CACHE) > MANIFEST_CACHE_MAX:
+                stale = [k for k, v in _MANIFEST_CACHE.items()
+                         if time.time() - float(v.get("built_at") or 0)
+                         > MANIFEST_TTL_S * 4]
+                for k in stale:
+                    _MANIFEST_CACHE.pop(k, None)
+            return record
+
+
 # ---------------------------------------------------------------- 服务端
 def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
               archive=None) -> tuple[dict, bytes]:
@@ -47,7 +156,7 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
     if op == "shares":
         return {"ok": True, "shares": store.public_list()}, b""
     if op not in ("list", "stat", "read", "write", "mkdir", "move", "delete", "hash",
-                  "manifest", "part"):
+                  "manifest", "manifest_sig", "manifest_page", "part"):
         raise FileshareError("E_OP", f"未知操作：{op}")
 
     share, target = store.resolve(str(req.get("share") or ""), str(req.get("path") or ""))
@@ -61,11 +170,39 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
         offset = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
         return {"ok": True, "offset": int(offset)}, b""
 
+    if op in ("manifest_sig", "manifest_page"):
+        if not os.path.isdir(target):
+            raise FileshareError("E_NOTFOUND", "目录不存在")
+        record = _manifest_record(share, target, rel)
+        if op == "manifest_sig":
+            return {"ok": True, "sig": record["sig"],
+                    "count": int(record["count"])}, b""
+        limit = int(req.get("limit") or MANIFEST_PAGE_DEFAULT)
+        if not (1 <= limit <= MANIFEST_PAGE_MAX):
+            raise FileshareError("E_LIMIT", "分页条数超限")
+        want = str(req.get("sig") or "")
+        if want and want != record["sig"]:
+            return {"ok": False, "reset": True, "sig": record["sig"]}, b""
+        rows = record["entries"]
+        total = len(rows)
+        cursor = max(0, int(req.get("cursor") or 0))
+        if cursor > total:
+            cursor = total
+        chunk = rows[cursor:cursor + limit]
+        entries = [{"path": path, "dir": bool(is_dir), "size": int(size),
+                    "mtime_ns": int(mtime_ns)}
+                   for path, is_dir, size, mtime_ns in chunk]
+        nxt = cursor + len(chunk)
+        if nxt >= total:
+            nxt = 0
+        return {"ok": True, "entries": entries, "sig": record["sig"],
+                "next": int(nxt)}, b""
+
     if op == "manifest":
         if not os.path.isdir(target):
             raise FileshareError("E_NOTFOUND", "目录不存在")
-        limit = int(req.get("limit") or 20000)
-        if not (1 <= limit <= 50000):
+        limit = int(req.get("limit") or MANIFEST_OLD_LIMIT)
+        if not (1 <= limit <= MANIFEST_OLD_LIMIT):
             raise FileshareError("E_LIMIT", "清单条数超限")
         rows: list[dict] = []
         truncated = False
@@ -156,10 +293,12 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
         done = empty or (bool(total) and offset + len(body) >= total)
         if done:
             os.replace(part, target)
+            _invalidate_manifest(share["id"])
         return {"ok": True, "offset": offset + len(body), "done": done}, b""
 
     if op == "mkdir":
         os.makedirs(target, exist_ok=True)
+        _invalidate_manifest(share["id"])
         return {"ok": True}, b""
 
     if op == "move":
@@ -174,6 +313,7 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
         if os.path.exists(dst):
             _archive_safe(archive, dst_share, str(req.get("to") or ""))
         os.replace(target, dst)
+        _invalidate_manifest(share["id"])
         return {"ok": True}, b""
 
     if op == "delete":
@@ -183,6 +323,7 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
             os.rmdir(target)
         else:
             os.remove(target)
+        _invalidate_manifest(share["id"])
         return {"ok": True}, b""
 
     if op == "hash":
@@ -303,7 +444,9 @@ class FileshareClient:
         self._sock = sock
         self._reader = sock.makefile("rb")
 
-    def request(self, op: str, *, body: bytes = b"", **params) -> tuple[dict, bytes]:
+    def _exchange(self, op: str, *, body: bytes = b"",
+                  **params) -> tuple[dict, bytes]:
+        """发一次请求并读响应；ok=false 也原样返回（分页 reset 需要）。"""
         header = {"v": PROTO, "op": op, **params}
         if body:
             header["body"] = len(body)
@@ -322,18 +465,22 @@ class FileshareClient:
                 reply = json.loads(line.decode("utf-8"))
                 size = int(reply.get("body") or 0)
                 data = _read_exact(self._reader, size) if size else b""
-                if not reply.get("ok"):
-                    raise FileshareError(str(reply.get("code") or "E_IO"),
-                                         str(reply.get("error") or "请求失败"))
+                if not isinstance(reply, dict):
+                    raise ValueError("响应不是 JSON 对象")
                 return reply, data
-            except FileshareError:
-                raise
             except (OSError, ValueError) as exc:
                 last = exc
                 self.close()
                 if attempt == 1:
                     break
         raise FileshareError("E_CONN", f"隧道不可用：{last}")
+
+    def request(self, op: str, *, body: bytes = b"", **params) -> tuple[dict, bytes]:
+        reply, data = self._exchange(op, body=body, **params)
+        if not reply.get("ok"):
+            raise FileshareError(str(reply.get("code") or "E_IO"),
+                                 str(reply.get("error") or "请求失败"))
+        return reply, data
 
     # ------------------------------------------------------------ 便捷封装
     def hello(self) -> dict:
@@ -353,6 +500,21 @@ class FileshareClient:
         reply, _ = self.request("manifest", share=share, path=path)
         rows = [e for e in (reply.get("entries") or []) if isinstance(e, dict)]
         return rows, bool(reply.get("truncated"))
+
+    def manifest_sig(self, share: str, path: str = "") -> tuple[str, int]:
+        """递归快照签名与条目数（含目录）。"""
+        reply, _ = self.request("manifest_sig", share=share, path=path)
+        return str(reply.get("sig") or ""), int(reply.get("count") or 0)
+
+    def manifest_page(self, share: str, path: str = "", cursor: int = 0,
+                      sig: str | None = None, limit: int = 2000) -> dict:
+        """分页清单；返回原始响应（ok=false + reset 表 cache 失效需从头拉）。"""
+        params = {"share": share, "path": path, "cursor": int(cursor),
+                  "limit": int(limit)}
+        if sig:
+            params["sig"] = str(sig)
+        reply, _ = self._exchange("manifest_page", **params)
+        return reply
 
     def part(self, share: str, path: str) -> int:
         """返回远端 ``.mozu-part`` 已写入的字节数，没有分片返回 0。"""
