@@ -75,9 +75,10 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 ## 测试与验收
 
 - 提交前必跑（全部 exit 0）：`python tools\security_selftest.py`、`python tools\security_http_selftest.py`、
-  `python tools\mesh_selftest.py`、`python tools\service_interface_selftest.py`；改过 `.ps1` 再跑
-  `python tools\check_bom.py`。前端改动跑 `python tools\ui_mesh_check.py`（Playwright/Edge，
-  含 1440×900 与 1280×720 无横向溢出断言）。
+  `python tools\mesh_selftest.py`、`python tools\mesh_discovery_selftest.py`、`python tools\service_interface_selftest.py`；
+  改过 `.ps1` 再跑 `python tools\check_bom.py`。前端改动跑 `python tools\ui_mesh_check.py`（Playwright/Edge，
+  含 1440×900 与 1280×720 无横向溢出断言）；`mesh_discovery_selftest.py` 覆盖发现→红点→添加设备窗口→
+  连接→设备栏/隧道的完整 UI 流程。
 - 回归用隔离实例：`MOZU_CONFIG` / `MOZU_STATE_DIR` / `MOZU_ACTION_LOG` 指向 `temp/`（已 gitignore），独立端口；不碰真实 `services.json`、不写真实运维日志。
 - mesh 双实例测试必须显式配不同 `mesh.discovery.port` 或关闭发现（同一 UDP 端口会冲突）。
 - 契约改动先跑 `python tools\validate_services.py --config services.example.json`，再跑两个 selftest。

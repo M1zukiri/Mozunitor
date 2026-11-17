@@ -333,4 +333,16 @@
 - 修复 mesh 地址与自愈：认证报文上报本机网络入口地址（旧实现误报对端地址，导致对端把本机
   URL 记成自己）；启动时清理自身记录/本机地址记录；忘记节点后同步移除设备栏旧快照；隧道
   巡检不再按上次 online 过滤，对端重启后凭账号自动重建端口（无需手动连接）。
-- 最终测试：security 187、http 69、mesh 22、service_interface 17、ui 17，全部 PASS。
+- 最终测试：security 188、http 69、mesh 22、service_interface 17、ui 17、mesh_discovery 16，全部 PASS。
+
+## 2026-11-17 · 发现/连接/窗口测试补齐
+
+- 新增 `tools/mesh_discovery_selftest.py`：双实例端到端 —— A 收 B 公告进入候选 → 自身公告被过滤 →
+  按钮红点 → 添加设备窗口（候选行、手动非法地址提示）→ 连接为 write → B 的 panel 出现在本机端口表
+  且 HTTP 200 → 设备栏出现 B → 红点消失。同机无法双绑同一 UDP 端口，测试用 A 单绑 + 测试进程注入
+  B 公告，等价覆盖接收/解析/候选路径。
+- `security_selftest` 增加「发现：Tailnet 枚举进入候选」：fake lister + fake probe 覆盖
+  `100.64.0.0/10` 枚举分支，不发真实网络请求。
+- 测试矩阵：`mesh_selftest` 管认证/权限/隧道/端口/忘记/重启自愈；`mesh_discovery_selftest` 管发现与
+  添加设备 UI 全链路；`ui_mesh_check` 管入口/弹窗/只读/launch 自动续期；`security_selftest` 管发现
+  解析与自身过滤。

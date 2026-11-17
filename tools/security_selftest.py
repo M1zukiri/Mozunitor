@@ -749,6 +749,24 @@ class DiscoveryTests(unittest.TestCase):
         check("发现：自身公告不入候选",
               all(c.get("id") != "node-a" for c in disc.snapshot()))
 
+    def test_tailnet_sweep(self):
+        opts = discovery_mod.DiscoveryOptions(
+            node_id="node-a", node_name="A", version="Mozunitor/1.2.0",
+            port=8443, tls_fp="A" * 64)
+        disc = discovery_mod.Discovery(
+            opts, tailscale_lister=lambda: [("node-b", "100.64.0.9"),
+                                            ("public", "8.8.8.8")])
+        disc._probe = lambda _url: {
+            "proto": 1,
+            "node": {"id": "node-b", "name": "B", "version": "Mozunitor/1.2.0"},
+            "port": 8443, "tls_fp": "E" * 64,
+        }
+        disc._sweep_tailnet()
+        cands = disc.snapshot()
+        check("发现：Tailnet 枚举进入候选",
+              any(c.get("id") == "node-b" and c.get("source") == "tailnet"
+                  and c.get("ip") == "100.64.0.9" for c in cands), str(cands)[:160])
+
 
 class AccountStateTests(unittest.TestCase):
     def test_state_login_tiers(self):
