@@ -548,3 +548,16 @@
   两侧设备栏现在分别是「本机 m1zukiri / m1kbox」与「本机 m1kbox / m1zukiri」。
 - 1.3.7 已部署两台（旧 `Mozunitor-1.3.6.exe` 备份）；报告建议的「管理员身份或改用户会话托管」才能
   真正重启 Session 0 进程，未代替管理员改计划任务。
+
+## 2026-11-18 · 1.3.8：设置页提权
+
+- 设置新增「权限」：显示当前权限；「以管理员身份重启」用 `ShellExecuteW("runas")` 发起 UAC，
+  新实例带 `--elevated-start --takeover-pid <旧 pid>` 等待旧进程退出后接管；「启动时提权」偏好存
+  `.state/app-prefs.json`，下次启动自动弹 UAC（UAC 被拒则继续以标准权限启动）。
+- 终止/重启失败若判定为权限拒绝，动作结果带 `needs_elevation=true`，前端结果条与 toast 直接提示
+  去 设置 → 权限 提权。
+- 接口：`GET /api/elevation` 读状态；`POST /api/elevation` 保存 `elevate_on_start` 或请求
+  `elevate_now`（仅本机管理员；测试用 `MOZU_NO_ELEVATE=1` 返回 409）。
+- 验证：两台 GET/POST 提权状态与偏好均通；M1K `ollama` 重启返回 `ok=False needs_elevation=True`；
+  `security_http_selftest`、`ui_fileshare_check` 73 PASS。
+- 1.3.8 已部署两台（旧 `Mozunitor-1.3.7.exe` 备份）；真实 UAC 交互留人工验收。
