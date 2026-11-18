@@ -51,6 +51,41 @@ def _nonempty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def kill_entry(entry: object) -> dict | None:
+    """按名清理的一项归一成 ``{"name", "path_contains"}``；非法返回 None。
+
+    字符串=只按进程名匹配（旧写法）；对象可加 ``path_contains`` 限定可执行文件的
+    路径子串 —— 同名不同路径的进程（两个 ``llama-server.exe``）靠它区分归属。
+    """
+    if isinstance(entry, str):
+        name = entry.strip()
+        return {"name": name, "path_contains": ""} if name else None
+    if not isinstance(entry, dict):
+        return None
+    if not _nonempty_str(entry.get("name")):
+        return None
+    path = entry.get("path_contains")
+    if path is None:
+        return {"name": entry["name"].strip(), "path_contains": ""}
+    if not _nonempty_str(path):
+        return None
+    return {"name": entry["name"].strip(), "path_contains": path.strip()}
+
+
+def kill_entries(raw: object) -> list[dict]:
+    """``kill_first`` / ``kill_first_remote`` 的归一形式；非法项丢弃、重复项去重。"""
+    if isinstance(raw, (str, dict)):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict] = []
+    for item in raw:
+        norm = kill_entry(item)
+        if norm and norm not in out:
+            out.append(norm)
+    return out
+
+
 def _http_url(value: object) -> bool:
     if not _nonempty_str(value):
         return False
@@ -224,8 +259,9 @@ def _validate_kind_required(spec: dict, path: str, kind: str, errors: list[str])
         return
     if kind == "kill_process":
         names = spec.get("names")
-        if not isinstance(names, list) or not names or not all(_nonempty_str(n) for n in names):
-            errors.append(f"{path}.names: kill_process 必须提供非空的进程名数组")
+        if not isinstance(names, list) or not names or not all(kill_entry(n) for n in names):
+            errors.append(f"{path}.names: kill_process 必须提供非空的进程名数组"
+                          f"（进程名字符串，或 {{name, path_contains}}）")
         return
     field = _START_FIELD[kind]
     if not _nonempty_str(spec.get(field)):
@@ -575,10 +611,10 @@ def _stop_from_class(spec: object) -> dict | None:
             return None
         out["kill_port"] = port
     elif kind == "kill_process":
-        names = spec.get("names")
-        if not isinstance(names, list) or not names or not all(_nonempty_str(n) for n in names):
+        names = kill_entries(spec.get("names"))
+        if not names:
             return None
-        out["kill_first"] = [n.strip() for n in names]
+        out["kill_first"] = names
     else:
         return None
     if _nonempty_str(spec.get("warn")):

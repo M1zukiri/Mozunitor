@@ -602,3 +602,17 @@
   增加 `--env K=V` 传参并用 `CREATE_NO_WINDOW` 启动子进程，ollama/proxy 不再经过 cmd。
 - 验证：进程树为 WMI → pythonw(logwrap) → ollama / proxy，无 cmd/powershell 残留；11434/11435
   正常监听，日志继续写入（ollama 231 KB / proxy 28 KB）。
+
+## 2026-11-18 · 1.3.11：按名清理限定路径（远端 P0-3）
+
+- 问题（M1K 实测）：`ollama.stop.kill_first` 为 `["llama-server", "ollama app"]`，按名匹配会连
+  Bonsai 的 runner 一起杀掉（两个进程都叫 `llama-server.exe`，路径分别是
+  `...\Programs\Ollama\lib\ollama\` 与 `D:\LLMdeploy\bonsai2\bin\`）。Bonsai 驻留时终止 ollama
+  会连带卸掉它的模型。
+- 修复：`kill_first` / `kill_first_remote` 的每项可写成 `{"name": ..., "path_contains": ...}`；
+  字符串形式保持不变（仅按名）。带路径的项在 PowerShell 侧按 `Path` 子串（不区分大小写）筛选，
+  路径读不到的进程不终止，结果里单独报 `path unreadable`。契约 `kill_process.names` 同步接受对象。
+- 内存统计（`freed_mb`）与「先杀」展示行也按同一规则过滤/格式化。
+- 验证：`service_interface_selftest` 新增三条纯契约断言与一条端到端断言（两个同名同用途的
+  `cmd.exe` 拷贝，只终止路径匹配的那个）；另用生成片段在本机实跑，确认路径不匹配的进程存活。
+- 剩余边界：预检（`terminate`）仍只看 `kill_port` 属主 PID，按名清理的进程不参与预检。

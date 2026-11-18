@@ -264,7 +264,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.10"
+SERVER_VERSION = "Mozunitor/1.3.11"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -1871,8 +1871,43 @@ def start_remote(r: dict, steps: list) -> None:
         steps.append({"t": "启动", "msg": f"Start-ScheduledTask {r['name']} → {out or err}"})
 
 
-def _name_list(names) -> str:
-    return ",".join("'" + str(n) + "'" for n in names)
+def _kill_labels(entries) -> str:
+    """配置里 ``kill_first`` 的可读形式：按名的照写，带路径的标出限定条件。"""
+    return "、".join(
+        e["name"] + (f"（路径含 {e['path_contains']}）" if e["path_contains"] else "")
+        for e in contract.kill_entries(entries))
+
+
+def _kill_filter_ps(entries: list[dict]) -> str:
+    """按名清理的 PowerShell 片段：带 ``path_contains`` 的项只终止路径匹配的进程。
+
+    同名不同路径是实际存在的（Ollama 自带的 runner 与 Bonsai 的 runner 都叫
+    ``llama-server.exe``），只按名会连带杀掉别家的模型。路径读不到时**不终止**
+    并单独报出来 —— 读不到路径的进程通常也终止不了，宁可如实报「没匹配」。
+    """
+    specs = "; ".join(
+        "@{name='" + e["name"].replace("'", "''") + "'"
+        + ("; path='" + e["path_contains"].replace("'", "''") + "'"
+           if e["path_contains"] else "")
+        + "}" for e in entries)
+    return (
+        "$spec = @(" + specs + "); "
+        "$t = @(); $skip = @(); "
+        "foreach ($e in $spec) { "
+        "foreach ($x in @(Get-Process -Name $e.name -EA SilentlyContinue)) { "
+        "if (-not $e.path) { $t += $x; continue }; "
+        "$p = ''; try { $p = [string]$x.Path } catch {}; "
+        "if (-not $p) { $skip += $x.Id; continue }; "
+        "if ($p.ToLower().Contains($e.path.ToLower())) { $t += $x } } }; "
+        "$t = @($t | Sort-Object Id -Unique); "
+        "$ok = @(); $bad = @(); "
+        "foreach ($x in $t) { try { $x | Stop-Process -Force -ErrorAction Stop; $ok += $x.Id } "
+        "catch { $bad += ($x.Id.ToString() + '(' + $_.Exception.Message + ')') } }; "
+        "if ($bad.Count) { 'denied ' + ($bad -join '; ') } "
+        "elseif ($ok.Count) { 'killed ' + ($ok -join ',') } "
+        "elseif ($skip.Count) { 'no match (path unreadable: ' + ($skip -join ',') + ')' } "
+        "else { 'no process' }"
+    )
 
 
 def _mem_of(where: str, pids) -> int:
@@ -1884,35 +1919,36 @@ def _mem_of(where: str, pids) -> int:
     return sum(p.get("mem", 0) for p in procs if p["pid"] in wanted)
 
 
-def _pids_by_name(where: str, names) -> list[int]:
-    if not names:
+def _pids_by_name(where: str, entries) -> list[int]:
+    """进程表里与 kill 声明匹配的 pid；带路径限定的项按进程路径再筛一次。"""
+    ents = contract.kill_entries(entries)
+    if not ents:
         return []
-    target = set(names)
     with STATE.lock:
         procs = STATE.local["procs"] if where == "local" else STATE.remote["procs"]
-    return [p["pid"] for p in procs if p.get("name") in target]
+    out: list[int] = []
+    for p in procs:
+        name = p.get("name")
+        path = str(p.get("path") or "").lower()
+        for e in ents:
+            if name != e["name"]:
+                continue
+            if e["path_contains"] and e["path_contains"].lower() not in path:
+                continue
+            out.append(p["pid"])
+            break
+    return out
 
 
-def _local_kill_names(names) -> str:
-    out, err = run_ps_inline(
-        f"$p = Get-Process -Name {_name_list(names)} -EA SilentlyContinue; "
-        f"$ok = @(); $bad = @(); "
-        f"foreach ($x in $p) {{ try {{ $x | Stop-Process -Force -ErrorAction Stop; "
-        f"$ok += $x.Id }} catch {{ $bad += ($x.Id.ToString() + '(' + $_.Exception.Message + ')') }} }}; "
-        f"if ($bad.Count) {{ 'denied ' + ($bad -join '; ') }} "
-        f"elseif ($ok.Count) {{ 'killed ' + ($ok -join ',') }} else {{ 'no process' }}", timeout=30)
+def _local_kill_names(entries) -> str:
+    out, err = run_ps_inline(_kill_filter_ps(contract.kill_entries(entries)), timeout=30)
     return out or err
 
 
-def _remote_kill_names(names) -> str:
-    out, err = ssh_inline(
-        f"$ProgressPreference='SilentlyContinue'; "
-        f"$p = Get-Process -Name {_name_list(names)} -EA SilentlyContinue; "
-        f"$ok = @(); $bad = @(); "
-        f"foreach ($x in $p) {{ try {{ $x | Stop-Process -Force -ErrorAction Stop; "
-        f"$ok += $x.Id }} catch {{ $bad += ($x.Id.ToString() + '(' + $_.Exception.Message + ')') }} }}; "
-        f"if ($bad.Count) {{ 'denied ' + ($bad -join '; ') }} "
-        f"elseif ($ok.Count) {{ 'killed ' + ($ok -join ',') }} else {{ 'no process' }}", timeout=40)
+def _remote_kill_names(entries) -> str:
+    script = "$ProgressPreference='SilentlyContinue'; " + _kill_filter_ps(
+        contract.kill_entries(entries))
+    out, err = ssh_inline(script, timeout=40)
     return out or err
 
 
@@ -2005,10 +2041,10 @@ def do_stop(svc: dict) -> dict:
     # 顺序反了就永远停不掉——2026-09-17 实测踩到：杀完两个 serve，1.2 秒后端口又被占。
     if st.get("kill_first"):
         names = st["kill_first"]
-        steps.append({"t": "终止", "msg": f"本机守护进程 {'、'.join(names)} → {_local_kill_names(names)}"})
+        steps.append({"t": "终止", "msg": f"本机守护进程 {_kill_labels(names)} → {_local_kill_names(names)}"})
     if st.get("kill_first_remote"):
         names = st["kill_first_remote"]
-        steps.append({"t": "终止", "msg": f"远程守护进程 {'、'.join(names)} → {_remote_kill_names(names)}"})
+        steps.append({"t": "终止", "msg": f"远程守护进程 {_kill_labels(names)} → {_remote_kill_names(names)}"})
 
     def _kill_primary() -> str:
         if remote:
@@ -4435,7 +4471,8 @@ def _op_restart(svc: dict, op: dict) -> list:
     stop = svc.get("stop") or {}
     if stop:
         secs.append(_kv("终止方式", [
-            ("先杀", "、".join(stop.get("kill_first") or stop.get("kill_first_remote") or [])),
+            ("先杀", _kill_labels(stop.get("kill_first")
+                                   or stop.get("kill_first_remote") or [])),
             ("终止端口", stop.get("kill_port") or stop.get("kill_remote_port")),
             ("Windows 服务", stop.get("service") or stop.get("remote_service")),
             ("警告", stop.get("warn")),

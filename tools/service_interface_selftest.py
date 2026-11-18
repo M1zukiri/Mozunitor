@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,7 +61,8 @@ def start_stub():
     return srv, int(srv.server_address[1])
 
 
-def build_config(path: Path, *, stub_url: str, settings_file: Path) -> None:
+def build_config(path: Path, *, stub_url: str, settings_file: Path,
+                 kill_path: str = "") -> None:
     adv = {
         "id": "adv", "name": "Advanced", "group": "local", "tier": "normal",
         "interface": {
@@ -115,6 +117,12 @@ def build_config(path: Path, *, stub_url: str, settings_file: Path) -> None:
         "groups": [{"id": "local", "title": "本地"}],
         "services": [adv, bad],
     }
+    if kill_path:
+        cfg["services"].append({
+            "id": "killer", "name": "Killer", "group": "local", "tier": "optional",
+            "probe": {"kind": "tcp", "host": "127.0.0.1", "port": 1},
+            "stop": {"kill_first": [{"name": "cmd", "path_contains": kill_path}]},
+        })
     path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -172,6 +180,33 @@ def contract_checks() -> None:
     cat = contract.mesh_catalog({"services": [base]})
     check("契约：未 expose 不进目录", cat == [], str(cat))
 
+    # kill_process 的进程名可写成对象，用路径子串区分同名不同路径的进程
+    needle = "\\Ollama\\lib\\ollama\\"
+    scoped = {"id": "k", "name": "K", "group": "local",
+              "interface": {"version": 1, "lifecycle": {
+                  "status": {"probe": {"kind": "tcp", "host": "127.0.0.1", "port": 1}},
+                  "start": {"unsupported": "测试"},
+                  "restart": {"unsupported": "测试"},
+                  "stop": {"kind": "kill_process", "names": [
+                      {"name": "llama-server", "path_contains": needle}]}}}}
+    errs = contract.validate_service(scoped)
+    view = contract.normalize(scoped)["stop"]
+    check("契约：kill_process 对象名通过校验",
+          not errs and view.get("kill_first") == [
+              {"name": "llama-server", "path_contains": needle}],
+          f"{errs} {view}")
+    broken = json.loads(json.dumps(scoped))
+    broken["interface"]["lifecycle"]["stop"]["names"] = [{"path_contains": "x"}]
+    check("契约：kill_process 缺 name 报错",
+          any("names" in e for e in contract.validate_service(broken)),
+          str(contract.validate_service(broken)))
+    legacy_kill = contract.kill_entries(
+        ["llama-server", {"name": "llama-server", "path_contains": "x"}, "", {"path": "y"}])
+    check("契约：kill_first 旧写法保持兼容",
+          legacy_kill == [{"name": "llama-server", "path_contains": ""},
+                          {"name": "llama-server", "path_contains": "x"}],
+          str(legacy_kill))
+
 
 def main() -> int:
     print("=== service interface selftest (1.2) ===")
@@ -183,7 +218,18 @@ def main() -> int:
     settings_file = tmp / "demo-settings.json"
     settings_file.write_text(json.dumps({"demo": {"port": 11434, "value": 1}}),
                              encoding="utf-8")
-    build_config(cfg, stub_url=f"http://127.0.0.1:{stub_port}", settings_file=settings_file)
+    # 同名异路径的一对 cmd：把系统 cmd.exe 复制到两个临时目录，用路径限定区分
+    sys_cmd = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "cmd.exe"
+    kill_dir_a = tmp / "killa"
+    kill_dir_b = tmp / "killb"
+    kill_path = ""
+    if os.name == "nt" and sys_cmd.is_file():
+        for d in (kill_dir_a, kill_dir_b):
+            d.mkdir()
+            shutil.copy2(sys_cmd, d / "cmd.exe")
+        kill_path = str(kill_dir_a)
+    build_config(cfg, stub_url=f"http://127.0.0.1:{stub_port}", settings_file=settings_file,
+                 kill_path=kill_path)
     env = dict(os.environ)
     env.update({"MOZU_CONFIG": str(cfg), "MOZU_STATE_DIR": str(state),
                 "MOZU_ACTION_LOG": str(tmp / "actions.jsonl"),
@@ -251,6 +297,29 @@ def main() -> int:
                                    body={"id": "adv", "values": {"listen_port": 80}},
                                    headers=admin)
         check("声明式参数：越界被拒", code == 400, f"{code} {str(payload)[:120]}")
+
+        # 按名清理必须限定在声明的路径内：killb 下同名同用途的 cmd 不能被连带杀掉
+        if kill_path:
+            procs = [subprocess.Popen([str(d / "cmd.exe")], stdin=subprocess.PIPE,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                     for d in (kill_dir_a, kill_dir_b)]
+            time.sleep(1.5)
+            try:
+                code, payload = client.req("POST", "/api/stop", body={"id": "killer"},
+                                           headers=admin)
+                steps = json.dumps(payload.get("steps") or [], ensure_ascii=False)
+                time.sleep(1.0)
+                alive = [p.poll() is None for p in procs]
+                check("按名清理：只终止路径匹配的进程",
+                      code == 200 and alive == [False, True] and "killed" in steps,
+                      f"{code} alive={alive} {steps[-200:]}")
+            finally:
+                for p in procs:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+        else:
+            check("按名清理：跳过（没有可复制的 cmd.exe）", True, kill_path)
 
         security_log = state.parent / "logs" / "security.jsonl"
         actions_log = tmp / "actions.jsonl"
