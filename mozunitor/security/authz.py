@@ -135,6 +135,8 @@ ROUTES: tuple[Route, ...] = (
     _r("POST", r"^/api/fileshare/sync$", "write", listener="local", csrf=True,
        content_type="json", audit=True, note="同步任务增删改与立即同步"),
     _r("GET", r"^/api/fileshare/snapshot$", "read", listener="local"),
+    _r("GET", r"^/api/fileshare/conflicts$", "read", listener="local"),
+    _r("GET", r"^/api/fileshare/conflict$", "read", listener="local"),
     _r("POST", r"^/api/fileshare/snapshot$", "write", listener="local", csrf=True,
        content_type="json", audit=True, note="共享快照创建/计划/恢复"),
 )

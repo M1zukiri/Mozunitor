@@ -376,6 +376,43 @@ def main() -> int:
         check("快照：恢复不删除快照后新增文件",
               (share_root / "after-snapshot.txt").exists())
 
+        # ---- 冲突副本视图：列出 + 文本差异 + 二进制/元数据排除
+        (share_root / "conflict-orig.txt").write_bytes(b"new line\n")
+        (share_root / "conflict-orig.conflict-node-a-20260101-000000.txt").write_bytes(
+            b"old line\n")
+        (share_root / "conflict-bin.bin").write_bytes(b"new\x00data")
+        (share_root / "conflict-bin.conflict-node-a-20260101-000000.bin").write_bytes(
+            b"old\x00data")
+        (share_root / ".sync").mkdir(exist_ok=True)
+        (share_root / ".sync" / "meta.conflict-node-a-20260101-000000.txt").write_bytes(
+            b"meta")
+        code, payload = a.req("GET", "/api/fileshare/conflicts", headers=a.admin())
+        rows = payload.get("conflicts") or []
+        names = {str(r.get("name") or "") for r in rows}
+        check("冲突视图：列出冲突副本", code == 200
+              and "conflict-orig.conflict-node-a-20260101-000000.txt" in names,
+              str(payload)[:160])
+        check("冲突视图：不列 .sync 元数据",
+              not any("meta.conflict-" in n for n in names))
+        hit = next((r for r in rows
+                    if r.get("name") == "conflict-orig.conflict-node-a-20260101-000000.txt"), None)
+        if hit:
+            q = (f"?root={hit['root']}&path={hit['path']}")
+            code, detail_payload = a.req("GET", "/api/fileshare/conflict" + q,
+                                         headers=a.admin())
+            diff = str(((detail_payload.get("conflict") or {}).get("diff") or ""))
+            check("冲突视图：文本差异含两侧内容", code == 200
+                  and "old line" in diff and "new line" in diff, diff[:160])
+        binary = next((r for r in rows
+                       if r.get("name") == "conflict-bin.conflict-node-a-20260101-000000.bin"), None)
+        if binary:
+            q = (f"?root={binary['root']}&path={binary['path']}")
+            code, detail_payload = a.req("GET", "/api/fileshare/conflict" + q,
+                                         headers=a.admin())
+            note = str((detail_payload.get("conflict") or {}).get("note") or "")
+            check("冲突视图：二进制不生成文本差异", code == 200 and "二进制" in note,
+                  note[:120])
+
         # ---- 阶段二：双实例真实同步（B 的本地目录 ↔ A 的「文档」共享）
         code, apayload = a.req("GET", "/api/fileshare/state", headers=a.admin())
         share_id = next((s["id"] for s in (apayload.get("shares") or [])

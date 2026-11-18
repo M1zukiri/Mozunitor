@@ -518,6 +518,27 @@ def main() -> int:
                 close_window(page)
                 check("窗口：关闭后隐藏", not page.is_visible("#fileshare"))
 
+                # ---- 冲突副本视图：列出 + 文本差异
+                (share_dir / "conflict-demo.txt").write_text("current\n", encoding="utf-8")
+                (share_dir / "conflict-demo.conflict-node-a-20260101-000000.txt").write_text(
+                    "old\n", encoding="utf-8")
+                page.click("#fileshare-open")
+                page.wait_for_selector("#fs-conflicts-open", timeout=8000)
+                page.click("#fs-conflicts-open")
+                page.wait_for_selector("#fs-conflict-list .fs-conflict-row", timeout=20000)
+                conflict_text = page.inner_text("#fs-conflict-list")
+                check("冲突：列表含冲突副本",
+                      "conflict-demo.conflict-node-a-20260101-000000.txt" in conflict_text,
+                      conflict_text[:140])
+                page.locator("#fs-conflict-list .fs-conflict-row").first.click()
+                page.wait_for_selector("#fs-conflict-detail pre.fs-diff", timeout=10000)
+                diff_text = page.inner_text("#fs-conflict-detail pre.fs-diff")
+                check("冲突：差异含当前与旧内容",
+                      "current" in diff_text and "old" in diff_text, diff_text[:160])
+                page.screenshot(path=str(tmp / "fileshare-conflicts.png"))
+                page.click("#fs-conflicts-close")
+                close_window(page)
+
                 # ---- 设置页：文件共享上限与提权入口
                 page.click("#open-settings")
                 page.wait_for_selector("#fs-limit-value", timeout=8000)

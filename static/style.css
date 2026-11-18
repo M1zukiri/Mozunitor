@@ -910,3 +910,34 @@ pre.optext.prose { font-family: inherit; font-size: 12px; line-height: 1.65; }
   .fs-restore-row { grid-template-columns: 46px minmax(0, 1fr); }
   .fs-restore-size { grid-column: 2; }
 }
+
+/* 冲突副本面板：列出 *.conflict-* 与当前文件的文本差异 */
+.fs-conflict-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.fs-conflict-bar .hint { font-size: 10.5px; color: var(--ink-soft); }
+.fs-conflicts {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  padding: 8px 10px; border: 2px solid var(--edge); background: rgba(255, 255, 255, .16);
+}
+.fs-conflicts[hidden] { display: none !important; }
+.fs-conflict-list {
+  display: flex; flex-direction: column; gap: 4px; min-height: 0;
+  max-height: 30vh; overflow-y: auto;
+}
+.fs-conflict-list .empty { padding: 6px 2px; }
+.fs-conflict-row {
+  display: flex; flex-direction: column; gap: 2px; text-align: left;
+  padding: 5px 8px; border: 1px solid var(--edge); background: var(--panel-3);
+  font: inherit; color: var(--ink); cursor: pointer;
+}
+.fs-conflict-row:hover { border-color: var(--ink-soft); }
+.fs-conflict-row--sel { border-color: var(--accent); }
+.fs-conflict-name { font-size: 12px; word-break: break-all; }
+.fs-conflict-meta { font-size: 10.5px; color: var(--ink-faint); }
+.fs-conflict-detail { min-height: 40px; }
+.fs-conflict-dhead { display: flex; flex-direction: column; gap: 2px; margin-bottom: 4px; }
+.fs-conflict-dhead .hint { font-size: 10.5px; color: var(--ink-soft); }
+.fs-diff {
+  max-height: 34vh; overflow: auto; margin: 0; padding: 8px;
+  font-size: 11px; line-height: 1.45; white-space: pre;
+  background: var(--panel-3); border: 1px solid var(--edge);
+}

@@ -19,6 +19,8 @@ let MOUNT_ERROR = '';   // 最近一次挂载/卸载失败原因
 let SYNC_TARGET = null; // 发起同步任务的远端共享 {peer_id,peer_name,share_id,share_name}
 let SHARE_EDIT_ID = null; // 非空 = 共享表单处于编辑态
 let SNAP = null;        // 快照面板：{id,name,snapshots,loaded,error}
+let CONF = { rows: [], roots: [], error: '', loading: false,
+             detail: null, detailError: '', selected: '' };  // 冲突副本面板
 let POLL = null;
 let TICK = null;        // 同步「下次重试」倒计时（1 秒）
 let BOUND = false;
@@ -51,6 +53,111 @@ function ago(ts) {
 function accessBadge(access) {
   const readOnly = access !== 'write';
   return `<span class="badge badge--${readOnly ? 'info' : 'ok'}">${readOnly ? '只读' : '读写'}</span>`;
+}
+
+/* ---------------------------------------------------------------- 冲突副本 */
+
+function conflictsHTML() {
+  if (CONF.error) {
+    return `<div class="empty fs-unavailable">冲突读取失败：${esc(CONF.error)}</div>`;
+  }
+  if (CONF.loading) return '<div class="empty">正在扫描冲突副本…</div>';
+  if (!CONF.rows.length) return '<div class="empty">没有冲突副本</div>';
+  return CONF.rows.map((c) => {
+    const orig = c.original_info || {};
+    const info = orig.exists
+      ? `当前文件 ${fmtSize(orig.size)}`
+      : '当前文件不存在';
+    const kind = c.kind === 'binary' ? '二进制' : '文本';
+    const sel = CONF.selected === `${c.root}|${c.path}` ? ' fs-conflict-row--sel' : '';
+    return `<button type="button" class="fs-conflict-row${sel}"
+        data-fs-conflict-root="${esc(c.root)}"
+        data-fs-conflict-path="${esc(c.path)}">
+        <span class="fs-conflict-name">${esc(c.path)}</span>
+        <span class="fs-conflict-meta">${esc(c.root_label)} · 副本 ${fmtSize(c.size)}
+          · ${esc(info)} · ${kind} · ${esc(c.stamp)}</span>
+      </button>`;
+  }).join('');
+}
+
+function conflictDetailHTML() {
+  if (CONF.detailError) return `<p class="fs-err">${esc(CONF.detailError)}</p>`;
+  const d = CONF.detail;
+  if (!d) return '<div class="empty">点一行查看与当前文件的差异</div>';
+  const head = `<div class="fs-conflict-dhead"><strong>${esc(d.name)}</strong>
+    <span class="hint">当前文件 ${esc(d.original)}（${fmtSize(d.original_size)}）
+      vs 冲突副本（${fmtSize(d.size)}）</span></div>`;
+  if (d.note) return head + `<p class="hint">${esc(d.note)}</p>`;
+  return head + `<pre class="fs-diff">${esc(d.diff || '（没有差异）')}</pre>`
+    + (d.truncated ? '<p class="hint">差异过长，已截断。</p>' : '');
+}
+
+function renderConflicts() {
+  const list = $('#fs-conflict-list');
+  if (list) list.innerHTML = conflictsHTML();
+  const detail = $('#fs-conflict-detail');
+  if (detail) detail.innerHTML = conflictDetailHTML();
+  const count = $('#fs-conflict-count');
+  if (count) count.textContent = String(CONF.rows.length);
+}
+
+async function loadConflicts(force = false) {
+  if (CONF.loading) return;
+  CONF.loading = true;
+  CONF.error = '';
+  renderConflicts();
+  try {
+    const r = await authFetch('/api/fileshare/conflicts', { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+    CONF.rows = Array.isArray(d.conflicts) ? d.conflicts : [];
+    CONF.roots = Array.isArray(d.roots) ? d.roots : [];
+    if (!force && CONF.rows.length && !CONF.selected) {
+      CONF.selected = '';
+    }
+  } catch (e) {
+    CONF.error = String(e);
+    CONF.rows = [];
+  } finally {
+    CONF.loading = false;
+    renderConflicts();
+  }
+}
+
+async function openConflicts() {
+  const section = $('#fs-conflicts');
+  if (!section) return;
+  section.hidden = false;
+  CONF.detail = null;
+  CONF.detailError = '';
+  renderConflicts();
+  await loadConflicts(true);
+}
+
+function closeConflicts() {
+  const section = $('#fs-conflicts');
+  if (section) section.hidden = true;
+  CONF.selected = '';
+  CONF.detail = null;
+  CONF.detailError = '';
+  renderConflicts();
+}
+
+async function showConflictDetail(root, path) {
+  CONF.selected = `${root}|${path}`;
+  CONF.detail = null;
+  CONF.detailError = '';
+  renderConflicts();
+  try {
+    const q = `root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`;
+    const r = await authFetch(`/api/fileshare/conflict?${q}`, { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+    CONF.detail = d.conflict || null;
+  } catch (e) {
+    CONF.detailError = String(e);
+  }
+  renderConflicts();
 }
 
 /* ---------------------------------------------------------------- 渲染 */
@@ -745,6 +852,10 @@ function skeletonHTML() {
     : '<p class="warnrow bad fs-ro hidden" id="fs-ro"></p>';
   return roNote
     + '<div id="fs-status"></div>'
+    + '<div class="fs-conflict-bar">'
+    + '<button type="button" class="btn btn-sm" id="fs-conflicts-open">冲突副本</button>'
+    + '<span class="hint">列出共享与同步目录里由同步产生的 *.conflict-* 副本，可查看与当前文件的文本差异。</span>'
+    + '</div>'
     + '<div class="fs-cols">'
     + '<section class="fs-col">'
     + '<div class="fs-col-head"><h3>本机共享</h3><span class="count" id="fs-share-count"></span></div>'
@@ -757,6 +868,14 @@ function skeletonHTML() {
     + '<div class="fs-col-head"><h3>设备与共享</h3><span class="count" id="fs-peer-count"></span></div>'
     + '<div class="fs-list" id="fs-peers"></div>'
     + '</section></div>'
+    + '<section class="fs-conflicts" id="fs-conflicts" hidden>'
+    + '<div class="fs-col-head"><h3>冲突副本</h3><span class="count" id="fs-conflict-count"></span>'
+    + '<button type="button" class="btn btn-sm" id="fs-conflicts-refresh">刷新</button>'
+    + '<button type="button" class="btn btn-sm" id="fs-conflicts-close">关闭</button></div>'
+    + '<div class="fs-conflict-list" id="fs-conflict-list"></div>'
+    + '<div class="fs-conflict-detail" id="fs-conflict-detail"></div>'
+    + '<p class="fs-msg" id="fs-conflict-msg" role="status"></p>'
+    + '</section>'
     + '<section class="fs-snap" id="fs-snap" hidden>'
     + '<div class="fs-snap-head"><h3 id="fs-snap-title">快照</h3>'
     + '<span class="count" id="fs-snap-count"></span>'
@@ -1055,6 +1174,7 @@ export function closeFileshare() {
   const confirm = $('#fs-restore-confirm');
   if (confirm) confirm.remove();
   closeSnapshots();
+  closeConflicts();
   el.classList.add('hidden');
   el.hidden = true;
   stopPoll();
@@ -1067,6 +1187,14 @@ function onClick(e) {
   }
   if (e.target.closest('#fileshare-close') || e.target === box()) return closeFileshare();
   if (!fileshareOpen()) return;
+  if (e.target.closest('#fs-conflicts-open')) return openConflicts();
+  if (e.target.closest('#fs-conflicts-close')) return closeConflicts();
+  if (e.target.closest('#fs-conflicts-refresh')) return loadConflicts(true);
+  const confRow = e.target.closest('[data-fs-conflict-path]');
+  if (confRow) {
+    return showConflictDetail(confRow.dataset.fsConflictRoot,
+                              confRow.dataset.fsConflictPath);
+  }
   const syncOpen = e.target.closest('[data-fs-sync-open]');
   if (syncOpen) {
     return openSyncForm({
@@ -1129,6 +1257,8 @@ export function bindFileshare() {
       if (addForm && !addForm.hidden) return closeForm(true);
       const snap = $('#fs-snap');
       if (snap && !snap.hidden) return closeSnapshots();
+      const conflicts = $('#fs-conflicts');
+      if (conflicts && !conflicts.hidden) return closeConflicts();
       return closeFileshare();
     }
     if (e.key === 'Enter' && e.target && e.target.id === 'fs-letter') {
