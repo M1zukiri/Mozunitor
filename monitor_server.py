@@ -260,7 +260,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.6"
+SERVER_VERSION = "Mozunitor/1.3.7"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -1740,25 +1740,28 @@ def wait_remote_process(name: str, seconds: float) -> bool:
     return "UP" in out
 
 
+def _kill_port_script(port: int, host: str) -> str:
+    """按端口终止监听进程；逐个 PID 报告成功/拒绝，供上层判定是否真的终止。"""
+    return ("$p = Get-NetTCPConnection -State Listen -LocalPort " + str(port)
+            + " -EA SilentlyContinue"
+            + _port_addr_filter(host)
+            + " | Select-Object -ExpandProperty OwningProcess -Unique; "
+            + "$ok = @(); $bad = @(); "
+            + "foreach ($i in $p) { try { Stop-Process -Id $i -Force -ErrorAction Stop; "
+            + "$ok += $i } catch { $bad += ($i.ToString() + '(' + $_.Exception.Message + ')') } }; "
+            + "if ($bad.Count) { 'denied ' + ($bad -join '; ') } "
+            + "elseif ($ok.Count) { 'killed ' + ($ok -join ',') } else { 'no listener' }")
+
+
 def kill_local_port(spec) -> str:
     host, port = split_hostport(spec)
-    script = (f"$p = Get-NetTCPConnection -State Listen -LocalPort {port} -EA SilentlyContinue"
-              f"{_port_addr_filter(host)} | "
-              f"Select-Object -ExpandProperty OwningProcess -Unique; "
-              f"foreach ($i in $p) {{ Stop-Process -Id $i -Force -EA SilentlyContinue }}; "
-              f"if ($p) {{ 'killed ' + ($p -join ',') }} else {{ 'no listener' }}")
-    out, err = run_ps_inline(script, timeout=25)
+    out, err = run_ps_inline(_kill_port_script(port, host), timeout=25)
     return out or err or "无输出"
 
 
 def kill_remote_port(spec) -> str:
     host, port = split_hostport(spec)
-    script = (f"$p = Get-NetTCPConnection -State Listen -LocalPort {port} -EA SilentlyContinue"
-              f"{_port_addr_filter(host)} | "
-              f"Select-Object -ExpandProperty OwningProcess -Unique; "
-              f"foreach ($i in $p) {{ Stop-Process -Id $i -Force -EA SilentlyContinue }}; "
-              f"if ($p) {{ 'killed ' + ($p -join ',') }} else {{ 'no listener' }}")
-    out, err = ssh_inline(script, timeout=30)
+    out, err = ssh_inline(_kill_port_script(port, host), timeout=30)
     return out or err or "无输出"
 
 
@@ -1888,8 +1891,11 @@ def _pids_by_name(where: str, names) -> list[int]:
 def _local_kill_names(names) -> str:
     out, err = run_ps_inline(
         f"$p = Get-Process -Name {_name_list(names)} -EA SilentlyContinue; "
-        f"if ($p) {{ $p | Stop-Process -Force -EA SilentlyContinue; 'killed ' + (($p.Id) -join ',') }} "
-        f"else {{ 'no process' }}", timeout=30)
+        f"$ok = @(); $bad = @(); "
+        f"foreach ($x in $p) {{ try {{ $x | Stop-Process -Force -ErrorAction Stop; "
+        f"$ok += $x.Id }} catch {{ $bad += ($x.Id.ToString() + '(' + $_.Exception.Message + ')') }} }}; "
+        f"if ($bad.Count) {{ 'denied ' + ($bad -join '; ') }} "
+        f"elseif ($ok.Count) {{ 'killed ' + ($ok -join ',') }} else {{ 'no process' }}", timeout=30)
     return out or err
 
 
@@ -1897,8 +1903,11 @@ def _remote_kill_names(names) -> str:
     out, err = ssh_inline(
         f"$ProgressPreference='SilentlyContinue'; "
         f"$p = Get-Process -Name {_name_list(names)} -EA SilentlyContinue; "
-        f"if ($p) {{ $p | Stop-Process -Force -EA SilentlyContinue; 'killed ' + (($p.Id) -join ',') }} "
-        f"else {{ 'no process' }}", timeout=40)
+        f"$ok = @(); $bad = @(); "
+        f"foreach ($x in $p) {{ try {{ $x | Stop-Process -Force -ErrorAction Stop; "
+        f"$ok += $x.Id }} catch {{ $bad += ($x.Id.ToString() + '(' + $_.Exception.Message + ')') }} }}; "
+        f"if ($bad.Count) {{ 'denied ' + ($bad -join '; ') }} "
+        f"elseif ($ok.Count) {{ 'killed ' + ($ok -join ',') }} else {{ 'no process' }}", timeout=40)
     return out or err
 
 
@@ -2000,14 +2009,32 @@ def do_restart(svc: dict) -> dict:
         return {"id": svc["id"], "ok": False, "steps": [{"t": "拒绝", "msg": r.get("why", "不支持重启")}],
                 "elapsed_s": 0}
 
+    kill_failed: list[str] = []
     if "kill_remote_port" in r:
+        spec = r["kill_remote_port"]
         steps.append({"t": "停止",
-                      "msg": f"远程 {port_label(r['kill_remote_port'])} → {kill_remote_port(r['kill_remote_port'])}"})
-        time.sleep(2.0)
+                      "msg": f"远程 {port_label(spec)} → {kill_remote_port(spec)}"})
+        time.sleep(1.8)
+        if _remote_port_listening(spec):
+            kill_failed.append(f"远程 {port_label(spec)} 仍在监听")
     if "kill_port" in r:
+        spec = r["kill_port"]
         steps.append({"t": "停止",
-                      "msg": f"本机 {port_label(r['kill_port'])} → {kill_local_port(r['kill_port'])}"})
-        time.sleep(1.5)
+                      "msg": f"本机 {port_label(spec)} → {kill_local_port(spec)}"})
+        time.sleep(1.2)
+        h, p = split_hostport(spec)
+        if probe_tcp(h or "127.0.0.1", p, 1.5)[0]:
+            kill_failed.append(f"本机 {port_label(spec)} 仍在监听")
+    if kill_failed:
+        steps.append({"t": "失败",
+                      "msg": "；".join(kill_failed)
+                             + "——终止未生效，本次未执行启动（避免假成功）；"
+                               "进程可能运行在 Session 0 或需要管理员权限"})
+        entry = {"id": svc["id"], "name": svc.get("name", svc["id"]),
+                 "action": "restart", "ok": False, "steps": steps,
+                 "elapsed_s": round(time.time() - t0, 1), "at": now_iso()}
+        remember(entry)
+        return entry
 
     if r["kind"].startswith("remote-"):
         start_remote(r, steps)
