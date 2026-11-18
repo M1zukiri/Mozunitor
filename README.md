@@ -41,7 +41,7 @@
 | --- | --- |
 | `Mozunitor-1.1.5-portable.exe` | 最近一版发布资产；1.2.0 与 1.3.0 从源码运行或按「构建」一节自行生成 |
 
-> 1.3.7 是本仓库当前源码版本：新增文件共享（WebDAV 映射、双向同步、快照与归档）；
+> 1.3.8 是本仓库当前源码版本：新增文件共享（WebDAV 映射、双向同步、快照与归档）；
 > 便携版 exe 未随本次源码改动重建。首次运行初始化会要求**用户名 + 口令**（口令至少 8 位），
 > 之后可用「用户名只读 / 用户名 + 口令控制」两种登录方式。
 
@@ -164,6 +164,11 @@ $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
 $k.SetValue('FileSizeLimitInBytes', 50000000, 'DWord')   # 默认值；解锁值是 4294967295
 $k.Close(); Restart-Service WebClient -Force
 ```
+
+需要管理员权限才能终止 Session 0 里的进程（例如 ollama / RAG）时，在 **设置 → 权限** 点
+「以管理员身份重启」：Windows 弹一次 UAC，确认后 Mozunitor 以管理员权限重新启动；也可勾选
+「启动时提权」，以后启动 Mozunitor 就自动弹 UAC。权限不足导致终止/重启失败时，结果里会直接提示
+去「设置 → 权限」尝试提权。
 
 文件共享的传输、协议与安全边界见 [SPEC-FILESHARE](docs/SPEC-FILESHARE.md)。
 
