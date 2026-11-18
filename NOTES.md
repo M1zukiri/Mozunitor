@@ -498,3 +498,19 @@
   引擎按设计跳过；两侧同名文件大小差异 0。
 - 冲突副本：两侧各 60 个、集合一致（去掉 `.sync` 的 2 个后），旧版本保留、无静默覆盖。
 - 磁盘：M1K `E:` 剩余 18.6 GB，本机 `C:` 剩余 421 GB；Resilio 进程已不在运行。
+
+## 2026-11-18 · 1.3.5：冲突副本查看器
+
+- 背景：首轮合并产生 60 个 `*.conflict-*` 副本，逐个在资源管理器里对比不直观。
+- 后端：新增 `GET /api/fileshare/conflicts`（扫描本机共享与同步任务的本地目录，列出冲突副本与
+  当前文件的大小/时间/类型）与 `GET /api/fileshare/conflict`（按需生成 unified diff）；文本单行截断
+  600 字、总量 64 KB、400 行，二进制或超过 2 MB 只给说明；`.sync` 元数据目录不扫描。
+- 前端：文件共享窗口新增「冲突副本」按钮与面板；点一行显示「冲突副本 vs 当前文件」的差异，只读
+  会话也能查看。
+- 测试：`fileshare_selftest` 增加列表/文本 diff/二进制/`.sync` 排除断言；`ui_fileshare_check` 70 PASS。
+- 实测：本机与 M1K 各列出 60 个冲突（Majproject 57、Majdata 2、Workspace 1）；示例差异为
+  `.index.json` 中的绝对路径不同。
+- 环境：用户已卸载 Resilio Sync；旧 WebView 缓存已清理（本机 71.6 MB、M1K 71.4 MB）；
+  M1K 的 `RapidRAW`、`VisualMaj` 两个同步任务由用户删除，不再同步；其余 21 个任务 enabled、
+  idle、errors=0。
+- 版本 1.3.5 已部署两台，旧版 `Mozunitor-1.3.4.exe` 备份。
