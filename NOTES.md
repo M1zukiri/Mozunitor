@@ -616,3 +616,22 @@
 - 验证：`service_interface_selftest` 新增三条纯契约断言与一条端到端断言（两个同名同用途的
   `cmd.exe` 拷贝，只终止路径匹配的那个）；另用生成片段在本机实跑，确认路径不匹配的进程存活。
 - 剩余边界：预检（`terminate`）仍只看 `kill_port` 属主 PID，按名清理的进程不参与预检。
+
+### 1.3.11 部署验证（17:24 / 17:45）
+
+- 本机：IPC 干净退出 → 换 exe（旧版存为 `Mozunitor-1.3.10.exe`）→ explorer 拉起；响应头
+  `Mozunitor/1.3.11`、托盘与 IPC 正常，17 个条目里 13 个在线（4 个未运行的是临时工具与代理）。
+- M1K：新 exe 与 services.json 先上传暂存，两台 SHA256 一致；用计划任务重启，面板按
+  「启动时提权」走 UAC 接管（`logs\app.out` 可见发起 UAC → 管理员实例 → 托盘已起），
+  新进程 pid 30692、Session 1、`/api/elevation` admin=true。
+- M1K 配置：仅把 ollama `stop.kill_first` 的 `llama-server` 改成
+  `{"name": "llama-server", "path_contains": "\\Ollama\\lib\\ollama\\"}`（`ollama app` 仍按名）；
+  换配置前备份 `services.json.bak-20261118-174454`，13 个服务全部通过契约校验。
+- 重启面板把 rag 一起带走了：它由 `m1k-services.ps1` 经 `Start-Process` 拉起，仍在面板 Job 里；
+  经面板 `/api/restart` 重新拉起后 8000 恢复。ollama（23980）与 proxy（23632）由 WMI/logwrap
+  托管，pid 未变。
+- 结果：M1K core+normal 7/7 在线、13 个条目；同步任务 21 个、errors=0；ollama 终止预检 `ok=true`。
+- 未执行的真实验收：bonsai 模型驻留时终止 ollama、确认其 runner 存活 —— 当前 bonsai 未预热
+  （无 `llama-server` 进程），预热要占 11.9 GB 显存，留到下次驻留时做。
+- 顺带：本机对 m1zukiri 的旧节点记录已失效（`/api/node` 返回 401 且不回落 mesh），清掉后经账号
+  挑战应答恢复在线、节点名正确；这是旧配对记录与新面板不匹配，与本次改动无关。
