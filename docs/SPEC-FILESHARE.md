@@ -136,6 +136,8 @@
 | `/api/fileshare/limit` | GET / POST | 读取单文件上限；POST 经 UAC 提权写入并重启 WebClient，随后重挂盘符 |
 | `/api/fileshare/sync` | GET / POST | 读取同步任务与进度；POST 做 `add/update/remove/run`（`run` 异步触发） |
 | `/api/fileshare/snapshot` | GET / POST | GET 列快照；POST `create/remove/plan/restore`（restore 需带确认后的 paths） |
+| `/api/fileshare/conflicts` | GET | 扫描本机共享与同步目录，列出 `*.conflict-*` 副本与当前文件元数据 |
+| `/api/fileshare/conflict` | GET | 单个冲突副本详情：大小/时间/类型与文本 unified diff（二进制或超限给说明） |
 
 `/api/fileshare/state` 的响应：
 
@@ -206,6 +208,8 @@
 - 删除前把被删内容复制进 `.state/fileshare/archive/<task>/<YYYY-MM-DD>/`，保留 30 天并在启动时清理。
 - 只拉取（`mode=pull` 或远端只读）：以远端为准覆盖本地，不上传、不删除远端；远端删除仍传播到本地
   并归档；本地删除在该模式下不处理。
+- 冲突查看：「冲突副本」面板扫描共享与同步目录里的 `*.conflict-*`，列出副本与当前文件的大小/时间，
+  点行按需请求 `/api/fileshare/conflict`，文本文件给 unified diff，二进制或超过 2 MB 只给说明。
 - 进度：阶段（scan/pull/push/delete）、done/total、累计字节、粗略速率，随 `/api/fileshare/state`
   的 `sync.tasks[].progress` 上报；`/api/fileshare/sync` 另有 GET 与 `add/update/remove/run`。
 
