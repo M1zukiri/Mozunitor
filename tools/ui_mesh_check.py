@@ -158,6 +158,9 @@ def main() -> int:
                 if page.is_visible("#gate-pass2"):
                     page.fill("#gate-pass2", PASSWORD)
                 page.click("#gate-go")
+                page.wait_for_selector("#board .machine", timeout=15000)
+                check("布局：本机机器块默认展开",
+                      page.locator('#board .machine[data-machine="ui-test"] .tier-body:not([hidden])').count() > 0)
                 page_ready(page)
                 check("登录：首启用户名+口令进入面板", True)
                 check("只读：控制会话无只读标记",

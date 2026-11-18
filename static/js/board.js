@@ -207,7 +207,7 @@ function renderTierGroup(block, tier, entries) {
   if (tier === 'optional' && mobileHideOptional()
       && window.matchMedia('(max-width: 860px)').matches) return '';
   const stats = tierStats(entries);
-  const collapsed = collapseFor(block.id, tier, tier !== 'optional' && stats.issues > 0);
+  const collapsed = collapseFor(block.id, tier, !!block.self);
   const body = sortEntries(entries).map((e) => renderItem(e)).join('');
   return `<section class="tier-group tier-${tier}" data-machine="${esc(block.id)}" data-tier="${tier}">`
     + `${tierHead(block, tier, stats, collapsed)}`

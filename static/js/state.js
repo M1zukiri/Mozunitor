@@ -44,7 +44,7 @@ export function nextPaneSeq() { return ++PANE_SEQ; }
 
 const LS = {
   pins: 'mozunitor.pins',
-  collapse: 'mozunitor.collapse',
+  collapse: 'mozunitor.collapse.v2',
   card: 'mozunitor.card',
   mobile: 'mozunitor.mobile_hide_optional',
 };
@@ -121,10 +121,10 @@ export function collapseStored(machineId, tier) {
   return Object.prototype.hasOwnProperty.call(m, key) ? !!m[key] : undefined;
 }
 
-export function collapseFor(machineId, tier, hasIssues) {
+export function collapseFor(machineId, tier, isSelf) {
   const stored = collapseStored(machineId, tier);
   if (stored !== undefined) return stored;
-  return tier === 'core' ? !hasIssues : true;   // 核心有异常时自动展开
+  return !isSelf;                               // 本机默认展开，对端默认折叠
 }
 
 export function storeCollapse(machineId, tier, collapsed) {
