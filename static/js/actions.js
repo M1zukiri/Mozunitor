@@ -10,8 +10,10 @@ function resultHtml(head, d) {
   const body = (d.steps || []).map((s) => `[${s.t}] ${s.msg}`).join('\n');
   const hint = d.needs_elevation
     ? '\n[提示] 权限不足：可在 设置 → 权限 中尝试以管理员身份重启 Mozunitor。' : '';
+  const elev = d.needs_elevation
+    ? '<button type="button" class="btn btn-sm" data-elevate-open="1">去设置提权</button>' : '';
   return `<b>${esc(head)}</b>`
-    + (body || hint ? `<pre class="optext">${esc(body + hint)}</pre>` : '');
+    + (body || hint ? `<pre class="optext">${esc(body + hint)}</pre>` : '') + elev;
 }
 
 /* 动词由动作名推出，而不是「不是 stop 就当成重启」—— 那会把模型动作报成「重启完成」。 */
@@ -161,6 +163,14 @@ export async function runOp(opId, btn, args) {
     renderSide();
   }
 }
+
+document.addEventListener('click', async (e) => {
+  if (!e.target.closest('[data-elevate-open]')) return;
+  const { openSettings } = await import('./settings.js');
+  await openSettings();
+  const box = document.querySelector('#elevation-body');
+  if (box) box.scrollIntoView({ block: 'center' });
+});
 
 /* 应用壳里开应用内新窗口；壳不在时与改造前一致。 */
 export function openExternal(url) {

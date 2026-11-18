@@ -79,6 +79,9 @@ function depRow(it) {
 function blockReason(it) {
   if (isReadOnly()) return '只读会话：写操作已禁用';
   if (interfaceInvalid(it)) return 'interface 校验失败：动作已禁用（见详情）';
+  if (it.terminate && it.terminate.ok === false) {
+    return it.terminate.reason || '需要管理员权限才能终止该进程';
+  }
   return '';
 }
 

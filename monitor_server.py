@@ -264,7 +264,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.9"
+SERVER_VERSION = "Mozunitor/1.3.10"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -1484,6 +1484,7 @@ def build_view() -> dict:
             "warn": rst.get("warn"),
             "stoppable": bool(svc.get("stop")),
             "stop_warn": (svc.get("stop") or {}).get("warn"),
+            "terminate": _terminate_probe(svc),
             # 1.2 服务接入契约：未声明、校验失败都要在卡片/详情里看得见。
             "interface": {
                 "declared": bool(SERVICE_INTERFACE_DECLARED.get(sid)),
@@ -1929,6 +1930,50 @@ def _needs_elevation(steps: list[dict]) -> bool:
     return any(token in text for token in ("denied", "access is denied", "拒绝访问"))
 
 
+PROCESS_TERMINATE = 0x0001
+
+
+def _terminate_probe(svc: dict) -> dict:
+    """执行前预检：按 kill_port 找到属主进程，尝试拿 PROCESS_TERMINATE。
+
+    返回 {} 表示该服务没声明本地 kill_port；否则给出 pid 列表与拒绝原因，
+    前端据此置灰并提示提权，避免点了才失败。
+    """
+    from ctypes import wintypes
+    for cfg_key in ("restart", "stop"):
+        cfg = svc.get(cfg_key) or {}
+        spec = cfg.get("kill_port")
+        if not spec:
+            continue
+        host, port = split_hostport(spec)
+        try:
+            pids = [int(pid) for pid in STATE.pids_of("local", port, host)]
+        except Exception:                        # noqa: BLE001 —— 预检失败不拦动作
+            return {}
+        if not pids:
+            return {"ok": True, "pids": [], "reason": ""}
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        except (AttributeError, OSError):
+            return {}
+        denied = []
+        for pid in pids:
+            handle = k32.OpenProcess(PROCESS_TERMINATE, False, pid)
+            if not handle:
+                denied.append(pid)
+            else:
+                k32.CloseHandle(handle)
+        if denied:
+            return {"ok": False, "pids": pids, "denied": denied,
+                    "reason": "进程 " + "、".join(str(x) for x in denied)
+                              + " 拒绝终止（需要管理员权限）"}
+        return {"ok": True, "pids": pids, "reason": ""}
+    return {}
+
+
 def do_stop(svc: dict) -> dict:
     """只做「停」，不做「起」。用于腾内存——把服务关掉，需要时再用「重启」拉回来。"""
     st = svc.get("stop")
@@ -2022,19 +2067,16 @@ def do_restart(svc: dict) -> dict:
     kill_failed: list[str] = []
     if "kill_remote_port" in r:
         spec = r["kill_remote_port"]
-        steps.append({"t": "停止",
-                      "msg": f"远程 {port_label(spec)} → {kill_remote_port(spec)}"})
-        time.sleep(1.8)
-        if _remote_port_listening(spec):
-            kill_failed.append(f"远程 {port_label(spec)} 仍在监听")
+        msg = kill_remote_port(spec)
+        steps.append({"t": "停止", "msg": f"远程 {port_label(spec)} → {msg}"})
+        if "denied" in msg.lower():
+            kill_failed.append(f"远程 {port_label(spec)} 终止被拒绝")
     if "kill_port" in r:
         spec = r["kill_port"]
-        steps.append({"t": "停止",
-                      "msg": f"本机 {port_label(spec)} → {kill_local_port(spec)}"})
-        time.sleep(1.2)
-        h, p = split_hostport(spec)
-        if probe_tcp(h or "127.0.0.1", p, 1.5)[0]:
-            kill_failed.append(f"本机 {port_label(spec)} 仍在监听")
+        msg = kill_local_port(spec)
+        steps.append({"t": "停止", "msg": f"本机 {port_label(spec)} → {msg}"})
+        if "denied" in msg.lower():
+            kill_failed.append(f"本机 {port_label(spec)} 终止被拒绝")
     if kill_failed:
         steps.append({"t": "失败",
                       "msg": "；".join(kill_failed)

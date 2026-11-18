@@ -93,6 +93,9 @@ function blockReason(it) {
   if (interfaceInvalid(it)) {
     return `interface 校验失败：${interfaceErrors(it)[0] || '见接口诊断'}`;
   }
+  if (it.terminate && it.terminate.ok === false) {
+    return it.terminate.reason || '需要管理员权限才能终止该进程';
+  }
   return '';
 }
 
@@ -162,7 +165,9 @@ function sideOps(it) {
   }
   const why2 = hidden.map((op) => `<div class="noterow">`
     + `${esc(op.label || op.id)} 未显示：${esc(opHiddenNote(it, op))}</div>`).join('');
-  const blocked = why ? `<div class="warnrow bad">${esc(why)}</div>` : '';
+  const elev = (it.terminate && it.terminate.ok === false)
+    ? ' <button type="button" class="btn btn-sm" data-elevate-open="1">去提权</button>' : '';
+  const blocked = why ? `<div class="warnrow bad">${esc(why)}${elev}</div>` : '';
   return `<h3 class="sec">操作</h3><div class="sideops">${buttons.join('') || '<span class="empty">没有可用操作</span>'}</div>${blocked}${kaNote}${why2}`;
 }
 
