@@ -535,3 +535,16 @@
 - 最终：本机 76,306 / M1K 74,642 个文件；仅本机存在 1,685（旧 MiaCode 目录，预期），
   仅 M1K 存在 21（webmai 的 Junction/符号链接，按设计跳过），同名文件大小差异 0。
 - 21 个同步任务 enabled、idle、errors=0；本机 `C:` 剩余 427 GB，M1K `E:` 剩余 18.6 GB。
+
+## 2026-11-18 · 1.3.7：终止可验证 + 节点命名
+
+- 缺陷报告 `MZ-20261118-S0KILL`（M1K 侧）：ollama / RAG / ollama-proxy 跑在 Session 0，面板终止拿
+  `Access is denied`，但 restart 仍执行幂等脚本并按端口就绪返回成功，属于假成功。
+- 修复：kill 脚本逐个 PID 报告 `killed` / `denied(原因)`；restart 在 kill 后端口仍监听时直接返回
+  `ok=false` 并给出失败步骤，不再执行启动脚本。实测 M1K `ollama` 重启：`ok=False`，步骤显示
+  `denied 31608`，PID 31608 未变化。
+- 节点命名：本机 `node` 由 `m1kbox-pc / 本机` 改为 `m1kbox`；M1K 节点名由 `M1zukiri` 改为
+  `m1zukiri`；清理 M1K 侧旧 `m1kbox-pc` 的 peers/nodes 记录，`peers.list` 改为 `m1kbox`。
+  两侧设备栏现在分别是「本机 m1zukiri / m1kbox」与「本机 m1kbox / m1zukiri」。
+- 1.3.7 已部署两台（旧 `Mozunitor-1.3.6.exe` 备份）；报告建议的「管理员身份或改用户会话托管」才能
+  真正重启 Session 0 进程，未代替管理员改计划任务。
