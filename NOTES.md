@@ -514,3 +514,12 @@
   M1K 的 `RapidRAW`、`VisualMaj` 两个同步任务由用户删除，不再同步；其余 21 个任务 enabled、
   idle、errors=0。
 - 版本 1.3.5 已部署两台，旧版 `Mozunitor-1.3.4.exe` 备份。
+
+## 2026-11-18 · 1.3.6：冲突列表布局修正
+
+- 现象：1.3.5 的冲突列表在真实面板里行高被全局 `button { height:30px; white-space:nowrap;
+  justify-content:center }` 压住，文件名与元信息重叠。
+- 修复：`.fs-conflict-row` 改为 `height:auto; min-height:40px; align-items:flex-start;
+  justify-content:flex-start; white-space:normal`，去掉 `button::before` 箭头，名称/元信息改为整行块级；
+  UI 测试截图确认列表与 diff 正常。
+- 1.3.6 已部署两台（旧版 `Mozunitor-1.3.5.exe` 备份），冲突列表仍为各 60 个，21 个同步任务 idle、errors=0。
