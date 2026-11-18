@@ -484,3 +484,17 @@
 - 同步进度（03:10）：23 个按目录拆分的任务并行跑了约 40 分钟，`handmaid` 拉取 2.06 GB、
   `webmai` 0.86 GB、`adx-charts` 8.6 GB 已推完；M1K E: 剩余 18.9 GB，本机 C: 剩余 430 GB；
   仅 `RapidRAW` 保留重启前的旧 401 错误，正在传输中。
+
+## 2026-11-18 · 1.3.4：Resilio 冲突与 .sync 排除
+
+- 首次合并完成后发现 M1K 的 **Resilio Sync 一直在运行并管理 `***REMOVED***`**（`.sync` 元数据、进程 20008），
+  两套同步器同时写同一目录，`.sync` 里出现我们产生的 `FolderType.conflict-…` / `ID.conflict-…`。
+- 处理：停掉 M1K 的 Resilio 进程并移除其 HKCU 自启动项（`HKCU\...\Run\Resilio Sync`，原值已记录）；
+  删除两侧 `.sync` 里由本次同步产生的冲突副本；引擎从 1.3.4 起跳过 `.sync` 元数据目录
+  （协议快照与本地扫描都跳过），避免再次把 Resilio 状态同步给对端。
+- 1.3.4 已部署两台（旧版 `Mozunitor-1.3.3.exe` 备份）；23 个按目录任务恢复并全部 idle，errors=0。
+- 最终收敛：本机 141,206 / M1K 141,230 个文件，**仅一侧存在的只有 24 个**，全部位于符号链接/Junction
+  之下（`RapidRAW` 的 DirectML.dll 符号链接、`webmai/.pnpm-store` 与 `.dsh/skills` 的 Junction），
+  引擎按设计跳过；两侧同名文件大小差异 0。
+- 冲突副本：两侧各 60 个、集合一致（去掉 `.sync` 的 2 个后），旧版本保留、无静默覆盖。
+- 磁盘：M1K `E:` 剩余 18.6 GB，本机 `C:` 剩余 421 GB；Resilio 进程已不在运行。
