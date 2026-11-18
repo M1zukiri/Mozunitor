@@ -21,6 +21,8 @@ MAX_LIST = 5000
 WRITE_OPS = {"write", "mkdir", "move", "delete"}
 PART_SUFFIX = ".mozu-part"
 REPARSE_FLAG = 0x400
+# 其他同步器（Resilio 等）的元数据目录，不参与本机文件同步。
+SYNC_META_DIR = ".sync"
 MANIFEST_TTL_S = 30.0
 MANIFEST_PAGE_DEFAULT = 2000
 MANIFEST_PAGE_MAX = 20000
@@ -80,6 +82,8 @@ def _walk_manifest(target: str) -> list[tuple[str, bool, int, int]]:
                         if item.is_symlink():
                             continue
                         if item.is_dir(follow_symlinks=False):
+                            if item.name == SYNC_META_DIR:
+                                continue
                             st = item.stat(follow_symlinks=False)
                             if int(getattr(st, "st_file_attributes", 0) or 0) \
                                     & REPARSE_FLAG:
@@ -207,7 +211,8 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
         rows: list[dict] = []
         truncated = False
         for root, dirs, files in os.walk(target):
-            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            dirs[:] = [d for d in dirs if d != SYNC_META_DIR
+                       and not os.path.islink(os.path.join(root, d))]
             for name in files:
                 full = os.path.join(root, name)
                 if os.path.islink(full):

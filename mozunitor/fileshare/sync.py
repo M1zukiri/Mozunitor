@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from .protocol import FileshareError
+from .protocol import FileshareError, SYNC_META_DIR
 
 CHUNK = 1024 * 1024
 MODES = ("both", "pull")
@@ -600,7 +600,7 @@ class SyncEngine:
                             if item.is_symlink():
                                 continue
                             if item.is_dir(follow_symlinks=False):
-                                if _is_link(item.path):
+                                if item.name == SYNC_META_DIR or _is_link(item.path):
                                     continue
                                 rel = f"{prefix}/{item.name}" if prefix else item.name
                                 stack.append((item.path, rel))

@@ -892,9 +892,39 @@ def main() -> int:
         finally:
             fileshare_sync._hash_file = real_hash_file
 
+        # ---------------------------------------------------------- 13 .sync 元数据排除
+        meta_remote = tmp / "meta_remote"
+        meta_remote.mkdir()
+        meta_share = share_store.add("元数据排除", str(meta_remote), "write")
+        meta_share_id = str(meta_share["id"])
+        meta_local = tmp / "meta_local"
+        meta_local.mkdir()
+        (meta_local / "normal.txt").write_bytes(b"user-data")
+        (meta_local / ".sync").mkdir()
+        (meta_local / ".sync" / "local-meta.txt").write_bytes(b"resilio-meta")
+        meta_task = store.add(name="元数据排除", local_path=str(meta_local),
+                              peer_id="p1", share_id=meta_share_id,
+                              peer_name="假节点", share_name="元数据排除", mode="both")
+        meta_id = str(meta_task["id"])
+        run_and_wait(meta_id, timeout=60)
+        check("13 .sync 目录不参与同步",
+              (meta_remote / "normal.txt").exists()
+              and not (meta_remote / ".sync").exists()
+              and (meta_local / ".sync" / "local-meta.txt").exists(),
+              f"remote_sync_exists={(meta_remote / '.sync').exists()} "
+              f"state={task_row(meta_id).get('state')}")
+
         # ---------------------------------------------------------- 12 协议增量
         probe = FileshareClient(peers()[0], opener)
         try:
+            (remote_root / ".sync").mkdir(exist_ok=True)
+            (remote_root / ".sync" / "probe-meta.txt").write_bytes(b"mm")
+            sig_meta, _count_meta = probe.manifest_sig(share_id, "")
+            all_rows, _s2, _p2 = fetch_all_pages(probe, share_id, sig=sig_meta,
+                                                 limit=2000)
+            check("12 manifest_page：排除 .sync 元数据",
+                  bool(all_rows)
+                  and not any(row[0].startswith(".sync") for row in all_rows))
             probe.write(share_id, "探测分片.bin", 0, 100, b"x" * 10)
             check("12 protocol part：返回分片偏移 10",
                   probe.part(share_id, "探测分片.bin") == 10,
