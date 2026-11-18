@@ -925,14 +925,23 @@ pre.optext.prose { font-family: inherit; font-size: 12px; line-height: 1.65; }
 }
 .fs-conflict-list .empty { padding: 6px 2px; }
 .fs-conflict-row {
-  display: flex; flex-direction: column; gap: 2px; text-align: left;
-  padding: 5px 8px; border: 1px solid var(--edge); background: var(--panel-3);
+  display: flex; flex-direction: column; align-items: flex-start;
+  justify-content: flex-start; gap: 2px; height: auto; min-height: 40px;
+  text-align: left; white-space: normal;
+  padding: 6px 9px; border: 1px solid var(--edge); background: var(--panel-3);
   font: inherit; color: var(--ink); cursor: pointer;
 }
+.fs-conflict-row::before { content: none; }
 .fs-conflict-row:hover { border-color: var(--ink-soft); }
 .fs-conflict-row--sel { border-color: var(--accent); }
-.fs-conflict-name { font-size: 12px; word-break: break-all; }
-.fs-conflict-meta { font-size: 10.5px; color: var(--ink-faint); }
+.fs-conflict-name {
+  display: block; width: 100%; font-size: 12px;
+  overflow-wrap: anywhere; word-break: break-all;
+}
+.fs-conflict-meta {
+  display: block; width: 100%; font-size: 10.5px; color: var(--ink-faint);
+  overflow-wrap: anywhere;
+}
 .fs-conflict-detail { min-height: 40px; }
 .fs-conflict-dhead { display: flex; flex-direction: column; gap: 2px; margin-bottom: 4px; }
 .fs-conflict-dhead .hint { font-size: 10.5px; color: var(--ink-soft); }
