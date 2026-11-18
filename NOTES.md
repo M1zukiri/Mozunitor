@@ -561,3 +561,12 @@
 - 验证：两台 GET/POST 提权状态与偏好均通；M1K `ollama` 重启返回 `ok=False needs_elevation=True`；
   `security_http_selftest`、`ui_fileshare_check` 73 PASS。
 - 1.3.8 已部署两台（旧 `Mozunitor-1.3.7.exe` 备份）；真实 UAC 交互留人工验收。
+
+## 2026-11-18 · 1.3.9：设备块默认展开
+
+- 机器块顺序保持「本机在前、对端按 id 排序」；默认改为**本机各层级展开、对端折叠**
+  （核心异常不再强制展开，异常仍由顶部横幅与分组计数提示）。
+- 折叠偏好键升到 `mozunitor.collapse.v2`，升级后旧的手工折叠状态不生效，统一按新默认展示。
+- 验证：`ui_mesh_check` 增加「本机块默认展开」断言；`ui_fileshare_check` 73 PASS。
+- 1.3.9 部署两台（旧 `Mozunitor-1.3.8.exe` 备份）。M1K 侧用户已以管理员身份运行并开启
+  「启动时提权」（`/api/elevation` 返回 admin=true、elevate_on_start=true），提权链路实测可用。
