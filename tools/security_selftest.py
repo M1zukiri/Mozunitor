@@ -813,7 +813,7 @@ class TicketTests(unittest.TestCase):
 
 
 def main() -> int:
-    print("=== security core selftest (1.3.6 check) ===")
+    print("=== security core selftest (1.3.7 check) ===")
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=0).run(suite)
