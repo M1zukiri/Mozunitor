@@ -570,3 +570,16 @@
 - 验证：`ui_mesh_check` 增加「本机块默认展开」断言；`ui_fileshare_check` 73 PASS。
 - 1.3.9 部署两台（旧 `Mozunitor-1.3.8.exe` 备份）。M1K 侧用户已以管理员身份运行并开启
   「启动时提权」（`/api/elevation` 返回 admin=true、elevate_on_start=true），提权链路实测可用。
+
+## 2026-11-18 · 1.3.10：P1 日志治理 + P2 预检/提权入口
+
+- P1（M1K 侧）：`D:\LLMdeploy\ollama-proxy.py` 不再记录 `/api/tags`、`/v1/models` 轮询访问日志；
+  ollama / proxy 改由 `D:\LLMdeploy\logwrap.py` 启动，`ollama-serve.log`、`proxy.log` 按 10 MB × 保留 3 份
+  轮转；`m1k-services.ps1` 同步修改（更新前备份 `*.bak-20261118-150321`）。
+- 部署中 `m1k-services.ps1` 首次替换版有引号错误，导致脚本无法执行、服务一度全部停止；修正后经面板
+  重启 ollama / proxy / rag 全部恢复（ollama/proxy 由 logwrap 拉起，rag 正常监听 8000）。
+- P2（面板）：`/api/state` 每项新增 `terminate` 预检（按 `kill_port` 属主 PID 试 `PROCESS_TERMINATE`）；
+  不可终止时前端置灰终止/重启并显示「去提权」按钮，失败结果条也可直接打开 设置 → 权限。
+- restart 判定改为只看 kill 是否明确 `denied`：避免看护进程重新占端口被误判失败；拒绝时仍不执行启动脚本。
+- 验证：`security_http_selftest`、`service_interface_selftest`、`ui_mesh_check`、`ui_fileshare_check` 全部通过；
+  M1K 上 ollama/proxy 已由 logwrap 托管，proxy 轮询日志不再增长。
