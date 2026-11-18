@@ -8,7 +8,10 @@ import { opUrl } from './ops.js';
 
 function resultHtml(head, d) {
   const body = (d.steps || []).map((s) => `[${s.t}] ${s.msg}`).join('\n');
-  return `<b>${esc(head)}</b>` + (body ? `<pre class="optext">${esc(body)}</pre>` : '');
+  const hint = d.needs_elevation
+    ? '\n[提示] 权限不足：可在 设置 → 权限 中尝试以管理员身份重启 Mozunitor。' : '';
+  return `<b>${esc(head)}</b>`
+    + (body || hint ? `<pre class="optext">${esc(body + hint)}</pre>` : '');
 }
 
 /* 动词由动作名推出，而不是「不是 stop 就当成重启」—— 那会把模型动作报成「重启完成」。 */
@@ -23,6 +26,9 @@ export function showActionResult(name, d, verb) {
   verb = verb || actionVerb(d);
   const freed = d.freed_mb ? `，释放约 ${d.freed_mb} MB` : '';
   const head = (d.ok ? `${verb}完成` : `${verb}未成功`) + `（${d.elapsed_s}s${freed}）`;
+  if (!d.ok && d.needs_elevation) {
+    toast('权限不足：可在 设置 → 权限 中尝试以管理员身份重启', 'bad');
+  }
   showSideResult(resultHtml(head, d), !d.ok);
 }
 

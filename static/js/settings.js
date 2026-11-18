@@ -2,7 +2,7 @@
 // 显示偏好与置顶存本设备 localStorage；面板配置走 /api/settings（命令字段仅回环可改）。
 import { esc } from './format.js';
 import { authFetch, authHeaders, isReadOnly, SESSION } from './api.js';
-import { toast } from './modal.js';
+import { askConfirm, toast } from './modal.js';
 import { meshSection } from './mesh.js';
 import {
   DATA, TIERS, TIER_ORDER, CARD_FIELDS, pins, itemByKey, unpin,
@@ -16,6 +16,7 @@ let PANEL = null;
 let SEC = null;
 let SEC_ERR = '';
 let LIMIT = null;
+let ELEV = null;
 
 /* 只读会话下要禁用的写类控件；本设备偏好（主题、置顶、卡片字段）不受影响。 */
 const RO_CONTROLS = [
@@ -23,7 +24,7 @@ const RO_CONTROLS = [
   '[data-rotate-cert]', '[data-start-pair]', '[data-pair-node]', '[data-node-pair-start]',
   '[data-revoke-device]', '[data-revoke-node]', '[data-service-tier]', '[data-service-keepalive]',
   '[data-cmd]', '[data-net]', '[data-pw]', '[data-node-url]', '[data-node-code]',
-  '[data-fs-unlock]',
+  '[data-fs-unlock]', '[data-elevate-now]', '[data-elevate-start]',
 ].join(',');
 
 const RO_TEXT = '只读会话：重新以管理员身份登录后可操作';
@@ -291,6 +292,84 @@ async function unlockFileshareLimit(btn) {
   }
 }
 
+function elevationHTML() {
+  const err = ELEV && ELEV.error;
+  if (!ELEV || err) {
+    return `<div class="empty">提权状态读取失败：${esc(err || '未知')}</div>`;
+  }
+  const admin = Boolean(ELEV.admin);
+  const ro = isReadOnly();
+  const disabled = admin || ELEV.no_elevate || ELEV.external_backend || ro;
+  const state = admin
+    ? '当前以管理员权限运行。'
+    : '当前以标准权限运行；Session 0 的进程需要管理员权限才能终止。';
+  const note = ELEV.external_backend
+    ? '后端由外部进程运行，请在启动脚本里以管理员身份运行。'
+    : (ELEV.no_elevate ? '测试环境禁用了提权。' : '');
+  return `<p class="hint">${state}</p>
+    <label class="pref"><input type="checkbox" data-elevate-start="1"${ELEV.elevate_on_start ? ' checked' : ''}${disabled ? ' disabled' : ''}>
+      启动时提权（启动 Mozunitor 时弹 UAC）</label>
+    <button class="ghost" type="button" data-elevate-now="1"${disabled ? ` disabled title="${RO_TEXT}"` : ''}>${admin ? '已在管理员权限下运行' : '以管理员身份重启'}</button>
+    <p class="hint" id="elevate-msg" data-tone="">${note}</p>`;
+}
+
+async function loadElevation() {
+  try {
+    const r = await authFetch('/api/elevation', { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    ELEV = d;
+  } catch (e) {
+    ELEV = { error: String(e) };
+  }
+  const box = $('#elevation-body');
+  if (box) box.innerHTML = elevationHTML();
+}
+
+async function elevateNow(btn) {
+  if (isReadOnly()) { toast(RO_TEXT, 'warn'); return; }
+  const ok = await askConfirm({
+    title: '以管理员身份重启？',
+    message: 'Windows 会弹出 UAC；确认后 Mozunitor 以管理员权限重新启动，当前实例退出。',
+    code: 'ELEVATE_APP',
+    badge: '提权',
+    ok: '请求 UAC',
+  });
+  if (!ok) return;
+  if (btn) { btn.disabled = true; btn.textContent = '等待授权…'; }
+  try {
+    const r = await authFetch('/api/elevation', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: JSON.stringify({ elevate_now: true }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    toast('已请求管理员权限，UAC 确认后自动重启', 'ok');
+  } catch (e) {
+    toast(`提权失败：${e.message || e}`, 'bad');
+    if (btn) { btn.disabled = false; btn.textContent = '以管理员身份重启'; }
+  }
+}
+
+async function saveElevateStart(on) {
+  try {
+    const r = await authFetch('/api/elevation', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: JSON.stringify({ elevate_on_start: Boolean(on) }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    ELEV = d;
+    toast(on ? '已开启启动时提权' : '已关闭启动时提权', 'ok');
+  } catch (e) {
+    toast(`保存提权设置失败：${e.message || e}`, 'bad');
+    const box = $('#elevation-body');
+    if (box) box.innerHTML = elevationHTML();
+  }
+}
+
 function netValues(extra) {
   const q = (sel) => document.querySelector(sel);
   const payload = {
@@ -430,11 +509,18 @@ async function revokeNode(id) {
   }
 }
 
+document.addEventListener('change', (e) => {
+  const start = e.target.closest && e.target.closest('[data-elevate-start]');
+  if (start) saveElevateStart(start.checked);
+});
+
 document.addEventListener('click', (e) => {
   const themeBtn = e.target.closest('[data-theme-pick]');
   if (themeBtn) { setTheme(themeBtn.dataset.themePick); renderSettings(); return; }
   const fsUnlock = e.target.closest('[data-fs-unlock]');
   if (fsUnlock) { unlockFileshareLimit(fsUnlock); return; }
+  const elevBtn = e.target.closest('[data-elevate-now]');
+  if (elevBtn) { elevateNow(elevBtn); return; }
   if (e.target.closest('[data-save-network]')) { saveNetwork(netValues()); return; }
   if (e.target.closest('[data-rotate-cert]')) { saveNetwork(netValues({ rotate_cert: true })); return; }
   if (e.target.closest('[data-save-password]')) { savePassword(); return; }
@@ -490,6 +576,10 @@ export function renderSettings() {
       ${fileshareSection()}
     </section>
     <section class="settings-sec">
+      <h2>权限</h2>
+      <div id="elevation-body">${ELEV ? elevationHTML() : '<div class="empty">读取中…</div>'}</div>
+    </section>
+    <section class="settings-sec">
       <h2>安全</h2>
       ${securitySection()}
     </section>`;
@@ -500,6 +590,7 @@ export function renderSettings() {
     });
   }
   loadFileshareLimit();
+  loadElevation();
 }
 
 export async function openSettings() {

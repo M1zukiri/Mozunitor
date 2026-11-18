@@ -154,7 +154,7 @@ def main() -> int:
                 "MOZU_NET_CATEGORY": "Private", "PYTHONIOENCODING": "utf-8",
                 # 验收不碰真实盘符与真实 WebDAV 端口
                 "MOZU_FILESHARE_NO_MOUNT": "1",
-                "MOZU_FILESHARE_NO_ELEVATE": "1",
+                "MOZU_FILESHARE_NO_ELEVATE": "1", "MOZU_NO_ELEVATE": "1",
                 "MOZU_FILESHARE_WEBDAV_PORT": "38111",
                 "MOZU_LAUNCH_TOKEN": "ui-fileshare-token-0001"})
     log = (tmp / "server.log").open("ab")
@@ -547,6 +547,10 @@ def main() -> int:
                 limit_text = page.inner_text("#fs-limit-value")
                 check("设置：显示单文件上限", "MB" in limit_text, limit_text)
                 check("设置：有解锁按钮", page.is_visible("[data-fs-unlock]"))
+                check("设置：有提权区", page.is_visible("#elevation-body"))
+                check("设置：有启动时提权开关",
+                      page.is_visible("input[data-elevate-start]"))
+                check("设置：有提权按钮", page.is_visible("[data-elevate-now]"))
                 unlock_btn = page.locator("[data-fs-unlock]")
                 if unlock_btn.is_disabled():
                     check("设置：上限已解锁时按钮禁用并标注",

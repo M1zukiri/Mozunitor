@@ -32,6 +32,8 @@ import webview
 
 from mozunitor import branding
 from mozunitor import __version__ as VERSION
+from mozunitor import prefs as app_prefs
+from mozunitor.security import elevate as elevate_mod
 
 FROZEN = getattr(sys, "frozen", False)
 ROOT = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
@@ -452,11 +454,23 @@ def error_html(reason: str) -> str:
     return _ERROR_HTML.replace("__REASON__", html.escape(reason or "（没有更多信息）"))
 
 
+def _arg_value(argv: list[str], flag: str) -> str:
+    for idx, arg in enumerate(argv):
+        if arg == flag and idx + 1 < len(argv):
+            return argv[idx + 1]
+    return ""
+
+
 def main() -> int:
     global WIN, TRAY, API
 
     log(f"Mozunitor {VERSION} 启动")
     prepare_state_dir()
+
+    takeover = _arg_value(sys.argv, "--takeover-pid")
+    if takeover:
+        log(f"提权接管：等待旧进程 {takeover} 退出")
+        elevate_mod.wait_pid_exit(int(takeover), 20.0)
 
     # 验收脚本要经 CDP 在真实页面里调 open_child()，否则「应用内开窗」这条没法自动验。
     # 只在显式给了端口时开，生产路径不带这个环境变量。
@@ -504,6 +518,18 @@ def main() -> int:
     # 1.1.0 起 listen 可能写成 {local, network}；LOCAL_PORT 已由后端折算过旧格式。
     port = int(monitor_server.LOCAL_PORT)
     external = panel_alive(port)
+    monitor_server.EXTERNAL_BACKEND = bool(external)
+    monitor_server.APP_QUIT = quit_app
+    if not external and not elevate_mod.is_admin() \
+            and "--elevated-start" not in sys.argv:
+        pref = app_prefs.load(STATE_DIR)
+        if pref.get("elevate_on_start"):
+            ok, err = elevate_mod.spawn_elevated(
+                ["--elevated-start", "--takeover-pid", str(os.getpid())])
+            if ok:
+                log("启动时提权：已发起 UAC，当前进程退出，交给管理员实例")
+                return 0
+            log(f"启动时提权失败：{err}；继续以标准权限启动")
     if external:
         log(f"端口 {port} 上已有 Mozunitor 后端（外部进程），本应用只负责窗口与托盘")
     else:

@@ -157,6 +157,10 @@ def ui_config() -> dict:
 NODE = CFG.get("node") or {}
 NODE_ID = str(NODE.get("id") or "local")
 NODE_NAME = str(NODE.get("name") or "本机")
+# 提权重启：由 app.py 注入退出回调；后端独立运行时不允许从面板提权。
+APP_QUIT = None
+EXTERNAL_BACKEND = False
+ELEVATE_DISABLED = os.environ.get("MOZU_NO_ELEVATE") == "1"
 
 # 对等节点：mesh 下每端各跑一份面板，互相拉对方的原子快照（/api/node）。
 # token 不写进 services.json —— 那个文件进 git，凭据只能落在 .state 下。
@@ -260,7 +264,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.7"
+SERVER_VERSION = "Mozunitor/1.3.8"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -1920,6 +1924,11 @@ def _remote_port_listening(spec) -> bool:
     return "UP" in out
 
 
+def _needs_elevation(steps: list[dict]) -> bool:
+    text = " ".join(str(s.get("msg") or "") for s in steps).lower()
+    return any(token in text for token in ("denied", "access is denied", "拒绝访问"))
+
+
 def do_stop(svc: dict) -> dict:
     """只做「停」，不做「起」。用于腾内存——把服务关掉，需要时再用「重启」拉回来。"""
     st = svc.get("stop")
@@ -1995,7 +2004,8 @@ def do_stop(svc: dict) -> dict:
         ok = ok and ("Stopped" in out)
 
     entry = {"id": svc["id"], "name": svc["name"], "action": "stop", "ok": ok, "steps": steps,
-             "elapsed_s": round(time.time() - t0, 1), "freed_mb": freed, "at": now_iso()}
+             "elapsed_s": round(time.time() - t0, 1), "freed_mb": freed, "at": now_iso(),
+             "needs_elevation": _needs_elevation(steps)}
     remember(entry)
     return entry
 
@@ -2032,7 +2042,8 @@ def do_restart(svc: dict) -> dict:
                                "进程可能运行在 Session 0 或需要管理员权限"})
         entry = {"id": svc["id"], "name": svc.get("name", svc["id"]),
                  "action": "restart", "ok": False, "steps": steps,
-                 "elapsed_s": round(time.time() - t0, 1), "at": now_iso()}
+                 "elapsed_s": round(time.time() - t0, 1), "at": now_iso(),
+                 "needs_elevation": _needs_elevation(steps)}
         remember(entry)
         return entry
 
@@ -2086,7 +2097,8 @@ def do_restart(svc: dict) -> dict:
         result_ok = True
 
     entry = {"id": svc["id"], "name": svc["name"], "action": "restart", "ok": result_ok,
-             "steps": steps, "elapsed_s": round(time.time() - t0, 1), "at": now_iso()}
+             "steps": steps, "elapsed_s": round(time.time() - t0, 1), "at": now_iso(),
+             "needs_elevation": _needs_elevation(steps)}
     remember(entry)
     return entry
 
@@ -6604,6 +6616,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_history()
         elif path == "/api/settings":
             self._handle_settings_get()
+        elif path == "/api/elevation":
+            self._handle_elevation_get()
         elif path == "/api/service-settings":
             self._handle_service_settings_get()
         elif path == "/api/mesh/announce":
@@ -6769,6 +6783,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_op(payload)
         elif self.path.split("?", 1)[0] == "/api/settings":
             self._handle_settings_post(payload)
+        elif self.path.split("?", 1)[0] == "/api/elevation":
+            self._handle_elevation_post(payload)
         elif self.path.split("?", 1)[0] == "/api/service-settings":
             self._handle_service_settings_post(payload)
         else:
@@ -6913,6 +6929,76 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "未知服务 id"})
             return
         self._send(200, {"id": sid, "sections": history_sections(sid, limit)})
+
+    # -- 提权 ----------------------------------------------------------
+    def _elevation_view(self) -> dict:
+        from mozunitor import prefs
+        from mozunitor.security import elevate
+        pref = prefs.load(SECURITY.state_dir)
+        return {"admin": elevate.is_admin(),
+                "elevate_on_start": bool(pref.get("elevate_on_start")),
+                "external_backend": bool(EXTERNAL_BACKEND),
+                "no_elevate": bool(ELEVATE_DISABLED),
+                "supported": os.name == "nt"}
+
+    def _handle_elevation_get(self) -> None:
+        self._send(200, self._elevation_view())
+
+    def _handle_elevation_post(self, payload: dict) -> None:
+        if not self._authorized("write"):
+            self._send(401, {"error": "需要更高权限", "auth_required": True,
+                             "level": "write"})
+            return
+        if not self._is_loopback():
+            self._send(403, {"error": "提权只允许在本机操作"})
+            return
+        from mozunitor import prefs
+        if isinstance(payload.get("elevate_on_start"), bool):
+            data = prefs.load(SECURITY.state_dir)
+            data["elevate_on_start"] = bool(payload["elevate_on_start"])
+            prefs.save(SECURITY.state_dir, data)
+            SECURITY.audit.write("elevate_on_start",
+                                 value=data["elevate_on_start"],
+                                 ip=self._client_ip())
+            self._send(200, {"ok": True, **self._elevation_view()})
+            return
+        if not payload.get("elevate_now"):
+            self._send(400, {"ok": False, "error": "未知提权请求"})
+            return
+        if not self._authorized("admin"):
+            self._send(403, {"ok": False, "error": "以管理员身份重启需要管理员权限"})
+            return
+        if ELEVATE_DISABLED:
+            self._send(409, {"ok": False, "error": "测试环境禁用了提权",
+                             **self._elevation_view()})
+            return
+        if EXTERNAL_BACKEND:
+            self._send(409, {"ok": False,
+                             "error": "后端由外部进程运行，请以管理员身份启动该进程",
+                             **self._elevation_view()})
+            return
+        from mozunitor.security import elevate
+        if elevate.is_admin():
+            self._send(409, {"ok": False, "error": "当前已在管理员权限下运行",
+                             **self._elevation_view()})
+            return
+        ok, err = elevate.spawn_elevated(
+            ["--elevated-start", "--takeover-pid", str(os.getpid())])
+        if not ok:
+            self._send(409, {"ok": False, "error": err, **self._elevation_view()})
+            return
+        SECURITY.audit.write("elevate_request", ip=self._client_ip())
+        self._send(200, {"ok": True, "pending": True, **self._elevation_view()})
+
+        def _quit_later() -> None:
+            time.sleep(0.8)
+            callback = APP_QUIT
+            if callable(callback):
+                callback()
+            else:
+                os._exit(0)
+
+        threading.Thread(target=_quit_later, daemon=True).start()
 
     # -- 设置 ----------------------------------------------------------
     def _handle_settings_get(self) -> None:

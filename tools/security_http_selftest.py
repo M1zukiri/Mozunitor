@@ -89,7 +89,7 @@ class Client:
 
 
 def main() -> int:
-    print("=== security http selftest (1.3.7 check) ===")
+    print("=== security http selftest (1.3.8 check) ===")
     tmp = Path(tempfile.mkdtemp(prefix="mozu-p2-"))
     cfg = tmp / "services.json"
     state = tmp / "state"
@@ -101,6 +101,7 @@ def main() -> int:
         "MOZU_LAUNCH_TOKEN": LAUNCH,
         "MOZU_ACTION_LOG": str(tmp / "actions.jsonl"),
         "MOZU_NET_CATEGORY": "Private",
+        "MOZU_NO_ELEVATE": "1",
         "PYTHONIOENCODING": "utf-8",
     })
     proc = subprocess.Popen([sys.executable, "-u", str(ROOT / "monitor_server.py")],
@@ -174,6 +175,24 @@ def main() -> int:
         code, _, _ = local_client.req("GET", "/api/security",
                                       headers={"X-Mozunitor-Local-Token": local_tok})
         check("本地 token：可进 admin 路由", code == 200, str(code))
+
+        code, _, body = local_client.req("GET", "/api/elevation",
+                                         headers={"X-Mozunitor-Local-Token": local_tok})
+        elev = json.loads(body)
+        check("提权：可读取状态", code == 200 and elev.get("admin") is False
+              and elev.get("elevate_on_start") is False, str(elev)[:120])
+        code, _, body = local_client.req(
+            "POST", "/api/elevation", body={"elevate_on_start": True},
+            headers={"X-Mozunitor-Local-Token": local_tok})
+        elev = json.loads(body)
+        check("提权：可保存启动时提权", code == 200
+              and elev.get("elevate_on_start") is True, str(elev)[:120])
+        code, _, body = local_client.req(
+            "POST", "/api/elevation", body={"elevate_now": True},
+            headers={"X-Mozunitor-Local-Token": local_tok})
+        elev = json.loads(body)
+        check("提权：测试环境拒绝立即提权", code == 409
+              and "禁用" in str(elev.get("error")), str(elev)[:120])
 
         good = Client()
         code, _, body = good.req("POST", "/api/session/login", body={"password": PASSWORD})
