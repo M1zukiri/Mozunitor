@@ -523,3 +523,15 @@
   justify-content:flex-start; white-space:normal`，去掉 `button::before` 箭头，名称/元信息改为整行块级；
   UI 测试截图确认列表与 diff 正常。
 - 1.3.6 已部署两台（旧版 `Mozunitor-1.3.5.exe` 备份），冲突列表仍为各 60 个，21 个同步任务 idle、errors=0。
+
+## 2026-11-18 · 冲突清理与目录整理
+
+- 按「以本机文件为准」：把本机 Sync 里的 60 个冲突副本移到
+  `Mozunitor-prod\conflict-backup\20261118-134238\`（附 manifest.json），同步已删除 M1K 对应副本；
+  两侧冲突列表均为 0。
+- 删除本机 `RapidRAW`（51,939 文件 / 4,771 MB）与 `VisualMaj`（13,635 文件 / 1,461 MB），M1K 已无这两个目录。
+- M1K 的 MiaCode 目录改名为 `MiaCode_2.0.1_win_x64`：同步任务改到新目录名并补建共享侧目录，
+  734 个文件已一致；旧 `MiaCode-v1.2.0-win64-f7600e36` 本机保留（1,685 文件），M1K 只剩空目录。
+- 最终：本机 76,306 / M1K 74,642 个文件；仅本机存在 1,685（旧 MiaCode 目录，预期），
+  仅 M1K 存在 21（webmai 的 Junction/符号链接，按设计跳过），同名文件大小差异 0。
+- 21 个同步任务 enabled、idle、errors=0；本机 `C:` 剩余 427 GB，M1K `E:` 剩余 18.6 GB。
