@@ -593,3 +593,12 @@
 - 轮转阈值 10 MB × 保留 3 份；当前日志未达阈值，轮转逻辑已用本地小阈值用例验证。
 - 过程中的插曲：首次替换 `m1k-services.ps1` 时引号写错，导致启动脚本语法失败、服务一度停止；
   修正后经面板重启 ollama/proxy/rag 全部恢复，备份文件为 `*.bak-20261118-150321`。
+
+### 15:12 修复提权后重启弹出常驻命令行窗口
+
+- 原因：logwrap 由 `cmd.exe /c` 启动，cmd 会一直等待包装器（及其 ollama/proxy 子进程）退出，
+  控制台窗口随之常驻。
+- 修复：`m1k-services.ps1` 改为直接用 `pythonw.exe` 启动 `logwrap.py`（无控制台）；`logwrap.py`
+  增加 `--env K=V` 传参并用 `CREATE_NO_WINDOW` 启动子进程，ollama/proxy 不再经过 cmd。
+- 验证：进程树为 WMI → pythonw(logwrap) → ollama / proxy，无 cmd/powershell 残留；11434/11435
+  正常监听，日志继续写入（ollama 231 KB / proxy 28 KB）。
