@@ -260,7 +260,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.5"
+SERVER_VERSION = "Mozunitor/1.3.6"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
