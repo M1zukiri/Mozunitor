@@ -89,7 +89,7 @@ class Client:
 
 
 def main() -> int:
-    print("=== security http selftest (1.3.3 check) ===")
+    print("=== security http selftest (1.3.4 check) ===")
     tmp = Path(tempfile.mkdtemp(prefix="mozu-p2-"))
     cfg = tmp / "services.json"
     state = tmp / "state"

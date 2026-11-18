@@ -191,7 +191,7 @@
 - 引擎后台每 2 s 巡检：enabled、peer 在线、距上次运行 ≥ 间隔的任务执行；间隔按规模自适应（≤5000 文件 5 s、
   ≤5 万 30 s、更大 60 s）；同一任务用 claim 集合防并发。
 - 每个任务一份 base 快照 `.state/fileshare/sync/<id>.json`（`path → {hash, size, mtime_ns}`）。
-- 本地扫描递归跳过符号链接/重解析点与 `*.mozu-part`，只收元数据；远端先拉 `manifest_sig`（签名不变就复用内存清单），
+- 本地扫描递归跳过符号链接/重解析点、`*.mozu-part` 与 `.sync` 元数据目录（Resilio 等），只收元数据；远端先拉 `manifest_sig`（签名不变就复用内存清单），
   变了才用 `manifest_page` 分页拉全（entries 相对 `remote_path`）。
 - 首同步懒哈希：`prev` 为空且两侧 size+mtime 相同直接 adopt，不读内容；size 相同但 mtime 不同才本地/远端各算一次
   SHA-256；有 base 时只有变化侧才哈希。传输时顺流算 SHA-256 回写 base，不额外读一遍。
