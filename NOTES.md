@@ -583,3 +583,13 @@
 - restart 判定改为只看 kill 是否明确 `denied`：避免看护进程重新占端口被误判失败；拒绝时仍不执行启动脚本。
 - 验证：`security_http_selftest`、`service_interface_selftest`、`ui_mesh_check`、`ui_fileshare_check` 全部通过；
   M1K 上 ollama/proxy 已由 logwrap 托管，proxy 轮询日志不再增长。
+
+### 1.3.10 部署验证（15:1x）
+
+- 两台均已升到 1.3.10。M1K `/api/state` 中 ollama / ollama-proxy / rag 的 `terminate` 预检均为
+  `ok=true`（面板当前管理员），三服务进程与端口正常；同步任务 21 个、idle、errors=0。
+- ollama / proxy 已由 `logwrap.py` 托管（父进程 python → 子进程 ollama/proxy）；代理访问日志不再
+  新增 `/api/tags`、`/v1/models` 行（实测请求前后文件大小不变），普通请求（如 `/api/ps`）仍记录。
+- 轮转阈值 10 MB × 保留 3 份；当前日志未达阈值，轮转逻辑已用本地小阈值用例验证。
+- 过程中的插曲：首次替换 `m1k-services.ps1` 时引号写错，导致启动脚本语法失败、服务一度停止；
+  修正后经面板重启 ollama/proxy/rag 全部恢复，备份文件为 `*.bak-20261118-150321`。
