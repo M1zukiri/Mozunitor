@@ -17,6 +17,7 @@ let SEC = null;
 let SEC_ERR = '';
 let LIMIT = null;
 let ELEV = null;
+let STARTUP = null;
 
 /* 只读会话下要禁用的写类控件；本设备偏好（主题、置顶、卡片字段）不受影响。 */
 const RO_CONTROLS = [
@@ -25,6 +26,7 @@ const RO_CONTROLS = [
   '[data-revoke-device]', '[data-revoke-node]', '[data-service-tier]', '[data-service-keepalive]',
   '[data-cmd]', '[data-net]', '[data-pw]', '[data-node-url]', '[data-node-code]',
   '[data-fs-unlock]', '[data-elevate-now]', '[data-elevate-start]',
+  '[data-startup-autostart]', '[data-startup-background]',
 ].join(',');
 
 const RO_TEXT = '只读会话：重新以管理员身份登录后可操作';
@@ -352,6 +354,54 @@ async function elevateNow(btn) {
   }
 }
 
+function startupHTML() {
+  if (!STARTUP) return '<div class="empty">读取中…</div>';
+  if (STARTUP.error) {
+    return `<div class="empty">启动项读取失败：${esc(STARTUP.error)}</div>`;
+  }
+  if (!STARTUP.supported) return '<div class="empty">仅 Windows 支持开机自启。</div>';
+  const ro = isReadOnly();
+  const off = ro ? ` disabled title="${RO_TEXT}"` : '';
+  return `<label class="pref"><input type="checkbox" data-startup-autostart="1"${STARTUP.autostart ? ' checked' : ''}${off}>
+      开机时启动（登录后自动运行）</label>
+    <label class="pref"><input type="checkbox" data-startup-background="1"${STARTUP.start_in_background ? ' checked' : ''}${off}>
+      后台启动（开机自启只留托盘，不弹窗口）</label>
+    <p class="hint">托盘图标双击才打开面板，单击不会；启动路径带 --background 时也不会抢前台。</p>`;
+}
+
+async function loadStartup() {
+  try {
+    const r = await authFetch('/api/startup', { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    STARTUP = d;
+  } catch (e) {
+    STARTUP = { error: String(e) };
+  }
+  const box = $('#startup-body');
+  if (box) box.innerHTML = startupHTML();
+}
+
+async function saveStartup(patch) {
+  try {
+    const r = await authFetch('/api/startup', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: JSON.stringify(patch),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    STARTUP = d;
+    toast(patch.autostart !== undefined
+      ? (patch.autostart ? '已加入开机启动' : '已取消开机启动')
+      : (patch.start_in_background ? '已开启后台启动' : '已关闭后台启动'), 'ok');
+  } catch (e) {
+    toast(`保存启动设置失败：${e.message || e}`, 'bad');
+  }
+  const box = $('#startup-body');
+  if (box) box.innerHTML = startupHTML();
+}
+
 async function saveElevateStart(on) {
   try {
     const r = await authFetch('/api/elevation', {
@@ -512,6 +562,10 @@ async function revokeNode(id) {
 document.addEventListener('change', (e) => {
   const start = e.target.closest && e.target.closest('[data-elevate-start]');
   if (start) saveElevateStart(start.checked);
+  const auto = e.target.closest && e.target.closest('[data-startup-autostart]');
+  if (auto) { saveStartup({ autostart: auto.checked }); return; }
+  const bg = e.target.closest && e.target.closest('[data-startup-background]');
+  if (bg) saveStartup({ start_in_background: bg.checked });
 });
 
 document.addEventListener('click', (e) => {
@@ -576,6 +630,10 @@ export function renderSettings() {
       ${fileshareSection()}
     </section>
     <section class="settings-sec">
+      <h2>启动</h2>
+      <div id="startup-body">${STARTUP ? startupHTML() : '<div class="empty">读取中…</div>'}</div>
+    </section>
+    <section class="settings-sec">
       <h2>权限</h2>
       <div id="elevation-body">${ELEV ? elevationHTML() : '<div class="empty">读取中…</div>'}</div>
     </section>
@@ -591,6 +649,7 @@ export function renderSettings() {
   }
   loadFileshareLimit();
   loadElevation();
+  loadStartup();
 }
 
 export async function openSettings() {

@@ -264,7 +264,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.11"
+SERVER_VERSION = "Mozunitor/1.3.12"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -6697,6 +6697,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_settings_get()
         elif path == "/api/elevation":
             self._handle_elevation_get()
+        elif path == "/api/startup":
+            self._handle_startup_get()
         elif path == "/api/service-settings":
             self._handle_service_settings_get()
         elif path == "/api/mesh/announce":
@@ -6864,6 +6866,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_settings_post(payload)
         elif self.path.split("?", 1)[0] == "/api/elevation":
             self._handle_elevation_post(payload)
+        elif self.path.split("?", 1)[0] == "/api/startup":
+            self._handle_startup_post(payload)
         elif self.path.split("?", 1)[0] == "/api/service-settings":
             self._handle_service_settings_post(payload)
         else:
@@ -7078,6 +7082,44 @@ class Handler(BaseHTTPRequestHandler):
                 os._exit(0)
 
         threading.Thread(target=_quit_later, daemon=True).start()
+
+    # -- 开机自启与后台启动 ----------------------------------------------
+    def _startup_view(self) -> dict:
+        from mozunitor import prefs, startup
+        pref = prefs.load(SECURITY.state_dir)
+        return {"autostart": startup.enabled(),
+                "start_in_background": bool(pref.get("start_in_background")),
+                "shortcut": str(startup.path()),
+                "supported": os.name == "nt"}
+
+    def _handle_startup_get(self) -> None:
+        self._send(200, self._startup_view())
+
+    def _handle_startup_post(self, payload: dict) -> None:
+        if not self._authorized("write"):
+            self._send(401, {"error": "需要更高权限", "auth_required": True,
+                             "level": "write"})
+            return
+        if not self._is_loopback():
+            self._send(403, {"error": "启动项只允许在本机修改"})
+            return
+        from mozunitor import prefs, startup
+        data = prefs.load(SECURITY.state_dir)
+        pref_given = isinstance(payload.get("start_in_background"), bool)
+        if pref_given:
+            data["start_in_background"] = bool(payload["start_in_background"])
+            prefs.save(SECURITY.state_dir, data)
+            SECURITY.audit.write("start_in_background",
+                                 value=data["start_in_background"],
+                                 ip=self._client_ip())
+        if pref_given or isinstance(payload.get("autostart"), bool):
+            enable = bool(payload.get("autostart", startup.enabled()))
+            ok, err = startup.apply(enable, data["start_in_background"])
+            if not ok:
+                self._send(409, {"ok": False, "error": err, **self._startup_view()})
+                return
+            SECURITY.audit.write("autostart", value=enable, ip=self._client_ip())
+        self._send(200, {"ok": True, **self._startup_view()})
 
     # -- 设置 ----------------------------------------------------------
     def _handle_settings_get(self) -> None:

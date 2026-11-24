@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 NAME = "app-prefs.json"
-DEFAULTS = {"elevate_on_start": False}
+DEFAULTS = {"elevate_on_start": False, "start_in_background": True}
 
 
 def path(state_dir: Path) -> Path:

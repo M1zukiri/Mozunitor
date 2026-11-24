@@ -52,6 +52,12 @@ ICON_FILE = STATE_DIR / "mozunitor.ico"
 MUTEX_NAME = os.environ.get("MOZU_MUTEX") or "Local\\MozunitorApp"
 ERROR_ALREADY_EXISTS = 183
 TITLE = "Mozunitor"
+# 开机自启带这个参数：只进托盘，且不抢已有实例的窗口。
+BACKGROUND = "--background" in sys.argv
+# pystray 的 win32 后端把托盘回调挂在 WM_USER + 11 上，左键抬起（0x0202）就触发默认项
+# （pystray/_win32.py:200）。默认项因此不能直接绑显示窗口，否则单击也会弹。
+PYSTRAY_WM_NOTIFY = 0x040B
+WM_LBUTTONUP = 0x0202
 
 WIN = None
 TRAY = None
@@ -423,11 +429,38 @@ def build_tray():
     return pystray.Icon(
         "mozunitor", make_icon_image(), TITLE,
         menu=pystray.Menu(
-            pystray.MenuItem("打开面板", show_window, default=True),
+            pystray.MenuItem("打开面板", show_window),
             pystray.MenuItem("关闭窗口", hide_window),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("退出应用", quit_app),
         ))
+
+
+def tray_double_click(tray) -> None:
+    """托盘图标只认双击：吞掉单击的左键抬起，两次点击间隔在系统双击时间内才显示。
+
+    菜单项「打开面板」走 TrackPopupMenuEx 的回调，不经过这里，右键仍然可直接点开。
+    """
+    handlers = getattr(tray, "_message_handlers", None)
+    original = handlers.get(PYSTRAY_WM_NOTIFY) if handlers else None
+    if original is None:
+        log("托盘双击判定未装上：pystray 消息表结构变了，退回默认单击行为")
+        return
+    last = [0.0]
+
+    def on_message(wparam, lparam):
+        if lparam == WM_LBUTTONUP:
+            now = time.monotonic()
+            span = ctypes.windll.user32.GetDoubleClickTime() / 1000.0
+            if last[0] and now - last[0] <= span:
+                last[0] = 0.0
+                show_window()
+            else:
+                last[0] = now
+            return 0
+        return original(wparam, lparam)
+
+    handlers[PYSTRAY_WM_NOTIFY] = on_message
 
 
 # ---------------------------------------------------------------- 入口
@@ -483,6 +516,10 @@ def main() -> int:
             log(f"调试端口设置失败：{type(exc).__name__}: {exc}")
 
     if acquire_mutex():
+        if BACKGROUND:
+            ipc_send("ping", timeout=1.0)
+            log("已有实例在跑；本次是后台启动，不唤起它的窗口")
+            return 0
         reply = ipc_send("show")
         if reply == "ok":
             log("已有实例在跑，已请求它显示窗口")
@@ -524,8 +561,10 @@ def main() -> int:
             and "--elevated-start" not in sys.argv:
         pref = app_prefs.load(STATE_DIR)
         if pref.get("elevate_on_start"):
-            ok, err = elevate_mod.spawn_elevated(
-                ["--elevated-start", "--takeover-pid", str(os.getpid())])
+            takeover = ["--elevated-start", "--takeover-pid", str(os.getpid())]
+            if BACKGROUND:
+                takeover.append("--background")
+            ok, err = elevate_mod.spawn_elevated(takeover)
             if ok:
                 log("启动时提权：已发起 UAC，当前进程退出，交给管理员实例")
                 return 0
@@ -543,6 +582,7 @@ def main() -> int:
             WIN.events.closing += on_closing
             TRAY = build_tray()
             TRAY.run_detached()
+            tray_double_click(TRAY)
             webview.start(private_mode=False, storage_path=str(WEBVIEW_DIR),
                           icon=ensure_icon_file())
             return 1
@@ -574,14 +614,17 @@ def main() -> int:
     except Exception:  # noqa: BLE001 —— launch 注入失败要退化成普通登录，不能拦住窗口
         log("launch token 注入失败，退回口令登录")
     WIN = webview.create_window(TITLE, panel_url,
-                                x=x, y=y, width=width, height=height, js_api=API)
+                                x=x, y=y, width=width, height=height, js_api=API,
+                                hidden=BACKGROUND)
     WIN.events.closing += on_closing
     TRAY = build_tray()
     TRAY.run_detached()
+    tray_double_click(TRAY)
     log(f"托盘已起，进入 webview.start()（面板 http://127.0.0.1:{port}/）")
-    # 启动后主动置前一次：实测窗口可能被别的窗口盖住，用户会以为「应用没起来」。
+    # 前台启动主动置前一次：实测窗口可能被别的窗口盖住，用户会以为「应用没起来」。
+    # 后台启动（开机自启）不置前，否则每次登录都会把窗口顶到当前应用上面。
     webview.start(private_mode=False, storage_path=str(WEBVIEW_DIR),
-                  icon=ensure_icon_file(), func=focus_window)
+                  icon=ensure_icon_file(), func=None if BACKGROUND else focus_window)
 
     monitor_server.remember({
         "action": "app:quit", "id": "mozunitor-app", "name": "Mozunitor 应用",

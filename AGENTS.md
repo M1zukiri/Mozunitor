@@ -9,7 +9,7 @@ domains: -
 contexts: -
 -->
 
-Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.11**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）。
+Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.12**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）。
 
 全局基线见 `~/.dsh/AGENTS.md`（第 0 节 profile 取用协议）。本文件只记本项目硬约束与坑；使用说明见 `README.md`，设计依据与实测见 `docs/SPEC.md`，进度见 `NOTES.md`。
 
@@ -58,7 +58,9 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 按名清理（`stop.kill_first` / `kill_first_remote`）必须能限定路径：同名不同路径的进程真实存在（Ollama 与 Bonsai 的 runner 都叫 `llama-server.exe`），只按名会把别家的模型杀掉；每项可写成 `{"name": "llama-server", "path_contains": "\Ollama\lib\ollama\\"}`，路径读不到时不终止并单独报出。
 - 提权：设置 → 权限 提供「以管理员身份重启」（UAC + 接管等待）与「启动时提权」开关（偏好存 `.state/app-prefs.json`）；立即提权只允许本机管理员，测试用 `MOZU_NO_ELEVATE=1` 禁用。
 - 改环境变量对已在运行的父进程无效：启动器要自己显式 set 关键绑定变量，别依赖继承（2026-10-13 实测）。
-- 单实例：命名互斥量 + `.state/app-ipc.json` 的 IPC；重复启动只唤起已有窗口。
+- 单实例：命名互斥量 + `.state/app-ipc.json` 的 IPC；重复启动只唤起已有窗口，带 `--background` 的重复启动只发 `ping`。
+- 托盘只认双击：pystray 在 win32 上**单击**（`WM_LBUTTONUP`，`_win32.py:200`）就调用默认项，所以默认项不能直接绑 `show_window`；`app.tray_double_click()` 按 `GetDoubleClickTime` 判定，`tools\app_shell_selftest.py` 守着这条。
+- 启动形态：`--background`（开机自启的 `Startup\Mozunitor.lnk` 里带）建隐藏窗口、不置前，也不给已有实例发 `show`；「开机时启动 / 后台启动」存 `.state/app-prefs.json`，快捷方式由 `mozunitor/startup.py` 写（`MOZU_NO_AUTOSTART=1` 时只拒绝写入）。
 - 生产部署：本机 `Mozunitor-prod\`（托盘 exe + `start-mozunitor.cmd` + 自启动快捷方式），M1K `***REMOVED***\`（计划任务 `Mozunitor` 指向同一启动脚本）。真实 `services.json` 与 `.state` 只存在部署目录。
 
 ## 保活与中继
@@ -80,6 +82,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 
 - 提交前必跑（全部 exit 0）：`python tools\security_selftest.py`、`python tools\security_http_selftest.py`、
   `python tools\mesh_selftest.py`、`python tools\mesh_discovery_selftest.py`、`python tools\service_interface_selftest.py`；
+  改过 `app.py` 的托盘/IPC 再加 `python tools\app_shell_selftest.py`（不建窗口，桩测点击判定与参数解析）；
   1.3 文件共享再加 `python tools\fileshare_selftest.py`（双实例经隧道读写、WebDAV 语义、只读/越界拒绝、
   真实隧道下同步上传/拉取/删除/冲突）与 `python tools\fileshare_webdav_selftest.py`（假 peer 的代理方法集）、
   `python tools\fileshare_sync_selftest.py`（假 peer 的同步引擎：冲突/归档/只拉取/离线/断点续传）、

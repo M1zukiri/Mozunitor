@@ -635,3 +635,20 @@
   （无 `llama-server` 进程），预热要占 11.9 GB 显存，留到下次驻留时做。
 - 顺带：本机对 m1zukiri 的旧节点记录已失效（`/api/node` 返回 401 且不回落 mesh），清掉后经账号
   挑战应答恢复在线、节点名正确；这是旧配对记录与新面板不匹配，与本次改动无关。
+
+## 2026-11-24 · 1.3.12：托盘只认双击，启动不再抢前台
+
+- 现象（本机）：面板时不时自己出现在当前应用最上层。查 `logs\app.out` 的 15 条「窗口已显示并置前」
+  发现四组同秒两条（11-16 13:34:10、20:11:46，11-17 18:53:15，11-21 22:29:00），其余为单条。
+- 原因一：`MenuItem(..., default=True)` 在 pystray 0.19.5 的 win32 后端由 `WM_LBUTTONUP` 触发
+  （`_win32.py:200`），单击即弹窗；双击产生两次 UP，于是连弹两次。托盘历史上所有弹窗都来自这里
+  （这些记录前没有「启动」行，不是第二实例）。
+- 原因二：`webview.start(func=focus_window)` 在每次启动后 `SW_RESTORE` + 临时 `HWND_TOPMOST` +
+  `SetForegroundWindow`，开机自启（`Startup\Mozunitor.lnk` → `start-mozunitor.cmd` → exe）每次都抢前台。
+- 原因三：任何第二次启动都会经 IPC 让已有实例 `show`，不区分人点开的与被保活/计划任务拉起的。
+- 修复：`app.tray_double_click()` 吞掉单击、两次 UP 在 `GetDoubleClickTime()` 内才显示；右键菜单
+  「打开面板」照旧；`--background` 建隐藏窗口且不置前，重复的后台启动只 `ping`；「设置 → 启动」新增
+  「开机时启动 / 后台启动」，快捷方式由 `mozunitor/startup.py` 写（`/api/startup`，write + 本机 + CSRF）。
+- 验证：`app_shell_selftest`（单击不显示 / 双击一次 / 右键透传 / `--background` 解析）、
+  `security_selftest` 与 `security_http_selftest` 全 PASS；另起隔离实例（8199 端口、独立 mutex 与 state）
+  实测 `--background` 后主窗口 `IsWindowVisible=false`、IPC `show` 后为 true、`quit` 正常退出。

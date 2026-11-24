@@ -89,7 +89,7 @@ class Client:
 
 
 def main() -> int:
-    print("=== security http selftest (1.3.11 check) ===")
+    print("=== security http selftest (1.3.12 check) ===")
     tmp = Path(tempfile.mkdtemp(prefix="mozu-p2-"))
     cfg = tmp / "services.json"
     state = tmp / "state"
@@ -102,6 +102,8 @@ def main() -> int:
         "MOZU_ACTION_LOG": str(tmp / "actions.jsonl"),
         "MOZU_NET_CATEGORY": "Private",
         "MOZU_NO_ELEVATE": "1",
+        "MOZU_NO_AUTOSTART": "1",
+        "MOZU_STARTUP_DIR": str(tmp / "startup"),
         "PYTHONIOENCODING": "utf-8",
     })
     proc = subprocess.Popen([sys.executable, "-u", str(ROOT / "monitor_server.py")],
@@ -193,6 +195,25 @@ def main() -> int:
         elev = json.loads(body)
         check("提权：测试环境拒绝立即提权", code == 409
               and "禁用" in str(elev.get("error")), str(elev)[:120])
+
+        code, _, body = local_client.req("GET", "/api/startup",
+                                         headers={"X-Mozunitor-Local-Token": local_tok})
+        start = json.loads(body)
+        check("启动项：默认后台启动、未装自启", code == 200
+              and start.get("start_in_background") is True
+              and start.get("autostart") is False, str(start)[:120])
+        code, _, body = local_client.req(
+            "POST", "/api/startup", body={"start_in_background": False},
+            headers={"X-Mozunitor-Local-Token": local_tok})
+        start = json.loads(body)
+        check("启动项：可保存后台启动", code == 200
+              and start.get("start_in_background") is False, str(start)[:120])
+        code, _, body = local_client.req(
+            "POST", "/api/startup", body={"autostart": True},
+            headers={"X-Mozunitor-Local-Token": local_tok})
+        start = json.loads(body)
+        check("启动项：测试环境拒绝写自启", code == 409
+              and "禁用" in str(start.get("error")), str(start)[:120])
 
         good = Client()
         code, _, body = good.req("POST", "/api/session/login", body={"password": PASSWORD})
