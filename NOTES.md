@@ -674,3 +674,28 @@
   收到 `^C` 退出（`rag.err.log` 只有 2 字节 `^C`），到今晚仍未恢复；经 WMI 跑 `m1k-services.ps1`（按端口幂等）
   拉回，`***REMOVED***:8000` 起来后 `/health` 5/5；`llm-console` 也在重启后掉线，用 `/api/restart` 拉回。
 - 遗留差异：M1K 的自启是计划任务，设置页的「开机时启动 / 后台启动」只写启动目录快捷方式，管不到它。
+## 2026-11-25 · 文件共享：M1K 从未声明共享目录，同步任务改名后失配
+
+- 现象（M1K）：`.state\fileshare\sync.json` 的 21 个任务全部 `state=waiting`、`waiting_reason=设备不在节点列表中`，
+  `last_ok` 停在 2026-11-18 14:19:06；本机面板文件共享页把 M1K 标成「不支持（1.2 旧节点，只放行服务隧道）」。
+- 原因一（同步停摆）：11-18 14:16–14:19 的手工脚本（`***REMOVED***\logs\fix_node*.py`）把节点 id 从
+  `m1kbox-pc` 改成 `m1kbox`，但没改 `sync.json` 里 21 个任务的 `peer_id`。`SyncEngine._peer`（sync.py:573）
+  按 `row["id"] == peer_id` 匹配取不到，`_execute`（sync.py:461）于是每次 `_wait_task(..., "设备不在节点列表中")`
+  （sync.py:478-480），任务调度照跑、传输永不发生。
+- 原因二（显示「不支持」）：M1K 的 `.state\fileshare\` 从来没有 `shares.json`，`FILESHARE_STORE.has_enabled()`
+  为假，`_handle_fileshare_tunnel` 回 404「本节点没有开放文件共享」（monitor_server.py:6282-6284）；本机探测把该 404
+  映射成 `fileshare=false`（monitor_server.py:3760 起），`fileshare.js:256` 据此走「1.2 旧节点」分支（:269）。
+  与版本无关：两侧都已是 1.3.12，35 个模块里只有 `prefs`、`security.authz` 两处字节码不同。
+- 修复一：经 IPC `quit` 停 M1K 实例（第一次 quit 后 4 s 被外部拉起，需轮询确认进程消失再改文件，否则 10 分钟一次的
+  SyncStore tick 会写回）后，把 21 个任务合并成 1 个整树任务（local `***REMOVED***`、remote 取共享根、`peer_id=m1kbox`），
+  21 份基线按 `remote_path` 前缀合并进新基线 `sync\b1e7c4.json`（74620 条），计数、字节、冲突数按任务累加；旧
+  `sync.json`、`sync\`、`xfer\` 整体备份在 `logs\fileshare-fix-20261125-210132\`。
+- 修复二：M1K 上用 `X-Mozunitor-Local-Token`（`.state\local-token`）对 `http://127.0.0.1:8090/api/fileshare/share`
+  发 `op=add`，新增共享 `Sync → ***REMOVED***`（读写、archive 30 天）。ShareStore 内存与磁盘同时更新，不重启、不中断传输。
+- 验证：M1K 任务 21:05:19 `scanning` → 21:06:27 `transferring`、`error` 空；两侧各触碰约 60 个文件、各 3 个
+  `.conflict-*`（均在 `Majproject\制作中\Purarine\.miacode\`，无冲突风暴）；`moz_probe.py` 得 `fileshare:1` 与
+  `shares=[5a0b42 Sync write]`；本机 `/api/fileshare/state` 里 M1K `fileshare=true`；WebDAV
+  `/r/<token>/M1K/Sync/` 由 502 转 207（peer 段用显示名，不用节点 id）。
+- 连带：查 WebDAV 时发现 `_CODE_STATUS` 没有 E_SHARE 的映射，缺共享时报 502 而不是 404/409（webdav.py），暂未改。
+- 遗留：`fileshare.js:269` 把「对端没开放共享」和「旧节点不支持」写成同一句，需分状态；首次整树传输按实测
+  1.08 MB/s 估需 1–2 小时；合并后的 21 份旧基线与 `xfer\` 碎片未清理。
