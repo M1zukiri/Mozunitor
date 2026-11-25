@@ -238,6 +238,15 @@ function sharesHTML() {
     </div>`).join('');
 }
 
+/* 对端不可浏览的原因：后端 reason 区分「旧节点没有该服务」与「新节点没声明共享」，
+   老后端不下发 reason 时只给中性说明，不猜版本。 */
+function peerWhy(p) {
+  const reason = String((p && p.reason) || '');
+  if (reason === 'old-node') return '该设备运行 1.2 或更早版本，只放行服务隧道，不支持文件共享。';
+  if (reason === 'no-share') return '该设备还没有开放共享目录：在对端「文件共享」页添加共享后，这里就能浏览。';
+  return '该设备不支持文件共享。';
+}
+
 function peersHTML() {
   const un = unavailableHTML();
   if (un) return un;
@@ -266,14 +275,14 @@ function peersHTML() {
         + `</div>`).join('')
       : '<div class="empty">该设备还没有共享目录</div>';
     const body = support
-      ? '<div class="empty">该设备不支持文件共享（1.2 旧节点，只放行服务隧道）。</div>'
+      ? `<div class="empty">${peerWhy(p)}</div>`
       : `<details class="fs-remote-shares"${online ? ' open' : ''}>`
         + `<summary>共享目录 ${shares.length}</summary>${list}</details>`;
     return `<div class="fs-device${online ? '' : ' off'}" data-fs-peer="${esc(p.id)}">
         <div class="fs-device-head">
           <span class="fs-dot" data-state="${online ? 'on' : 'off'}" title="${esc(meta)}"></span>
           <strong class="fs-device-name">${esc(p.name || p.id)}</strong>`
-      + (support ? '<span class="badge">不支持</span>' : '')
+      + (support ? `<span class="badge">${p.reason === 'no-share' ? '无共享' : '不支持'}</span>` : '')
       + `<span class="fs-device-meta">${esc(meta)}</span>
         </div>${body}</div>`;
   }).join('');

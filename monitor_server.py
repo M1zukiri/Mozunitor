@@ -264,7 +264,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.12"
+SERVER_VERSION = "Mozunitor/1.3.13"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -3758,8 +3758,8 @@ def _fileshare_client(peer: dict) -> fileshare_protocol.FileshareClient:
 
 
 def _fileshare_probe_peer(rec) -> dict:
-    """拉一次远端共享清单并缓存；老节点（隧道 404）标记为不支持。"""
-    result = {"at": time.time(), "fileshare": True, "shares": []}
+    """拉一次远端共享清单并缓存；隧道 404 时区分「没开放共享」与「旧节点没有该服务」。"""
+    result = {"at": time.time(), "fileshare": True, "shares": [], "reason": ""}
     try:
         client = _fileshare_client({"id": rec.id, "name": rec.name})
         try:
@@ -3767,10 +3767,16 @@ def _fileshare_probe_peer(rec) -> dict:
             result["fileshare"] = bool(hello.get("fileshare"))
             if result["fileshare"]:
                 result["shares"] = client.shares()
+            else:
+                result["reason"] = "no-share"
         finally:
             client.close()
     except mesh_client.MeshError as exc:
+        # 新节点没声明共享时 `_handle_fileshare_tunnel` 回 404「本节点没有开放文件共享」，
+        # 1.2 及更早版本没有这个服务，走未知服务分支回 404「没有这个可暴露服务」。
         result["fileshare"] = exc.status != 404
+        result["reason"] = ("old-node" if "没有这个可暴露服务" in str(exc)
+                            else "no-share") if exc.status == 404 else ""
     except fileshare_protocol.FileshareError as exc:
         result["fileshare"] = exc.code != "E_CONN"
         with FILESHARE_LOCK:
@@ -3796,6 +3802,7 @@ def _fileshare_peer_rows() -> list[dict]:
         rows.append({"id": rec.id, "name": rec.name, "online": online,
                      "last_ok_at": float(st.get("at") or 0),
                      "fileshare": bool(cache.get("fileshare", True)),
+                     "reason": str(cache.get("reason") or ""),
                      "shares": [s for s in (cache.get("shares") or [])
                                 if isinstance(s, dict)]})
     return rows

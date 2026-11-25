@@ -699,3 +699,20 @@
 - 连带：查 WebDAV 时发现 `_CODE_STATUS` 没有 E_SHARE 的映射，缺共享时报 502 而不是 404/409（webdav.py），暂未改。
 - 遗留：`fileshare.js:269` 把「对端没开放共享」和「旧节点不支持」写成同一句，需分状态；首次整树传输按实测
   1.08 MB/s 估需 1–2 小时；合并后的 21 份旧基线与 `xfer\` 碎片未清理。
+## 2026-11-25 · 1.3.13：文件共享页把「没声明共享」与「旧节点不支持」分开
+
+- 现象：面板「设备与共享」把 M1K 标成「不支持（1.2 旧节点，只放行服务隧道）」，实际是 M1K 没有声明任何共享目录。
+- 原因：`_fileshare_probe_peer`（monitor_server.py:3760）把隧道 404 一律记成 `fileshare=false`，前端
+  `fileshare.js:269` 只有一种文案。而 404 有两个来源——`_handle_fileshare_tunnel` 的「本节点没有开放文件共享」
+  （新节点、没声明共享）与 `_handle_mesh_tunnel` 未知服务分支的「没有这个可暴露服务」（1.2 及更早版本）。
+- 修复：探测结果增加 `reason`（`no-share` / `old-node`，随 `/api/fileshare/state` 的 peers 下发）；前端新增
+  `peerWhy()` 按 reason 分成两种说明，徽章分「无共享」「不支持」，老后端不下发 reason 时给中性文案，不猜版本。
+- 验证：mock `_fileshare_client` 抛 404 两条文案 → `old-node` / `no-share`，抛 502 → `fileshare=true`；
+  `fileshare_selftest`、`fileshare_webdav_selftest`、`fileshare_sync_selftest`、`fileshare_snapshot_selftest`、
+  `security_selftest`、`security_http_selftest`、`mesh_selftest`、`mesh_discovery_selftest`、
+  `service_interface_selftest` 全 exit 0；`ui_fileshare_check.py` 73 PASS / 0 FAIL。
+- 部署：本机 `Mozunitor-prod` 与 M1K `***REMOVED***` 均换 1.3.13（旧包改名 `Mozunitor-1.3.12.exe`），
+  经 IPC `quit` 停止后替换、`start-mozunitor.cmd` / 计划任务 `\Mozunitor` 启动；两侧 `/api/setup/status`
+  均报 `Mozunitor/1.3.13`，M1K 同步任务 `b1e7c4` 重启后重新进入 `scanning`。
+- 连带：`VERSION.txt` 此前停在 1.3.11，本次随包写 1.3.13。
+- 遗留：`fileshare/webdav.py` 的 `_CODE_STATUS` 仍没有 E_SHARE 的映射，对端缺共享时列目录回 502 而不是 404/409。
