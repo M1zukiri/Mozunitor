@@ -61,7 +61,8 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 单实例：命名互斥量 + `.state/app-ipc.json` 的 IPC；重复启动只唤起已有窗口，带 `--background` 的重复启动只发 `ping`。
 - 托盘只认双击：pystray 在 win32 上**单击**（`WM_LBUTTONUP`，`_win32.py:200`）就调用默认项，所以默认项不能直接绑 `show_window`；`app.tray_double_click()` 按 `GetDoubleClickTime` 判定，`tools\app_shell_selftest.py` 守着这条。
 - 启动形态：`--background`（开机自启的 `Startup\Mozunitor.lnk` 里带）建隐藏窗口、不置前，也不给已有实例发 `show`；「开机时启动 / 后台启动」存 `.state/app-prefs.json`，快捷方式由 `mozunitor/startup.py` 写（`MOZU_NO_AUTOSTART=1` 时只拒绝写入）。
-- 生产部署：本机 `Mozunitor-prod\`（托盘 exe + `start-mozunitor.cmd` + 自启动快捷方式），M1K `***REMOVED***\`（计划任务 `Mozunitor` 指向同一启动脚本）。真实 `services.json` 与 `.state` 只存在部署目录。
+- 生产部署：本机 `Mozunitor-prod\`（托盘 exe + `start-mozunitor.cmd` + 自启动快捷方式），M1K `***REMOVED***\`（计划任务 `Mozunitor` 指向同一启动脚本，`RunLevel=HighestAvailable`，脚本带 `--background`）。真实 `services.json` 与 `.state` 只存在部署目录。
+- M1K 的开机自启是计划任务，不是启动目录快捷方式：「设置 → 启动」的两个开关只写 `Startup\Mozunitor.lnk`，在 M1K 上切它会建出重复快捷方式、取消也停不掉任务。
 
 ## 保活与中继
 

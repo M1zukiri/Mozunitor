@@ -652,3 +652,25 @@
 - 验证：`app_shell_selftest`（单击不显示 / 双击一次 / 右键透传 / `--background` 解析）、
   `security_selftest` 与 `security_http_selftest` 全 PASS；另起隔离实例（8199 端口、独立 mutex 与 state）
   实测 `--background` 后主窗口 `IsWindowVisible=false`、IPC `show` 后为 true、`quit` 正常退出。
+
+## 2026-11-25 · 1.3.12 部署到 M1K，计划任务改为最高权限
+
+- 现象（M1K）：面板同样会自己到前台。`***REMOVED***\logs\app.out` 里 11-25 00:09:04 与 20:20:56
+  都是「Mozunitor 1.3.11 启动」→「已有实例在跑，已请求它显示窗口」→「窗口已显示并置前」，
+  即保活调 `schtasks /run` 时旧代码把已有窗口拉到前台。
+- 部署：本机 1.3.12 exe（`E4BDE7…3D59`，28605642 字节）上传到 `***REMOVED***`，旧实例经 IPC `quit`
+  停掉，`Mozunitor.exe` 改名 `Mozunitor-1.3.11.exe`，新包换名就位；`start-mozunitor.cmd` 的 start 行加
+  `--background`。
+- 提权：M1K 的 `.state/app-prefs.json` 开着「启动时提权」，计划任务原本是 LeastPrivilege，所以每次开机与
+  保活都弹 UAC（11-22 至 11-24 共 6 条记录）。改为 `RunLevel=HighestAvailable` 后开机即以管理员身份运行，
+  不再「已发起 UAC → 当前进程退出 → 提权接管」。
+  - `schtasks /change /tn Mozunitor /rl HIGHEST` 在这台机器上会让 ssh 会话挂死（60 s 无返回），改用 XML：
+    `/query /xml ONE` 导出 → 在 `</UserId>` 后插 `<RunLevel>HighestAvailable</RunLevel>` →
+    `/create /xml ... /f`。
+- 验证：`schtasks /run` 后日志为「1.3.12 启动 / IPC 就绪 127.0.0.1:55996 / 托盘已起」，无提权行；
+  `/api/elevation` admin=true；主进程 `MainWindowHandle=0`。再跑一次任务只多「已有实例在跑；本次是后台启动，
+  不唤起它的窗口」，pid 不变、无「窗口已显示并置前」。
+- 连带：换 exe 前停旧实例只停面板，`m1k-services.ps1` 拉起的 rag 早在 11-24 14:10:35 就随上次面板提权重启
+  收到 `^C` 退出（`rag.err.log` 只有 2 字节 `^C`），到今晚仍未恢复；经 WMI 跑 `m1k-services.ps1`（按端口幂等）
+  拉回，`***REMOVED***:8000` 起来后 `/health` 5/5；`llm-console` 也在重启后掉线，用 `/api/restart` 拉回。
+- 遗留差异：M1K 的自启是计划任务，设置页的「开机时启动 / 后台启动」只写启动目录快捷方式，管不到它。
