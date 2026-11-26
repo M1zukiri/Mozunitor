@@ -716,3 +716,18 @@
   均报 `Mozunitor/1.3.13`，M1K 同步任务 `b1e7c4` 重启后重新进入 `scanning`。
 - 连带：`VERSION.txt` 此前停在 1.3.11，本次随包写 1.3.13。
 - 遗留：`fileshare/webdav.py` 的 `_CODE_STATUS` 仍没有 E_SHARE 的映射，对端缺共享时列目录回 502 而不是 404/409。
+
+## 2026-11-26 · 历史脱敏并推到公开仓库
+
+- 现象：`feat/1.2-mesh` 累积 104 个 commit（1.2.0 → 1.3.13）从未推送，本地 tag 停在 `v1.1.5`；远端只有 1.1.x 的 `main`。
+- 原因：仓库自 1.1.x 起就是公开的，而历史提交里带着真实 tailnet 地址、自签证书指纹、一次性 setup code、
+  私人邮箱与构建产物的绝对路径。
+- 修复：用 `git filter-repo` 重写全部历史——替换真实地址与证书指纹、邮箱统一为 noreply、删掉
+  `mobile/.dart_tool`、`mobile/build`、`local.properties` 等构建产物；再 force push `main`、
+  `refactor/security`、`feat/1.2-mesh` 与 8 个 tag。
+- 验证：重写后 `--all` 共 104 commit、8 tag；对真实地址、用户名路径、校园标识、setup code、带冒号指纹、
+  私人邮箱的全历史检索均 0 命中；远端 clone 复核与本地一致。
+- 连带：重写前全库备份在 `%TEMP%\Mozunitor-pre-scrub.bundle`（14 MB），需要旧历史时用
+  `git bundle unbundle` 取回。
+- 遗留：GitHub 对曾被访问过的旧 commit 仍能解析，彻底清除要联系 GitHub Support；`main` 仍停在 1.1.x，
+  当前版本 1.3.13 在 `feat/1.2-mesh`。
