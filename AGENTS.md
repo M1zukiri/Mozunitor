@@ -32,6 +32,18 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 初始化创建账号（用户名 + 口令，1.1.4 起没有 setup code）；完成后拒绝再次初始化。登录与 mesh 挑战都按来源地址限流。
 - 口令只存 `scrypt` 哈希；token 只存哈希；`.state/`、`logs/`、真实 `services.json` 不入库。旧 `?token=`、`/api/auth`、`/api/credentials` 一律 410，不做兼容层。
 - forwards 用短 TTL ticket（60 s、限次、绑服务/目标端口/来源 CIDR）；转发代理只绑网络入口 IP，ticket 核销后下发 HttpOnly Cookie 供子资源复用。
+- 请求体上限按路径取：只有 `POST /api/device/channel` 是 **2 MiB**，其余 POST 一律 **64 KiB**（`monitor_server.py` 的 `do_POST` 里 `limit = 2 * 1024 * 1024 if path == "/api/device/channel" else 65536`）。改这个判断就同时改了通道与所有普通端点的行为，别顺手放宽。
+- 设备作用域 API 只挂 `listener="network"`：`GET|POST /api/device/sync`、`GET /api/device/conflicts`、`POST /api/device/channel`（`mozunitor/security/authz.py`）。`/api/fileshare/*` 全部保持 `listener="local"`，手机经 network 入口访问不到是**设计**，不要为了顺手互通把本地端点放开。
+
+## Android 客户端
+
+- `android/` 是 Kotlin（Compose M3 + Navigation + ViewModel/StateFlow）客户端，单 `app` 模块、包名 `com.mozunitor.app`，手写 `AppContainer` 注入，不引 Hilt/Koin。
+- 构建：`JAVA_HOME` 指向 JDK 21（`***REMOVED***\.jdks\jdk21.0.13_1`）、`ANDROID_HOME` 指向 SDK；**工程路径含中文时 Gradle 8.13 的 test worker 会 ClassNotFoundException**，一律 `subst <盘符>: <worktree>` 后从盘符的 `android` 目录构建。
+- 每个面板一套 `OkHttpClient` + `CookieJar`；登录后非安全方法带 `X-Mozunitor-CSRF`；401 清会话、403 分 CSRF/权限、409 是重启锁。
+- TLS 只认 TOFU SHA-256 叶子指纹：`/api/security` 的指纹在 `network.tls_fingerprint`（**不是顶层**），首次确认后写 DataStore，指纹变化一律拒绝。
+- WebView 只允许「HTTPS + 与面板同 host」在主框架内导航（不看端口，`fwd_port` 转发页要用）；Basic Auth 与 SSL 放行按端口全等；退出页面清 Cookie 与 WebStorage。
+- 设备令牌 `mozd_` 只存 Keystore 加密的 SharedPreferences，日志与 UI 不出现完整令牌；设备 API 用 `Authorization: Bearer mozd_...`。
+- 测试与验收：`***REMOVED***\gradlew.bat :app:testDebugUnitTest :app:assembleDebug`；真机/模拟器验收独占 `emulator-5554`，装包会互相覆盖，不要 `pm clear` 别人的面板。
 
 ## 配置与只读边界
 

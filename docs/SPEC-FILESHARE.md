@@ -240,6 +240,23 @@
 - 调度：后台每 300 s 巡检每个共享，按 `snapshot_hours` 决定是否建快照，并按 `snapshot_keep`、
   `archive_days` 清理。快照统计（文件数/字节）在列举时遍历快照树，不写 sidecar。
 
+### 7.3 设备通道（Android 客户端）
+
+- 手机不跑 WebDAV：桌面把「这台设备的同步任务要做的事」包装成 op，经 `POST /api/device/channel`
+  长轮询交给手机执行（25 s hold，返回 `network`/`write`/`json` 语义），手机执行完在同一请求里回报。
+  op 集与 `mozf1` 协议见本文 §2.1；手机侧白名单外的 op 一律 `E_OP`。
+- 桌面侧 `DeviceFileshareClient` 与 `FileshareClient` 方法集相同，`SyncEngine` 的算法不改：
+  只是把文件操作换成一个经通道往返的客户端（`mozunitor/fileshare/device_channel.py`）。
+- 通道传输的是分片而非整文件：单次结果 512 KiB 分片，通道请求体上限 **2 MiB**，其余 POST 端点仍是
+  **64 KiB**（`monitor_server.py` 的 `do_POST` 按路径取上限）。
+- 设备作用域 API（只挂 network 入口，`Authorization: Bearer mozd_...`）：
+  `GET /api/device/sync`（本设备的同步任务与进度）、`POST /api/device/sync`
+  （`{"op":"pause"|"resume"|"run","id":...}`）、`GET /api/device/conflicts`（本设备的冲突副本）。
+  归属判据是任务 `peer_id == 令牌设备 id`；非本设备任务与不存在任务回同一个 404；
+  拒绝路径写 `device_sync_denied` 审计；`conflicts` 每设备 2 s 限流（超限 429 + `Retry-After`）。
+- 已知限制：设备 API 的 409 判定非原子、任务被删的竞态会回 400、同目录多任务会产生重复冲突条目、
+  冲突副本文件名里的设备名是副本生成时那一侧的名字。详见 `docs/android/DEVICE_API.md`。
+
 ## 8. 兼容
 
 - 1.2.x 节点收到 `fileshare` 隧道请求返回 404：表现为「该设备无文件共享」，不影响既有服务隧道。
