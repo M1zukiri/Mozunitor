@@ -1,8 +1,10 @@
 # Android 设备通道（反向 HTTP）
 
 桌面端把文件共享请求投给手机，手机长轮询领取、执行、回报。连接方向始终是
-「手机 → 桌面」的 HTTPS 请求，手机不监听端口；桌面侧用同一条通道驱动
-`SyncEngine`，把手机当作 `FileshareClient` 使用。
+「手机 → 桌面」的 HTTPS 请求，手机不监听端口。本分支只提供通道与桌面侧
+客户端：`monitor_server.py` 的 `client_factory` 现在仍返回
+`fileshare_protocol.FileshareClient`，把它接到 `DeviceFileshareClient` 由
+pr-106 的同步任务 API 完成。
 
 端点 `POST /api/device/channel`，只挂在网络入口（`lan` / `tailnet`），
 回环入口不提供。TLS 与配对时是同一张自签证书：手机钉住指纹，指纹变化时
@@ -16,9 +18,12 @@
 
 ## 请求形态
 
-单次请求体上限 2 MiB（其他端点是 64 KiB）。超过时网关在鉴权之前就返回
-`413`，响应体是 `{"error": "请求体过大"}`，没有 `code` 字段；`413 E_LIMIT`
-只用于 hub 侧的分片、`payload`、`total` 或累计结果超限。
+单次请求体上限 2 MiB（其他端点是 64 KiB）。超限分两层：
+
+- 端点层：网关在读 body 之前就返回 `413`，响应体是 `{"error": "请求体过大"}`，
+  没有 `code` 字段。
+- hub 层：请求体在限额内，但分片、`payload`、`total` 或累计结果超限时返回
+  `413 E_LIMIT`。
 
 | 形态 | 请求体 | 响应 |
 | --- | --- | --- |
@@ -100,7 +105,10 @@
 
 - 换一个 `channel` 值即视为重连：旧通道上排队与在途的 op 全部以
   `409 E_RECONNECT` 失败，桌面侧把任务置为「等待」并在下一轮重试。
-- `{"close": true}` 主动关闭；下一条领取请求重新建立通道。
+- `{"close": true}` 主动关闭。没有打开的通道时返回 `404 E_NO_CHANNEL`，
+  `channel` 与当前不一致时返回 `409 E_CHANNEL_MISMATCH` 且不动已开的通道；
+  这两种情况都表示没关掉，按重连流程换新 `channel`。关闭后下一条领取请求
+  重新建立通道。
 - 手机进程重启后换新的 `channel` 即可，不需要通知桌面。
 - 并发：桌面可能同时下发多条 op（上限 8 条）。手机可以串行执行，按 `op_id`
   分开回报；也可以并行执行，但同一条 op 的分片不能交错。
@@ -141,3 +149,10 @@ mozf1 的错误码原样透传。
 `reconnect` 或 `device`）、`device_channel_op_timeout`、
 `device_channel_result_reject`。事件只记设备 id、通道号、op id 与 IP，
 不含令牌与文件内容。
+
+## 已知缺口
+
+- 审计事件写在 `<安装目录>/logs/security.jsonl`。`AuditLog` 的路径不随
+  `MOZU_STATE_DIR` 走，隔离实例与自测没法把它改到临时目录（既有行为，与
+  `security_http_selftest.py` 相同）。生产部署里 `<安装目录>` 就是该写的
+  位置。

@@ -260,10 +260,22 @@ def test_hub_roundtrip() -> None:
                                  "offset": 0, "total": 0, "final": True})
     tb.join(3.0)
 
-    check("通道：显式 close 成功", hub.close(dev, "c1") is True)
+    hub.close(dev, "c1")
+    check("通道：显式 close 成功", hub.stats(dev)["opened"] is False,
+          str(hub.stats(dev)))
     closes = audit.find("device_channel_close")
     check("通道：close 审计 reason=device",
           bool(closes) and closes[-1].get("reason") == "device", str(closes))
+    status, body = hub.handle_post(dev, {"close": True})
+    check("通道：没有打开的通道 404",
+          status == 404 and body.get("code") == "E_NO_CHANNEL", f"{status} {body}")
+    hub.open(dev, "c9")
+    status, body = hub.handle_post(dev, {"close": True, "channel": "c8"})
+    check("通道：通道号不匹配 409",
+          status == 409 and body.get("code") == "E_CHANNEL_MISMATCH",
+          f"{status} {body}")
+    check("通道：不匹配的 close 不影响已开通道",
+          hub.stats(dev)["opened"] is True, str(hub.stats(dev)))
 
 
 def test_hub_timeout() -> None:
@@ -299,6 +311,26 @@ def test_hub_timeout() -> None:
                    lambda: hub.submit("dev-timeout", "hello", {}, timeout=0.2),
                    504, "E_TIMEOUT")
     check("超时：等待不拖满 25 s", time.monotonic() - t0 < 2.0)
+
+    # finished 表与 sweep 必须用同一时钟，否则 120 s TTL 永远不生效。
+    ttl = dc.DeviceChannelHub(finished_ttl_s=0.2)
+    ttl_dev = "dev-ttl"
+    done: list = []
+    t = threading.Thread(target=lambda: done.append(
+        ttl.submit(ttl_dev, "hello", {}, timeout=5.0)), daemon=True)
+    t.start()
+    op = ttl.poll(ttl_dev, "c-ttl", wait_s=2.0)
+    if op is not None:
+        ttl.report(ttl_dev, {"op_id": op.id, "ok": True, "payload": {"ok": True},
+                             "offset": 0, "total": 0, "final": True})
+    t.join(3.0)
+    check("清理：完成的 op 记入 finished",
+          len(done) == 1 and ttl.stats(ttl_dev)["finished"] == 1,
+          str(ttl.stats(ttl_dev)))
+    time.sleep(0.35)
+    ttl.poll(ttl_dev, "c-ttl", wait_s=0.0)          # 下一次轮询顺带清理
+    check("清理：finished 超过 TTL 后被回收",
+          ttl.stats(ttl_dev)["finished"] == 0, str(ttl.stats(ttl_dev)))
 
 
 def test_hub_reconnect() -> None:
@@ -589,7 +621,7 @@ def test_real_server(tmp: Path) -> None:
         device_id = str((d.get("device") or {}).get("id") or "")
         check("配对：设备令牌和设备 id",
               code == 200 and token.startswith("mozd_") and bool(device_id),
-              f"{code} {token[:9]}")
+              f"{code} mozd_*** len={len(token)}")
         auth = {"Authorization": "Bearer " + token}
         # 审计落 <ROOT>/logs/security.jsonl（RAM 只存哈希，事件不含令牌）；
         # 先记下偏移，只断言本轮通道请求写入的尾部。
@@ -651,6 +683,11 @@ def test_real_server(tmp: Path) -> None:
         code, _, _ = dev.req("POST", "/api/device/channel",
                              body={"close": True, "channel": "real-1"}, headers=auth)
         check("通道：close 请求 200", code == 200, str(code))
+        code, _, body = dev.req("POST", "/api/device/channel",
+                                body={"close": True, "channel": "real-1"}, headers=auth)
+        check("通道：重复 close 404",
+              code == 404 and json.loads(body).get("code") == "E_NO_CHANNEL",
+              f"{code} {body[:80]}")
 
         text = ""
         if audit_log.is_file():
