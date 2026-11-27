@@ -19,6 +19,7 @@
 | `GET /api/device/conflicts` | 冲突副本，按时间倒序 |
 
 - 鉴权只用 `Authorization: Bearer mozd_…`，令牌来自 `DeviceTokenStore`；通道沿用既有的 `PinnedTrustManager` 证书固定，不新建信任链。
+- 同一设备的 `OkHttpClient` 在页面停留期间复用；令牌或指纹变化时重建，旧连接池与线程随替换释放。
 - 令牌在界面与日志里只显示前 4 位。
 - `401`：清除**该设备**的令牌（`DeviceTokenStore.remove(panelId, deviceId)`），停止轮询，显示「设备令牌已失效，请重新配对」2 秒后跳到配对页；其他设备的令牌与面板凭据不动。
 

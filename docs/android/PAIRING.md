@@ -139,9 +139,13 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 
 通道级失败：401/403 需要重新配对；429 只退避；`E_RECONNECT`/`E_NOOP` 属于协议内重试。分片被 400/413 拒绝后不能重发同一片——该 op 的结果已无法按 offset 装配，客户端丢弃剩余分片，桌面侧按超时处理。
 
-## 生产分派未接线
+## 生产分派
 
-`monitor_server.py:4137-4139` 的 `/api/device/channel` 仍把 op 交给 `_fileshare_client`（桌面端处理器），尚未把设备通道的 op 分派到本机执行器。因此当前版本能验证通道线格式、配对与本地 op 单测，桌面侧经通道操作手机文件的链路要等接线单元合入。
+`monitor_server.py:6505-6531` 的 `/api/device/channel` 把请求交给 `device_channel.get_hub().handle_post()`，由 hub 维护每台设备的长轮询、待发 op 与结果帧。
+
+桌面侧的文件操作经 `monitor_server.py:3762-3763` 的 `_fileshare_client` 进入 `fileshare_sync_peers.client_for_peer`：`peer.kind == "device"` 时返回 `DeviceFileshareClient`，它用 `hub.submit()`（`device_channel.py:526`）把 op 排进设备通道并等待结果，通道级故障映射成 `E_CONN`。
+
+手机端在长轮询里取 op、执行、回报结果。当前接线的是文件共享 op（读、写、清单、删除等），白名单之外的 op 返回 `E_OP`。
 
 ## 已知缺口
 

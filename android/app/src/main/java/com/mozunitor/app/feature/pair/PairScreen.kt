@@ -28,7 +28,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -64,6 +68,17 @@ fun PairScreen(
     val ui by viewModel.ui.collectAsStateWithLifecycle()
     val channel by viewModel.channel.collectAsStateWithLifecycle()
     val active by viewModel.active.collectAsStateWithLifecycle()
+
+    var pairedMessage by remember { mutableStateOf<String?>(null) }
+    var wasPairing by remember { mutableStateOf(false) }
+    LaunchedEffect(ui.pairing) {
+        if (ui.pairing) {
+            wasPairing = true
+        } else if (wasPairing) {
+            wasPairing = false
+            if (ui.error == null) pairedMessage = ui.message
+        }
+    }
 
     Surface(modifier = Modifier.fillMaxSize()) {
         Scaffold(
@@ -102,6 +117,8 @@ fun PairScreen(
                         onDeviceName = viewModel::setDeviceName,
                         onCode = viewModel::setCode,
                         onPair = viewModel::pair,
+                        showOpenSync = onOpenSync != null &&
+                            ui.message != null && ui.message == pairedMessage,
                         onOpenSync = onOpenSync,
                     )
                 }
@@ -220,6 +237,7 @@ private fun PairCard(
     onDeviceName: (String) -> Unit,
     onCode: (String) -> Unit,
     onPair: () -> Unit,
+    showOpenSync: Boolean,
     onOpenSync: (() -> Unit)?,
 ) {
     val selected = panels.firstOrNull { it.id == ui.selectedPanelId }
@@ -318,7 +336,7 @@ private fun PairCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
-                if (onOpenSync != null) {
+                if (showOpenSync && onOpenSync != null) {
                     TextButton(onClick = onOpenSync) {
                         Text(stringResource(R.string.sync_pair_open))
                     }

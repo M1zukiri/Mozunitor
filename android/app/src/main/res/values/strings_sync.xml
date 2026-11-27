@@ -44,7 +44,7 @@
     <string name="sync_offline_body">无法联系桌面端，页面可见时每 5 秒自动重试。</string>
     <string name="sync_retry">重试</string>
     <string name="sync_loading">加载中…</string>
-    <string name="sync_conflicts_truncated">冲突超过 1000 条，仅显示最近的一批。</string>
+    <string name="sync_conflicts_truncated">冲突超过 1000 条，仅显示前 1000 条。</string>
     <string name="sync_conflict_local">本地副本：%1$s</string>
     <string name="sync_conflict_remote">远端副本：%1$s</string>
     <string name="sync_conflict_time">时间：%1$s</string>

@@ -110,6 +110,9 @@ interface SyncApi {
     suspend fun sync(): DeviceResult<SyncSnapshot>
     suspend fun operate(op: SyncOp, taskId: String): DeviceResult<List<SyncTask>>
     suspend fun conflicts(): DeviceResult<ConflictSnapshot>
+
+    /** 释放底层连接池与线程；被缓存的实现替换或销毁时调用。 */
+    fun close() {}
 }
 
 class DeviceSyncApi(
@@ -132,6 +135,11 @@ class DeviceSyncApi(
 
     override suspend fun conflicts(): DeviceResult<ConflictSnapshot> =
         decode(request(get(CONFLICTS_PATH))) { json.decodeFromString<ConflictSnapshot>(it) }
+
+    override fun close() {
+        http.connectionPool.evictAll()
+        http.dispatcher.executorService.shutdown()
+    }
 
     private fun get(path: String): Request = Request.Builder()
         .url(endpoint(path))

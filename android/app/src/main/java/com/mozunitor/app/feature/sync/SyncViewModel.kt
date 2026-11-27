@@ -14,6 +14,7 @@ import com.mozunitor.app.core.device.DeviceSyncApi
 import com.mozunitor.app.core.device.SyncApi
 import com.mozunitor.app.core.device.SyncConflict
 import com.mozunitor.app.core.device.SyncTask
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,6 +72,16 @@ class SyncViewModel(
     private var visible = false
     private var tasksInFlight = false
     private var conflictsInFlight = false
+
+    private data class ApiKey(
+        val panelId: String,
+        val deviceId: String,
+        val fingerprint: String,
+        val token: String,
+    )
+
+    /** 同一设备的 OkHttpClient 复用；令牌或指纹变化时换新，旧连接在替换时收尾。 */
+    private val apiCache = HashMap<ApiKey, SyncApi>()
 
     fun onVisible() {
         if (visible) {
@@ -144,7 +155,7 @@ class SyncViewModel(
         val credentials = state.selected ?: return
         _ui.update { it.copy(pendingTaskId = task.id, error = null, notice = null) }
         viewModelScope.launch {
-            when (val result = apiFor(credentials).operate(action.op(), task.id)) {
+            when (val result = apiForCredentials(credentials).operate(action.op(), task.id)) {
                 is DeviceResult.Ok -> _ui.update {
                     it.copy(
                         tasks = result.value,
@@ -225,8 +236,14 @@ class SyncViewModel(
         if (!silent) {
             _ui.update { it.copy(loading = !it.loaded, refreshing = it.loaded) }
         }
-        val result = apiFor(credentials).sync()
-        tasksInFlight = false
+        val result = try {
+            apiForCredentials(credentials).sync()
+        } catch (e: CancellationException) {
+            _ui.update { it.copy(loading = false, refreshing = false) }
+            throw e
+        } finally {
+            tasksInFlight = false
+        }
         when (result) {
             is DeviceResult.Ok -> _ui.update {
                 it.copy(
@@ -238,7 +255,7 @@ class SyncViewModel(
                     refreshing = false,
                     offline = false,
                     error = null,
-                    notice = null,
+                    notice = if (silent) it.notice else null,
                 )
             }
 
@@ -270,8 +287,14 @@ class SyncViewModel(
         if (!silent) {
             _ui.update { it.copy(conflictsLoading = !it.conflictsLoaded, refreshing = it.conflictsLoaded) }
         }
-        val result = apiFor(credentials).conflicts()
-        conflictsInFlight = false
+        val result = try {
+            apiForCredentials(credentials).conflicts()
+        } catch (e: CancellationException) {
+            _ui.update { it.copy(conflictsLoading = false, refreshing = false) }
+            throw e
+        } finally {
+            conflictsInFlight = false
+        }
         when (result) {
             is DeviceResult.Ok -> _ui.update {
                 it.copy(
@@ -306,6 +329,45 @@ class SyncViewModel(
         }
     }
 
+    private suspend fun apiForCredentials(credentials: DeviceCredentials): SyncApi {
+        val key = ApiKey(
+            panelId = credentials.panelId,
+            deviceId = credentials.deviceId,
+            fingerprint = credentials.certSha256,
+            token = credentials.token,
+        )
+        synchronized(apiCache) { apiCache[key] }?.let { return it }
+        val created = withContext(io) { apiFor(credentials) }
+        return synchronized(apiCache) {
+            val existing = apiCache[key]
+            if (existing != null) {
+                created.close()
+                existing
+            } else {
+                apiCache.keys
+                    .filter { it.panelId == key.panelId && it.deviceId == key.deviceId }
+                    .forEach { stale -> apiCache.remove(stale)?.close() }
+                apiCache[key] = created
+                created
+            }
+        }
+    }
+
+    private fun releaseDevice(panelId: String, deviceId: String) {
+        synchronized(apiCache) {
+            apiCache.keys
+                .filter { it.panelId == panelId && it.deviceId == deviceId }
+                .forEach { key -> apiCache.remove(key)?.close() }
+        }
+    }
+
+    override fun onCleared() {
+        synchronized(apiCache) {
+            apiCache.values.forEach { it.close() }
+            apiCache.clear()
+        }
+    }
+
     private fun currentCredentials(): DeviceCredentials? {
         val state = _ui.value
         return state.devices.firstOrNull { deviceKey(it) == state.selectedKey }
@@ -315,6 +377,7 @@ class SyncViewModel(
     private fun handleTokenInvalid(credentials: DeviceCredentials) {
         if (_ui.value.tokenExpired) return
         onTokenInvalid(credentials)
+        releaseDevice(credentials.panelId, credentials.deviceId)
         visible = false
         pollJob?.cancel()
         pollJob = null

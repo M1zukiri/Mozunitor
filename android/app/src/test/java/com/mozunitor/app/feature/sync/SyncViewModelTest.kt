@@ -43,14 +43,18 @@ class SyncViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun credentialsOf(deviceId: String = "dev_1", name: String = "手机") = DeviceCredentials(
+    private fun credentialsOf(
+        deviceId: String = "dev_1",
+        name: String = "手机",
+        token: String = "mozd_${"1".repeat(48)}",
+    ) = DeviceCredentials(
         panelId = "p1",
         panelName = "D3",
         baseUrl = "https://127.0.0.1:18543",
         certSha256 = "ab".repeat(32),
         deviceId = deviceId,
         deviceName = name,
-        token = "mozd_${"1".repeat(48)}",
+        token = token,
         createdAt = 1L,
     )
 
@@ -188,6 +192,7 @@ class SyncViewModelTest {
         assertTrue(ui.tasks.isEmpty())
         assertEquals(1, removed.size)
         assertEquals("dev_1", removed.single().deviceId)
+        assertEquals(1, api.closeCalls)
         assertEquals(SyncMessage.Res(R.string.sync_token_invalid), ui.error)
         viewModel.onHidden()
     }
@@ -279,6 +284,79 @@ class SyncViewModelTest {
         advanceTimeBy(5_000)
         runCurrent()
         assertEquals(3, api.syncCalls)
+    }
+
+    @Test
+    fun `轮询在途时隐藏页面不会卡住后续加载`() = runTest {
+        val api = FakeApi().apply { syncResult = DeviceResult.Ok(snapshot(task("a"))) }
+        val viewModel = viewModel(api)
+        viewModel.onVisible()
+        runCurrent()
+        assertEquals(1, api.syncCalls)
+
+        val gate = CompletableDeferred<Unit>()
+        api.syncGate = gate
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals(2, api.syncCalls)
+
+        viewModel.onHidden()
+        runCurrent()
+
+        api.syncGate = null
+        api.syncResult = DeviceResult.Ok(snapshot(task("b")))
+        viewModel.onVisible()
+        runCurrent()
+
+        assertEquals(3, api.syncCalls)
+        assertEquals(listOf("b"), viewModel.ui.value.tasks.map { it.id })
+        assertTrue(viewModel.ui.value.loaded)
+        viewModel.onHidden()
+    }
+
+    @Test
+    fun `静默轮询不清掉操作成功的提示`() = runTest {
+        val api = FakeApi().apply { syncResult = DeviceResult.Ok(snapshot(task("a"))) }
+        val viewModel = viewModel(api)
+        viewModel.onVisible()
+        runCurrent()
+
+        api.operateResult = DeviceResult.Ok(listOf(task("a", enabled = false, state = "paused")))
+        viewModel.operate(SyncAction.PAUSE, viewModel.ui.value.tasks.single())
+        runCurrent()
+        assertEquals(SyncMessage.Res(R.string.sync_pause_requested), viewModel.ui.value.notice)
+
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals(SyncMessage.Res(R.string.sync_pause_requested), viewModel.ui.value.notice)
+
+        viewModel.refresh()
+        runCurrent()
+        assertNull(viewModel.ui.value.notice)
+        viewModel.onHidden()
+    }
+
+    @Test
+    fun `同一设备复用客户端换令牌后重建`() = runTest {
+        val created = mutableListOf<FakeApi>()
+        var devices = listOf(credentialsOf())
+        val viewModel = viewModel(
+            apiFor = { FakeApi().also { created += it } },
+            credentials = { devices },
+        )
+        viewModel.onVisible()
+        runCurrent()
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals(1, created.size)
+
+        devices = listOf(credentialsOf(token = "mozd_${"2".repeat(48)}"))
+        viewModel.retry()
+        runCurrent()
+
+        assertEquals(2, created.size)
+        assertEquals(1, created[0].closeCalls)
+        viewModel.onHidden()
     }
 
     @Test
@@ -411,12 +489,15 @@ class SyncViewModelTest {
         var operateResult: DeviceResult<List<SyncTask>> = DeviceResult.Ok(emptyList())
         var conflictsResult: DeviceResult<ConflictSnapshot> = DeviceResult.Ok(ConflictSnapshot())
         var operateGate: CompletableDeferred<Unit>? = null
+        var syncGate: CompletableDeferred<Unit>? = null
         var syncCalls = 0
         var conflictsCalls = 0
+        var closeCalls = 0
         val operations = mutableListOf<Pair<SyncOp, String>>()
 
         override suspend fun sync(): DeviceResult<SyncSnapshot> {
             syncCalls++
+            syncGate?.await()
             return syncResult
         }
 
@@ -429,6 +510,10 @@ class SyncViewModelTest {
         override suspend fun conflicts(): DeviceResult<ConflictSnapshot> {
             conflictsCalls++
             return conflictsResult
+        }
+
+        override fun close() {
+            closeCalls++
         }
     }
 }

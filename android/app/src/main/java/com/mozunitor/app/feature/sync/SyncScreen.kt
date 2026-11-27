@@ -175,7 +175,16 @@ fun SyncScreen(
                                         .fillParentMaxSize()
                                         .padding(24.dp),
                                     contentAlignment = Alignment.Center,
-                                ) { CircularProgressIndicator() }
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        CircularProgressIndicator()
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = stringResource(R.string.sync_loading),
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
                             }
                         } else if (ui.loaded && ui.tasks.isEmpty()) {
                             item {
@@ -203,7 +212,16 @@ fun SyncScreen(
                                         .fillParentMaxSize()
                                         .padding(24.dp),
                                     contentAlignment = Alignment.Center,
-                                ) { CircularProgressIndicator() }
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        CircularProgressIndicator()
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = stringResource(R.string.sync_loading),
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
                             }
                         } else if (ui.conflictsLoaded && ui.conflicts.isEmpty()) {
                             item {
