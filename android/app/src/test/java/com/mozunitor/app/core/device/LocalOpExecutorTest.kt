@@ -21,6 +21,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Base64
 
@@ -81,6 +82,39 @@ class LocalOpExecutorTest {
             val reply = executor.execute("list", params(path))
             assertFalse("path=$path 不应成功", reply.payload["ok"]!!.jsonPrimitive.boolean)
             assertEquals("path=$path 的拒绝码", "E_TRAVERSAL", failCode(reply))
+        }
+    }
+
+    @Test
+    fun `目录联接指向根外时读写被拒绝`() = runBlocking {
+        val outside = Files.createTempDirectory("pr107-outside").toFile()
+        File(outside, "secret.txt").writeText("secret")
+        val link = File(tmp.root, "link")
+
+        // Windows 上普通用户也能建目录联接；用它代替符号链接验证「路径在根内、
+        // 真实位置在根外」的逃逸，canonicalFile 不会解析联接，必须靠 toRealPath 拦截。
+        val created = runCatching {
+            val process = ProcessBuilder(
+                "cmd.exe", "/c", "mklink", "/J", link.absolutePath, outside.absolutePath,
+            ).redirectErrorStream(true).start()
+            process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS) && process.exitValue() == 0
+        }.getOrDefault(false)
+        assertTrue("创建目录联接失败：$link", created)
+
+        try {
+            assertFailure(executor().execute("read", params("link/secret.txt")), "E_TRAVERSAL")
+            assertFailure(executor().execute("list", params("link")), "E_TRAVERSAL")
+
+            val manifest = executor().execute("manifest", params(""))
+            val paths = manifest.payload["entries"]!!.jsonArray
+                .map { it.jsonObject["path"]!!.jsonPrimitive.content }
+            assertFalse("manifest 不应列出根外条目：$paths", paths.any { it.startsWith("link") })
+        } finally {
+            runCatching {
+                ProcessBuilder("cmd.exe", "/c", "rmdir", link.absolutePath)
+                    .redirectErrorStream(true).start().waitFor()
+            }
+            outside.deleteRecursively()
         }
     }
 

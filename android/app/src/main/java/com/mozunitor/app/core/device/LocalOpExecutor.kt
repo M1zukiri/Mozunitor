@@ -360,10 +360,15 @@ class LocalOpExecutor(
         }
 
         val rows = ArrayList<ManifestRow>()
+        val realRoot = runCatching { root.toPath().toRealPath() }.getOrNull()
         fun walk(current: File, prefix: String) {
             val children = current.listFiles() ?: return
             for (child in children) {
                 if (Files.isSymbolicLink(child.toPath())) continue
+                if (realRoot != null) {
+                    val real = runCatching { child.toPath().toRealPath() }.getOrNull()
+                    if (real == null || !real.startsWith(realRoot)) continue
+                }
                 val path = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
                 if (child.isDirectory) {
                     if (child.name == SYNC_DIR) continue

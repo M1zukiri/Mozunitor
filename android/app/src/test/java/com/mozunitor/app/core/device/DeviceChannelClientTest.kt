@@ -10,16 +10,22 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class DeviceChannelClientTest {
 
@@ -74,7 +80,7 @@ class DeviceChannelClientTest {
     }
 
     @Test
-    fun `429 按 Retry-After 退避后继续轮询`() = runBlocking {
+    fun `429 按 Retry-After 退避一秒后继续轮询`() = runBlocking {
         server.enqueue(
             MockResponse()
                 .setResponseCode(429)
@@ -83,11 +89,19 @@ class DeviceChannelClientTest {
         )
         server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
 
-        val statuses = collect(client(), 2_500)
+        val statuses = mutableListOf<ChannelStatus>()
+        val job = launch(Dispatchers.IO) { client().run { statuses += it } }
+        val first = server.takeRequest(5, TimeUnit.SECONDS)
+        val sentAt = System.currentTimeMillis()
+        val second = server.takeRequest(5, TimeUnit.SECONDS)
+        val gap = System.currentTimeMillis() - sentAt
+        job.cancelAndJoin()
 
+        assertNotNull(first)
+        assertNotNull(second)
+        assertTrue("429 后应等待约 1 秒再领取，实测 ${gap}ms", gap >= 800)
+        assertEquals("/api/device/channel", second!!.path)
         assertTrue(statuses.any { it.phase == ChannelPhase.RETRYING })
-        assertTrue(statuses.any { it.phase == ChannelPhase.POLLING })
-        assertTrue(server.requestCount >= 2)
     }
 
     @Test
@@ -123,12 +137,19 @@ class DeviceChannelClientTest {
 
     @Test
     fun `成功领取空结果后保持轮询`() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+        val gate = CountDownLatch(1)
+        val dispatched = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (dispatched.incrementAndGet() >= 3) gate.await(2, TimeUnit.SECONDS)
+                return MockResponse().setResponseCode(200).setBody("{}")
+            }
+        }
 
-        val statuses = collect(client(), 1_000)
-
-        assertTrue(statuses.any { it.phase == ChannelPhase.POLLING })
-        assertEquals(true, server.requestCount >= 2)
+        val job = launch(Dispatchers.IO) { client().run { } }
+        delay(500)
+        assertEquals(3, server.requestCount)
+        gate.countDown()
+        job.cancelAndJoin()
     }
 }
