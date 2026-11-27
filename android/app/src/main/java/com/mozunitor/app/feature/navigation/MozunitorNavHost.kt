@@ -8,6 +8,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.mozunitor.app.AppContainer
 import com.mozunitor.app.feature.login.LoginScreen
+import com.mozunitor.app.feature.overview.OverviewScreen
 import com.mozunitor.app.feature.panels.PanelsScreen
 import com.mozunitor.app.feature.settings.SettingsScreen
 
@@ -16,6 +17,8 @@ private object Routes {
     const val SETTINGS = "settings"
     const val LOGIN = "login"
     const val LOGIN_PATTERN = "$LOGIN/{panelId}"
+    const val OVERVIEW = "overview"
+    const val OVERVIEW_PATTERN = "$OVERVIEW/{panelId}"
 }
 
 @Composable
@@ -33,11 +36,32 @@ fun MozunitorNavHost(container: AppContainer) {
             route = Routes.LOGIN_PATTERN,
             arguments = listOf(navArgument("panelId") { type = NavType.StringType }),
         ) { entry ->
+            val panelId = entry.arguments?.getString("panelId").orEmpty()
             LoginScreen(
                 container = container,
-                panelId = entry.arguments?.getString("panelId").orEmpty(),
+                panelId = panelId,
                 onBack = { navController.popBackStack() },
-                onLoggedIn = { navController.popBackStack() },
+                onLoggedIn = {
+                    navController.navigate("${Routes.OVERVIEW}/$panelId") {
+                        popUpTo(Routes.LOGIN_PATTERN) { inclusive = true }
+                    }
+                },
+            )
+        }
+        composable(
+            route = Routes.OVERVIEW_PATTERN,
+            arguments = listOf(navArgument("panelId") { type = NavType.StringType }),
+        ) { entry ->
+            val panelId = entry.arguments?.getString("panelId").orEmpty()
+            OverviewScreen(
+                container = container,
+                panelId = panelId,
+                onBack = { navController.popBackStack() },
+                onSessionExpired = {
+                    navController.navigate("${Routes.LOGIN}/$panelId") {
+                        popUpTo(Routes.OVERVIEW_PATTERN) { inclusive = true }
+                    }
+                },
             )
         }
         composable(Routes.SETTINGS) {
