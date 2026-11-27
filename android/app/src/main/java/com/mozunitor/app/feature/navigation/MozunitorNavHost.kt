@@ -30,6 +30,7 @@ fun MozunitorNavHost(container: AppContainer) {
                 container = container,
                 onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                 onLogin = { panelId -> navController.navigate("${Routes.LOGIN}/$panelId") },
+                onOpenOverview = { panelId -> navController.navigate("${Routes.OVERVIEW}/$panelId") },
             )
         }
         composable(

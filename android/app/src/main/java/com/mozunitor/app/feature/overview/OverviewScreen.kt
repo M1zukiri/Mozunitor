@@ -1,4 +1,4 @@
-﻿package com.mozunitor.app.feature.overview
+package com.mozunitor.app.feature.overview
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mozunitor.app.AppContainer
+import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.model.PanelState
 import com.mozunitor.app.core.model.ServiceHealth
 import com.mozunitor.app.core.model.ServiceItem
@@ -53,7 +54,22 @@ import com.mozunitor.app.core.model.StateSummary
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
+
+internal sealed interface PanelLookup {
+    data object Loading : PanelLookup
+    data object Missing : PanelLookup
+    data class Found(val panel: PanelConfig) : PanelLookup
+}
+
+/** 面板配置尚未读出时保持加载态，避免把「还没读到」误判成「已被删除」。 */
+internal fun lookupPanel(panels: List<PanelConfig>?, panelId: String): PanelLookup = when {
+    panels == null -> PanelLookup.Loading
+    else -> panels.firstOrNull { it.id == panelId }
+        ?.let(PanelLookup::Found)
+        ?: PanelLookup.Missing
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -63,11 +79,17 @@ fun OverviewScreen(
     onBack: () -> Unit,
     onSessionExpired: () -> Unit,
 ) {
-    val panels by container.panels.panels.collectAsStateWithLifecycle(initialValue = emptyList())
-    val panel = panels.firstOrNull { it.id == panelId }
-    if (panel == null) {
-        MissingPanel(onBack = onBack)
-        return
+    val panels by container.panels.panels.collectAsStateWithLifecycle(initialValue = null)
+    val panel = when (val lookup = lookupPanel(panels, panelId)) {
+        PanelLookup.Loading -> {
+            LoadingPanel(onBack = onBack)
+            return
+        }
+        PanelLookup.Missing -> {
+            MissingPanel(onBack = onBack)
+            return
+        }
+        is PanelLookup.Found -> lookup.panel
     }
 
     val factory = remember(panel.id, panel.baseUrl, panel.certSha256) {
@@ -77,7 +99,10 @@ fun OverviewScreen(
     val ui by viewModel.ui.collectAsStateWithLifecycle()
 
     LaunchedEffect(ui.sessionExpired) {
-        if (ui.sessionExpired) onSessionExpired()
+        if (ui.sessionExpired) {
+            delay(1500)
+            onSessionExpired()
+        }
     }
 
     Scaffold(
@@ -375,6 +400,40 @@ private fun CenteredMessage(message: String, showProgress: Boolean) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LoadingPanel(onBack: () -> Unit) {
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = { Text("总览") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            CircularProgressIndicator()
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "正在读取面板…",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

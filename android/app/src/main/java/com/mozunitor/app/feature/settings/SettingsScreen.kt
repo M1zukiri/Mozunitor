@@ -129,7 +129,7 @@ fun SettingsScreen(
             item {
                 SettingsCard(title = "关于") {
                     Bullet("Mozunitor Android ${BuildConfig.VERSION_NAME}")
-                    Bullet("本版本只包含登录、面板管理与设置；总览、服务入口、操作与文件同步尚未实现。")
+                    Bullet("本版本包含登录、面板管理与总览；服务入口、操作与文件同步尚未实现。")
                 }
             }
         }
