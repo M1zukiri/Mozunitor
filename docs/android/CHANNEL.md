@@ -16,7 +16,9 @@
 
 ## 请求形态
 
-单次请求体上限 2 MiB（其他端点是 64 KiB），超出返回 `413 E_LIMIT`。
+单次请求体上限 2 MiB（其他端点是 64 KiB）。超过时网关在鉴权之前就返回
+`413`，响应体是 `{"error": "请求体过大"}`，没有 `code` 字段；`413 E_LIMIT`
+只用于 hub 侧的分片、`payload`、`total` 或累计结果超限。
 
 | 形态 | 请求体 | 响应 |
 | --- | --- | --- |
@@ -50,15 +52,18 @@
 | 清单 | `manifest`、`manifest_sig` | `share`、`path` |
 | 清单分页 | `manifest_page` | `share`、`path`、`cursor`、`limit`、可选 `sig` |
 | 读 | `read` | `share`、`path`、`offset`、`len` |
-| 写 | `write` | `share`、`path`、`offset`、`total`；文件块在分片 `data` 里 |
+| 写 | `write` | `share`、`path`、`offset`、`total`，文件块是 `data`（base64） |
 | 断点续传 | `part` | `share`、`path` |
 | 目录操作 | `mkdir`、`delete` | `share`、`path` |
 | 移动 | `move` | `share`、`path`、`to` |
 | 哈希 | `hash` | `share`、`path` |
 
-`params` 原样进入 mozf1 请求头；`write` 的文件块随回报分片下发，手机侧
-base64 解码后作为 mozf1 二进制体。单个 op 的请求头上限 2 MiB，`write` 的
-文件块不超过 1 MiB（mozf1 `MAX_CHUNK`），桌面按这个粒度切分。
+`params` 原样进入 mozf1 请求头。`write` 的文件块由桌面下发 op 时放在请求
+参数 `params["data"]`（base64），手机解码后作为 mozf1 的二进制请求体；回报里的
+`result.data` 只承载 `read` 的响应体（下载方向），`write` 的成功结果没有响应体
+（`data` 为空、`total: 0`）。单个 op 的 `params`（含 `data`）JSON 编码后不超过
+2 MiB，`write` 的文件块解码后不超过 1 MiB（mozf1 `MAX_CHUNK`），桌面按这个
+粒度切分。
 
 ## 结果分片
 
@@ -112,7 +117,7 @@ channel = 生成一次（重连时换新值）
 while true:
     r = POST /api/device/channel {"channel": channel, "wait": 25}
     op = r["op"] or continue
-    reply = 执行 mozf1(op.method, op.params)
+    reply = 执行 mozf1(op.method, op.params)   # write：先 base64 解码 params.data 作为请求体
     切片回报：offset 从 0 开始，每片 ≤ 512 KiB，
              首片带 payload，最后一片 final=true（或给 total）
 ```
@@ -124,11 +129,13 @@ op 的结果已经无法按 offset 装配，丢弃它继续领下一条，桌面
 ## 桌面侧契约
 
 `mozunitor/fileshare/device_channel.py` 的 `DeviceFileshareClient` 与
-`FileshareClient` 同签名：`hello`、`shares`、`list_dir`、`manifest`、
+`FileshareClient` 同方法集：`hello`、`shares`、`list_dir`、`manifest`、
 `manifest_sig`、`manifest_page`、`part`、`stat`、`read`、`write`、`mkdir`、
-`move`、`delete`、`sha256`、`close`。通道级故障（超时、重连、排队满）映射成
-`FileshareError("E_CONN")`，同步任务因此进入等待而不是失败；mozf1 的错误码
-原样透传。
+`move`、`delete`、`sha256`、`close`。构造是
+`DeviceFileshareClient(peer, hub=None, timeout=60.0)`：第二个参数是设备通道
+hub，`timeout` 是单次 op 的等待上限（默认 60 秒）。通道级故障（超时、重连、
+排队满）映射成 `FileshareError("E_CONN")`，同步任务因此进入等待而不是失败；
+mozf1 的错误码原样透传。
 
 审计事件：`device_channel_open`、`device_channel_close`（`reason` 为
 `reconnect` 或 `device`）、`device_channel_op_timeout`、
