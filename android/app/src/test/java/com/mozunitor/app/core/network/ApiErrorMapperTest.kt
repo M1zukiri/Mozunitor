@@ -53,8 +53,14 @@ class ApiErrorMapperTest {
     }
 
     @Test
-    fun `409 映射为重启锁`() {
-        assertEquals(ApiError.RestartLocked, ApiErrorMapper.fromStatus(409, "服务正忙"))
+    fun `409 映射为重启锁并保留服务端原因`() {
+        val error = ApiErrorMapper.fromStatus(409, """{"error":"已有操作在执行，请稍候再试"}""")
+        assertEquals(ApiError.RestartLocked("已有操作在执行，请稍候再试"), error)
+        assertEquals("已有操作在执行，请稍候再试", error.describe())
+        assertEquals(
+            "服务正忙（重启锁未释放），请稍后重试",
+            ApiErrorMapper.fromStatus(409, null).describe(),
+        )
     }
 
     @Test

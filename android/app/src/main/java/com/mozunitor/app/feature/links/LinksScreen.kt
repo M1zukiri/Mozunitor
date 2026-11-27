@@ -67,6 +67,7 @@ fun LinksScreen(
     panelId: String,
     onBack: () -> Unit,
     onSessionExpired: () -> Unit,
+    onOpenOps: (serviceId: String) -> Unit,
 ) {
     val panels by container.panels.panels.collectAsStateWithLifecycle(initialValue = null)
     val panel = when (val lookup = lookupPanel(panels, panelId)) {
@@ -203,6 +204,7 @@ fun LinksScreen(
                     allowExternal = ui.allowExternal,
                     decide = viewModel::decide,
                     onOpen = ::open,
+                    onOpenOps = onOpenOps,
                 )
             }
         }
@@ -248,6 +250,7 @@ private fun LinksList(
     allowExternal: Boolean,
     decide: (String, Boolean) -> LinkDecision,
     onOpen: (LinkEntry) -> Unit,
+    onOpenOps: (String) -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -265,7 +268,7 @@ private fun LinksList(
             }
             section.services.forEachIndexed { index, service ->
                 item(key = "service:${section.id}:$index:${service.id}") {
-                    LinkServiceCard(service, allowExternal, decide, onOpen)
+                    LinkServiceCard(service, allowExternal, decide, onOpen, onOpenOps)
                 }
             }
         }
@@ -278,14 +281,35 @@ private fun LinkServiceCard(
     allowExternal: Boolean,
     decide: (String, Boolean) -> LinkDecision,
     onOpen: (LinkEntry) -> Unit,
+    onOpenOps: (String) -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
-            Text(service.name, style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                service.entries.forEach { entry ->
-                    EntryRow(entry, decide(entry.url, allowExternal), onOpen)
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    service.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { onOpenOps(service.id) }) {
+                    Text(stringResource(R.string.ops_action))
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            if (service.entries.isEmpty()) {
+                Text(
+                    stringResource(R.string.ops_no_entries),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    service.entries.forEach { entry ->
+                        EntryRow(entry, decide(entry.url, allowExternal), onOpen)
+                    }
                 }
             }
         }

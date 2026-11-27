@@ -185,7 +185,31 @@ class PanelHttpClient(
         )
     }
 
-    /** [getJson] 的非 2xx/传输失败都以本异常承载，[error] 已归类。 */
+    /**
+     * 以 JSON 提交并读取响应体。非 2xx 与传输失败的处理同 [getJson]，
+     * CSRF 头由拦截器补齐。
+     */
+    suspend fun postJson(path: String, body: String): Result<String> = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(panelUrl.apiUrl(path))
+            .post(body.toRequestBody(JSON))
+            .header("Accept", "application/json")
+            .build()
+        runCatching { client.newCall(request).execute().use { it.toOutcome() } }.fold(
+            onSuccess = { outcome ->
+                if (outcome.isSuccessful) {
+                    Result.success(outcome.body.orEmpty())
+                } else {
+                    val error = outcome.error()
+                    if (error == ApiError.Unauthorized) clearSession()
+                    Result.failure(HttpFailure(error))
+                }
+            },
+            onFailure = { Result.failure(HttpFailure(mapFailure(it))) },
+        )
+    }
+
+    /** [getJson] 与 [postJson] 的非 2xx/传输失败都以本异常承载，[error] 已归类。 */
     class HttpFailure(val error: ApiError) : Exception(error.describe())
 
     /**

@@ -89,7 +89,7 @@ class OverviewViewModelTest {
     @Test
     fun `409 显示重启锁提示`() = runTest {
         val viewModel = OverviewViewModel(json) {
-            Result.failure(PanelHttpClient.HttpFailure(ApiError.RestartLocked))
+            Result.failure(PanelHttpClient.HttpFailure(ApiError.RestartLocked()))
         }
         advanceUntilIdle()
 

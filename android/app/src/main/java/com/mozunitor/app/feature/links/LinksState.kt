@@ -41,17 +41,18 @@ data class LinkService(val id: String, val name: String, val entries: List<LinkE
 
 data class LinkSection(val id: String, val title: String, val services: List<LinkService>)
 
-/** 把 /api/state 的服务项压成可打开的入口，只保留 http/https。 */
+/**
+ * 把 /api/state 的服务项压成可打开的入口，只保留 http/https。
+ * 没有入口的服务也保留，操作页的入口不依赖 link op。
+ */
 object LinkEntries {
     internal fun sections(state: LinksState, panel: PanelUrl): List<LinkSection> =
         state.groups.mapNotNull { group ->
             val services = group.items.mapNotNull { item ->
-                val entries = entriesFor(item, panel)
-                if (entries.isEmpty()) return@mapNotNull null
                 LinkService(
                     id = item.id,
                     name = item.name.ifBlank { item.id },
-                    entries = entries,
+                    entries = entriesFor(item, panel),
                 )
             }
             if (services.isEmpty()) return@mapNotNull null

@@ -23,7 +23,7 @@ object ApiErrorMapper {
         } else {
             ApiError.Forbidden(serverReason(body))
         }
-        409 -> ApiError.RestartLocked
+        409 -> ApiError.RestartLocked(serverReason(body))
         else -> ApiError.Server(code, body?.takeIf { it.isNotBlank() }?.take(200))
     }
 

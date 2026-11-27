@@ -85,7 +85,7 @@ class LinkEntriesTest {
     }
 
     @Test
-    fun `非 link 操作与非法 scheme 不产生入口`() {
+    fun `非 link 操作与非法 scheme 不产生入口但服务仍占位`() {
         val item = LinksItem(
             id = "demo2",
             name = "演示二",
@@ -95,17 +95,21 @@ class LinkEntriesTest {
                 op("link", "文件", "file:///sdcard/x"),
             ),
         )
-        assertTrue(LinkEntries.sections(state(item), panel).isEmpty())
+        val service = LinkEntries.sections(state(item), panel).single().services.single()
+        assertEquals("demo2", service.id)
+        assertTrue(service.entries.isEmpty())
     }
 
     @Test
-    fun `access 的 kind 不是 url 时忽略`() {
+    fun `access 的 kind 不是 url 时忽略但服务仍占位`() {
         val item = LinksItem(
             id = "demo3",
             name = "演示三",
             access = LinksAccess(kind = "exec", url = "https://192.0.2.10/run", label = "运行"),
         )
-        assertTrue(LinkEntries.sections(state(item), panel).isEmpty())
+        val service = LinkEntries.sections(state(item), panel).single().services.single()
+        assertEquals("demo3", service.id)
+        assertTrue(service.entries.isEmpty())
     }
 
     @Test
