@@ -17,12 +17,12 @@ engine = SyncEngine(
 )
 ```
 
-- 工厂对每个 peer 新建一个 `DeviceFileshareClient(peer, hub=hub, timeout=…)`；`peer["id"]` 是配对时生成的设备 id。`timeout` 默认 600 s，与 `FileshareClient` 一致，示例显式传 60 s 便于快速失败。
+- 工厂对每个 peer 新建一个 `DeviceFileshareClient(peer, hub=hub, timeout=…)`；`peer["id"]` 是配对时生成的设备 id。`timeout` 默认 600 s，与 `FileshareClient` 一致，示例显式传 60 s 便于快速失败；生产分发显式传 600 s，与引擎默认一致，60 s 只在 selftest 里用。
 - `peers` 是同步引擎唯一的设备来源，每行至少要有 `id`、`online`。设备不在列表或 `online=False` 时任务进入等待，不发通道请求。
 - 手机侧发起的共享在 `shares()` 里出现，任务的 `share_id` 直接取共享 id，`remote_path` 为空表示共享根。
 - 一个进程里多个任务共用同一个 hub；客户端本身很轻，任务结束即 `close`。
 
-生产进程按 `peer["kind"]` 分发：`monitor_server.py` 的 `_fileshare_client` 对 `kind="device"` 返回 `DeviceFileshareClient`，其余仍走 mesh 隧道。`_fileshare_webdav_peers()` 在 mesh 行之后追加 `SECURITY.devices_snapshot()["devices"]` 中未吊销的设备，`online` 由 `last_seen` 是否在 120 s 内决定；合并与分发逻辑在 `mozunitor/fileshare/sync_peers.py`，`SyncEngine` 不感知差异。生产装配由 `monitor_server.py:4137-4139` 把这两个函数传给引擎。
+生产进程按 `peer["kind"]` 分发：`monitor_server.py` 的 `_fileshare_client` 对 `kind="device"` 返回 `DeviceFileshareClient`，其余仍走 mesh 隧道。`_fileshare_webdav_peers()` 在 mesh 行之后追加 `SECURITY.devices_snapshot()["devices"]` 中未吊销且 `scope="write"` 的设备（`scope` 缺失按 write 处理），`online` 由 `last_seen` 是否在 120 s 内决定；合并与分发逻辑在 `mozunitor/fileshare/sync_peers.py`，`SyncEngine` 不感知差异。生产装配由 `monitor_server.py:4143-4145` 把这两个函数传给引擎。
 
 ## 任务
 

@@ -270,9 +270,12 @@ def test_sync(tmp: Path) -> None:
     print("[peers] 设备行并入与客户端分发")
     now = time.time()
     devices = [
-        {"id": "dev-fresh", "name": "手机 A", "last_seen": now - 5, "revoked": False},
+        {"id": "dev-fresh", "name": "手机 A", "last_seen": now - 5, "revoked": False,
+         "scope": "write"},
         {"id": "dev-stale", "name": "手机 B", "last_seen": now - 600, "revoked": False},
         {"id": "dev-gone", "name": "旧手机", "last_seen": now - 5, "revoked": True},
+        {"id": "dev-read", "name": "只读手机", "last_seen": now - 5, "revoked": False,
+         "scope": "read"},
     ]
     mesh_rows = [{"id": "mesh-1", "name": "主机", "online": True, "fileshare": True}]
     rows = sync_peers.peer_rows(mesh_rows, devices)
@@ -284,10 +287,15 @@ def test_sync(tmp: Path) -> None:
           and dev_rows[0]["online"] and not dev_rows[1]["online"])
     check("peers：已吊销设备跳过",
           all(row["id"] != "dev-gone" for row in rows))
+    check("peers：只读设备不进清单",
+          "dev-read" not in {row["id"] for row in dev_rows}
+          and "dev-fresh" in {row["id"] for row in dev_rows})
     called = []
     client = sync_peers.client_for_peer(dev_rows[0], lambda peer: called.append(peer))
     check("peers：设备行返回 DeviceFileshareClient",
           isinstance(client, dc.DeviceFileshareClient) and not called)
+    check("peers：生产分发显式 600 s 超时", client.timeout == 600.0,
+          str(client.timeout))
 
     print("[live] 20 MiB 目录树 + 真实 SyncEngine")
     phone = tmp / "phone"

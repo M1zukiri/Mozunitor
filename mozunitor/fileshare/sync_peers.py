@@ -17,6 +17,8 @@ def device_peer_rows(devices, *, now: float | None = None) -> list[dict]:
     for rec in devices or []:
         if not isinstance(rec, dict) or rec.get("revoked"):
             continue
+        if str(rec.get("scope") or "write") != "write":
+            continue
         device_id = str(rec.get("id") or "")
         if not device_id:
             continue
@@ -38,5 +40,6 @@ def client_for_peer(peer: dict, mesh_factory):
     """设备行走通道客户端，其余交给 ``mesh_factory``。"""
     if peer.get("kind") == "device":
         from . import device_channel
-        return device_channel.DeviceFileshareClient(peer, device_channel.get_hub())
+        return device_channel.DeviceFileshareClient(
+            peer, device_channel.get_hub(), timeout=600.0)
     return mesh_factory(peer)
