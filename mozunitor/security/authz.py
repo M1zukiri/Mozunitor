@@ -146,6 +146,13 @@ ROUTES: tuple[Route, ...] = (
     _r("GET", r"^/api/fileshare/conflict$", "read", listener="local"),
     _r("POST", r"^/api/fileshare/snapshot$", "write", listener="local", csrf=True,
        content_type="json", audit=True, note="共享快照创建/计划/恢复"),
+    # ---- 1.3 设备作用域同步（手机只读写自己设备的任务与冲突）
+    _r("GET", r"^/api/device/sync$", "read", listener="network", audit=True,
+       note="设备读取自己的同步任务"),
+    _r("POST", r"^/api/device/sync$", "write", listener="network", csrf=True,
+       content_type="json", audit=True, note="设备暂停/继续/立即同步自己的任务"),
+    _r("GET", r"^/api/device/conflicts$", "read", listener="network", audit=True,
+       note="设备读取自己任务的冲突副本"),
     # ---- 1.3 设备通道（手机长轮询领取 op 并回报；只接受 mozd_ 设备令牌）
     _r("POST", r"^/api/device/channel$", "write", listener="network", csrf=True,
        content_type="json", audit=True, rate_limit=True,
