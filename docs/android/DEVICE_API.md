@@ -61,6 +61,8 @@ Authorization: Bearer mozd_…
 ```
 
 没有任务时 `tasks` 是 `[]`，其余字段不变。任务按创建顺序返回。
+同步引擎未启动时返回 `400 {"ok": false, "error": "同步引擎未启动"}`，与 `POST` 一致。
+本端点只读内存，不限制请求频率。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -99,8 +101,8 @@ Content-Type: application/json
 | `resume` | `enabled=true` | 下一次调度（≤ 2 秒）重新开始一轮，`state` 离开 `paused` |
 | `run` | 触发一次同步 | 清掉重试等待并立即排队；`200` 只表示已受理，是否完成要轮询 `GET /api/device/sync` |
 
-`run` 对已暂停（`enabled=false`）的任务不会绕开暂停：执行到第一个动作就会停下，
-需要先 `resume`。
+`run` 对已暂停（`enabled=false`）的任务不会绕开暂停：请求直接返回
+`400 {"ok": false, "error": "任务已暂停，请先继续同步"}`，不产生任何传输；需要先 `resume`。
 
 `pause` / `resume` 幂等：重复调用仍返回 `200`。
 
@@ -126,6 +128,7 @@ Content-Type: application/json
 | HTTP | 场景 | 响应体 |
 | --- | --- | --- |
 | `400` | `op` 不是 `pause` / `resume` / `run` | `{"ok": false, "error": "未知操作"}` |
+| `400` | `run` 一个已暂停的任务 | `{"ok": false, "error": "任务已暂停，请先继续同步"}` |
 | `400` | 同步引擎未启动 | `{"ok": false, "error": "同步引擎未启动"}` |
 | `400` | 请求体不是合法 JSON 对象 | `{"error": "请求体不是合法 JSON"}` 或 `{"error": "请求体不是 JSON 对象"}` |
 | `401` | 没有令牌或令牌无效 | `{"error": "需要登录", "auth_required": true, "level": "<路由 scope>"}`；GET 为 `read`，POST 为 `write` |
@@ -162,11 +165,13 @@ Authorization: Bearer mozd_…
       "kept": "both",
       "at": "2026-11-27T19:30:12+08:00"
     }
-  ]
+  ],
+  "truncated": false
 }
 ```
 
-没有冲突时 `conflicts` 是 `[]`。
+没有冲突时 `conflicts` 是 `[]`。`truncated=true` 表示冲突超过单次上限、只返回了前
+1000 条；调用方应提示用户到桌面端查看完整列表。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -183,7 +188,9 @@ Authorization: Bearer mozd_…
   里的冲突不在本端点返回。
 - 归属按任务 `peer_id` 判定，不看文件名里的设备名（设备改名后旧任务仍归原设备）。
 - 冲突文件名规则见 `SYNC.md`：`<原名>.conflict-<设备名>-<YYYYMMDD-HHMMSS><扩展名>`。
-- 单次最多返回 1000 条。
+- 单次最多返回 1000 条，超出时 `truncated=true`。
+- 本端点每次都要遍历该设备的任务目录，因此同一设备 2 秒内只放行一次；
+  重复请求返回 `429`，`Retry-After` 是建议等待的整秒数。
 
 错误：
 
@@ -192,6 +199,7 @@ Authorization: Bearer mozd_…
 | `401` | 没有令牌或令牌无效 | 同 `GET /api/device/sync` 的网关 `401` |
 | `401` | 令牌有效但不是设备令牌 | `{"ok": false, "error": "该接口只接受设备令牌", "code": "E_DEVICE"}` |
 | `403` | 从回环入口访问 | 同网关 `403` |
+| `429` | 同一设备 2 秒内重复请求 | `{"ok": false, "error": "请求过于频繁", "code": "E_LIMIT", "retry_after": 1.7}`，并带 `Retry-After` 头 |
 | `500` | 遍历任务目录失败 | `{"ok": false, "error": "<系统错误>"}` |
 
 ## 审计
@@ -201,7 +209,19 @@ Authorization: Bearer mozd_…
 | 事件 | 触发 | 字段 |
 | --- | --- | --- |
 | `device_sync_pause` / `device_sync_resume` / `device_sync_run` | 每次成功的 `POST` | `device`、`task`、`ip` |
-| `device_sync_list` | `GET /api/device/sync`，同一设备 5 分钟内最多一条 | `device`、`tasks`、`ip` |
-| `device_sync_conflicts` | `GET /api/device/conflicts`，同一设备 5 分钟内最多一条 | `device`、`conflicts`、`ip` |
+| `device_sync_denied` | `401` 非设备身份、`400` 未知 op、`404` 任务不存在或不属于本设备、`409` 正在同步 | `device`（无设备身份时 `"-"`）、`task`（未带任务 id 时 `"-"`）、`op`（未带 op 时 `"-"`）、`reason`（`unauth` / `bad_op` / `not_found` / `busy`）、`ip` |
+| `device_sync_list` | `GET /api/device/sync`，同一设备 5 分钟内最多一条 | `device`、`tasks`（本次返回的任务数，int）、`ip` |
+| `device_sync_conflicts` | `GET /api/device/conflicts`，同一设备 5 分钟内最多一条 | `device`、`conflicts`（本次返回的冲突数，int）、`ip` |
 
 `GET` 做低频采样是为了避免 pr-108 的轮询把审计文件刷满；`POST` 每次都记。
+拒绝路径每条都写 `device_sync_denied`，不做节流，便于排查被吊销或越权的设备。
+
+## 已知限制
+
+- `409` 的判定与真正入队不是原子操作：极端竞争下可能两个请求都拿到 `409`，或一个
+  空闲任务在判定后被调度线程抢先开跑；客户端按 `409` 退避重试即可。
+- 任务在 `POST` 处理期间被删除时，可能返回 `400`（引擎报「没有这个同步任务」）而
+  不是 `404`。
+- 两个任务指向同一个本地目录时，冲突副本会按两个任务各枚举一次，可能出现重复行。
+- 冲突文件名里的设备名取自任务创建时的 `peer_name`；设备改名后旧任务产生的副本
+  仍带旧名，归属仍以 `peer_id` 为准。

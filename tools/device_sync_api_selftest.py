@@ -37,14 +37,18 @@ from mozunitor.fileshare import device_channel as dc                     # noqa:
 from mozunitor.fileshare import protocol                                 # noqa: E402
 from mozunitor.fileshare.protocol import FileshareError                  # noqa: E402
 from mozunitor.fileshare.shares import ShareError, ShareStore            # noqa: E402
+from mozunitor.security import account as account_mod                    # noqa: E402
 
 HTTP_PORT = 8171
 NET_PORT = 8172
 PASSWORD = "password123"
+ADMIN_USER = "syncadmin"
+NODE_ID = "device-sync-selftest"
 WRITE_ID = "dev-sync-write"
 READ_ID = "dev-sync-read"
 WRITE_TOKEN = "mozd_" + "1" * 48
 READ_TOKEN = "mozd_" + "2" * 48
+NODE_TOKEN = "mozn_" + "3" * 48
 CONFLICT_NAME = "预算.conflict-测试手机-20261127-193012.md"
 FAILS: list[str] = []
 
@@ -120,6 +124,32 @@ def _seed_devices(state: Path) -> None:
     (state / "devices.json").write_text(
         json.dumps({"version": 1, "devices": rows}, ensure_ascii=False, indent=2),
         encoding="utf-8")
+    node = {"id": "node-sync-selftest", "name": "节点测试", "url": "",
+            "fingerprint": "",
+            "token_hash": hashlib.sha256(NODE_TOKEN.encode("utf-8")).hexdigest(),
+            "created": now, "last_seen": 0.0}
+    (state / "nodes.json").write_text(
+        json.dumps({"version": 1, "nodes": [node]}, ensure_ascii=False, indent=2),
+        encoding="utf-8")
+
+
+def _mesh_token(client: "Client") -> str:
+    """用 setup 时创建的用户名/口令走一遍 mesh 证明，换一个 mozm_ 会话令牌。"""
+    code, _, body = client.req("POST", "/api/mesh/challenge", body={})
+    data = _load(body)
+    nonce = str(data.get("nonce") or "")
+    server_id = str((data.get("node") or {}).get("id") or "")
+    if code != 200 or not nonce or not server_id:
+        return ""
+    cid = "peer-sync-selftest"
+    read_proof = account_mod.make_proof(account_mod.derive_read_key(ADMIN_USER),
+                                        "read", nonce, cid, "", server_id)
+    control_proof = account_mod.make_proof(account_mod.derive_control_key(PASSWORD),
+                                           "control", nonce, cid, "", server_id)
+    code, _, body = client.req("POST", "/api/mesh/authenticate", body={
+        "node": {"id": cid, "name": "对端测试", "url": ""},
+        "nonce": nonce, "read_proof": read_proof, "control_proof": control_proof})
+    return str(_load(body).get("token") or "")
 
 
 class Client:
@@ -291,6 +321,37 @@ def _run(tmp: Path) -> None:
         "MOZU_STARTUP_DIR": str(tmp / "startup"),
         "PYTHONIOENCODING": "utf-8",
     })
+    n6_script = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "import monitor_server as ms\n"
+        "h = object.__new__(ms.Handler)\n"
+        "h._auth = type('A', (), {'device_id': 'dev-sync-write'})()\n"
+        "h.client_address = ('127.0.0.1', 1)\n"
+        "out = []\n"
+        "h._send = lambda code, body, **kw: out.append([code, body])\n"
+        "ms.FILESHARE_SYNC_ENGINE = None\n"
+        "h._handle_device_sync_get()\n"
+        "print('RESULT' + json.dumps(out, ensure_ascii=False))\n"
+    )
+    n6_env = dict(env)
+    n6_env["MOZU_STATE_DIR"] = str(tmp / "n6-state")
+    n6_ok = False
+    n6_detail = ""
+    try:
+        ran = subprocess.run([sys.executable, "-c", n6_script], cwd=str(ROOT),
+                             env=n6_env, capture_output=True, timeout=120)
+        lines = [ln for ln in ran.stdout.decode("utf-8", "replace").splitlines()
+                 if ln.startswith("RESULT")]
+        sent = json.loads(lines[-1][len("RESULT"):]) if lines else []
+        n6_ok = bool(sent) and sent[0][0] == 400 \
+            and (sent[0][1] or {}).get("error") == "同步引擎未启动"
+        n6_detail = str(sent[:1]) if lines else ran.stdout.decode(
+            "utf-8", "replace")[-300:]
+    except Exception as exc:                                      # noqa: BLE001
+        n6_detail = f"{type(exc).__name__}: {exc}"
+    check("引擎未启动：GET sync → 400", n6_ok, n6_detail)
+
     proc = subprocess.Popen([sys.executable, "-u", str(ROOT / "monitor_server.py")],
                             cwd=str(ROOT), env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -316,7 +377,7 @@ def _run(tmp: Path) -> None:
 
         anon = Client(base)
         code, _, body = anon.req("POST", "/api/setup/complete",
-                                 body={"password": PASSWORD})
+                                 body={"password": PASSWORD, "username": ADMIN_USER})
         check("初始化：设置口令", code == 200, f"{code} {body[:120]}")
         tok = ""
         for _ in range(40):
@@ -343,6 +404,19 @@ def _run(tmp: Path) -> None:
             time.sleep(0.25)
         if not check("网络入口：HTTPS 就绪", ready):
             return
+
+        code, _, body = dev.req("GET", "/api/device/sync",
+                                headers={"Authorization": "Bearer " + NODE_TOKEN})
+        check("鉴权：节点令牌 → 401 E_DEVICE",
+              code == 401 and _load(body).get("code") == "E_DEVICE",
+              f"{code} {body[:120]}")
+        mesh_token = _mesh_token(dev)
+        check("鉴权：铸造 mesh 会话令牌", bool(mesh_token), f"len={len(mesh_token)}")
+        code, _, body = dev.req("GET", "/api/device/sync",
+                                headers={"Authorization": "Bearer " + mesh_token})
+        check("鉴权：mesh 令牌 → 401 E_DEVICE",
+              code == 401 and _load(body).get("code") == "E_DEVICE",
+              f"{code} {body[:120]}")
 
         remote_root = tmp / "phone-remote"
         remote_root.mkdir()
@@ -467,7 +541,8 @@ def _run(tmp: Path) -> None:
         data = _load(body)
         rows = [r for r in data.get("conflicts") or [] if isinstance(r, dict)]
         row = rows[0] if rows else {}
-        check("冲突：写设备只返回本设备任务的副本", code == 200 and len(rows) == 1,
+        check("冲突：写设备只返回本设备任务的副本",
+              code == 200 and len(rows) == 1 and data.get("truncated") is False,
               f"{code} {body[:200]}")
         check("冲突：task_id / path 指向原文件",
               row.get("task_id") == task_a and row.get("path") == "docs/预算.md",
@@ -478,6 +553,10 @@ def _run(tmp: Path) -> None:
               and row.get("kept") == "both"
               and str(row.get("at") or "").startswith("2026-11-27T19:30:12"),
               str(row))
+        code, hdrs, body = dev.req("GET", "/api/device/conflicts", headers=auth_w)
+        check("限流：2 秒内二次 conflicts → 429",
+              code == 429 and str(hdrs.get("Retry-After") or "").isdigit(),
+              f"{code} retry={hdrs.get('Retry-After')} {body[:120]}")
         code, _, body = dev.req("GET", "/api/device/conflicts", headers=auth_r)
         rows = [r for r in _load(body).get("conflicts") or [] if isinstance(r, dict)]
         check("冲突：只读设备只看到自己任务的副本",
@@ -485,7 +564,19 @@ def _run(tmp: Path) -> None:
               and rows[0].get("path") == "其他.txt",
               f"{code} {rows}")
 
-        # ---- 立即同步、锁冲突 ----
+        # ---- 暂停时 run 不绕开暂停 ----
+        def stopped() -> bool:
+            row = get_task(task_a)
+            p = row.get("progress") or {}
+            return row.get("state") == "paused" and not p.get("running")
+
+        def in_transfer() -> bool:
+            p = get_task(task_a).get("progress") or {}
+            return bool(p.get("running")) and p.get("phase") in ("push", "pull")
+
+        dev.req("POST", "/api/device/sync",
+                body={"op": "pause", "id": task_a}, headers=auth_w)
+        wait_until(stopped, timeout=10.0)
         big = local_a / "big.bin"
         chunk = os.urandom(1024 * 1024)
         with big.open("wb") as fh:
@@ -493,15 +584,23 @@ def _run(tmp: Path) -> None:
                 fh.write(chunk)
         code, _, body = dev.req("POST", "/api/device/sync",
                                 body={"op": "run", "id": task_a}, headers=auth_w)
-        check("run：触发照片同步（新跑或已在跑）", code in (200, 409),
+        check("run：暂停任务 → 400 且提示先继续",
+              code == 400 and "任务已暂停" in _text(body), f"{code} {body[:120]}")
+        time.sleep(2.0)
+        running_now = bool((get_task(task_a).get("progress") or {}).get("running"))
+        remote_big = remote_root / "phone" / "sub" / "big.bin"
+        check("run：暂停任务不产生传输",
+              not running_now and not remote_big.exists(),
+              f"running={running_now} remote={remote_big.exists()}")
+
+        # ---- resume 开跑、锁冲突、pause / resume ----
+        code, _, body = dev.req("POST", "/api/device/sync",
+                                body={"op": "resume", "id": task_a}, headers=auth_w)
+        check("resume：请求成功且 enabled=true",
+              code == 200 and get_task(task_a).get("enabled") is True,
               f"{code} {body[:120]}")
-
-        def in_transfer() -> bool:
-            p = get_task(task_a).get("progress") or {}
-            return bool(p.get("running")) and p.get("phase") in ("push", "pull")
-
         started = wait_until(in_transfer, timeout=20.0)
-        check("run：进入传输中", started,
+        check("resume：引擎进入传输中", started,
               f"{get_task(task_a).get('progress')} ops={phone.ops} "
               f"errs={phone.errors[-3:]}")
         code, _, body = dev.req("POST", "/api/device/sync",
@@ -509,18 +608,12 @@ def _run(tmp: Path) -> None:
         check("锁冲突：传输中再 run → 409",
               code == 409 and "已有操作在执行" in _text(body), f"{code} {body[:120]}")
 
-        # ---- pause / resume ----
         pause_at = time.time()
         code, _, body = dev.req("POST", "/api/device/sync",
                                 body={"op": "pause", "id": task_a}, headers=auth_w)
         check("pause：请求成功且 enabled=false",
               code == 200 and get_task(task_a).get("enabled") is False,
               f"{code} {body[:120]}")
-
-        def stopped() -> bool:
-            row = get_task(task_a)
-            p = row.get("progress") or {}
-            return row.get("state") == "paused" and not p.get("running")
 
         halted = wait_until(stopped, timeout=5.0)
         elapsed = time.time() - pause_at
@@ -529,8 +622,7 @@ def _run(tmp: Path) -> None:
 
         code, _, body = dev.req("POST", "/api/device/sync",
                                 body={"op": "resume", "id": task_a}, headers=auth_w)
-        check("resume：请求成功且 enabled=true",
-              code == 200 and get_task(task_a).get("enabled") is True,
+        check("resume：继续传输", code == 200 and get_task(task_a).get("enabled") is True,
               f"{code} {body[:120]}")
         resumed = wait_until(
             lambda: bool((get_task(task_a).get("progress") or {}).get("running")),
@@ -546,7 +638,6 @@ def _run(tmp: Path) -> None:
         done = wait_until(idle, timeout=120.0)
         check("resume：剩余文件传完回到 idle", done,
               f"{get_task(task_a).get('state')} {get_task(task_a).get('progress')}")
-        remote_big = remote_root / "phone" / "sub" / "big.bin"
         check("resume：远端 big.bin 完整（8 MiB）",
               remote_big.is_file() and remote_big.stat().st_size == 8 * 1024 * 1024,
               f"{remote_big} exists={remote_big.is_file()} "
@@ -577,11 +668,24 @@ def _run(tmp: Path) -> None:
                       "device_sync_run"):
             check(f"审计：{event} 落 security.jsonl",
                   f'"event": "{event}"' in text)
+        check("审计：拒绝路径 device_sync_denied",
+              '"event": "device_sync_denied"' in text)
+        for reason in ("unauth", "bad_op", "not_found", "busy"):
+            check(f"审计：拒绝原因 {reason}", f'"reason": "{reason}"' in text)
+        check("审计：无设备身份的拒绝记 device=-", '"device": "-"' in text)
+        list_hits = text.count('"event": "device_sync_list", "device": "dev-sync-write"')
+        conflict_hits = text.count(
+            '"event": "device_sync_conflicts", "device": "dev-sync-write"')
+        check("审计：GET 轮询按设备只落一条", list_hits == 1 and conflict_hits == 1,
+              f"list={list_hits} conflicts={conflict_hits}")
         leaks = [name for name, token in (("write", WRITE_TOKEN),
                                           ("read", READ_TOKEN),
+                                          ("node", NODE_TOKEN),
                                           ("password", PASSWORD))
                  if token in text]
-        check("审计：不含令牌/口令明文", not leaks and "mozd_" not in text, str(leaks))
+        check("审计：不含令牌/口令明文",
+              not leaks and "mozd_" not in text and "mozn_" not in text
+              and "mozm_" not in text, str(leaks))
     finally:
         if phone is not None:
             phone.stop()
