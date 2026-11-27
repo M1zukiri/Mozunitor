@@ -7,6 +7,10 @@ import java.security.cert.CertificateException
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /** HTTP/传输层错误到 [ApiError] 的唯一映射。 */
 object ApiErrorMapper {
@@ -17,10 +21,19 @@ object ApiErrorMapper {
         403 -> if (body?.contains("CSRF", ignoreCase = true) == true) {
             ApiError.Csrf
         } else {
-            ApiError.Forbidden(body?.trim()?.take(200)?.takeIf { it.isNotEmpty() })
+            ApiError.Forbidden(serverReason(body))
         }
         409 -> ApiError.RestartLocked
         else -> ApiError.Server(code, body?.takeIf { it.isNotBlank() }?.take(200))
+    }
+
+    /** 403 响应体是 `{"error": "...", ...}`，取其中的原因；不是 JSON 时回退整段文本。 */
+    private fun serverReason(body: String?): String? {
+        val text = body?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val reason = runCatching {
+            Json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull
+        }.getOrNull()
+        return (reason ?: text).trim().take(200).takeIf { it.isNotEmpty() }
     }
 
     fun fromThrowable(error: Throwable): ApiError {

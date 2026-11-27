@@ -20,15 +20,36 @@ class ApiErrorMapperTest {
     @Test
     fun `403 按响应体区分 CSRF 与权限不足`() {
         assertEquals(ApiError.Csrf, ApiErrorMapper.fromStatus(403, "缺少或错误的 CSRF token"))
-        assertEquals(ApiError.Forbidden("权限不足"), ApiErrorMapper.fromStatus(403, "权限不足"))
+        assertEquals(
+            ApiError.Forbidden("需要更高权限"),
+            ApiErrorMapper.fromStatus(403, """{"error":"需要更高权限","auth_required":true,"level":"admin"}"""),
+        )
         assertEquals(ApiError.Forbidden(null), ApiErrorMapper.fromStatus(403, null))
     }
 
     @Test
-    fun `403 保留服务端原因并去掉首尾空白`() {
-        val error = ApiErrorMapper.fromStatus(403, "  仅管理员可访问  ") as ApiError.Forbidden
+    fun `403 从 JSON 的 error 字段取原因`() {
+        val body = """{"error":"仅管理员可访问","auth_required":true,"level":"admin"}"""
+        val error = ApiErrorMapper.fromStatus(403, body) as ApiError.Forbidden
         assertEquals("仅管理员可访问", error.detail)
         assertEquals("权限不足：仅管理员可访问", error.describe())
+    }
+
+    @Test
+    fun `403 非 JSON 响应回退整段文本`() {
+        val error = ApiErrorMapper.fromStatus(403, "  仅管理员可访问  ") as ApiError.Forbidden
+        assertEquals("仅管理员可访问", error.detail)
+    }
+
+    @Test
+    fun `403 JSON 缺少 error 时回退整段文本`() {
+        val body = """{"auth_required":true,"level":"admin"}"""
+        assertEquals(ApiError.Forbidden(body), ApiErrorMapper.fromStatus(403, body))
+    }
+
+    @Test
+    fun `服务端原因与权限不足文案相同时不重复`() {
+        assertEquals("权限不足", ApiError.Forbidden("权限不足").describe())
     }
 
     @Test

@@ -64,7 +64,7 @@ feature/
 首连流程：
 
 1. 用探测客户端连接面板，`FingerprintProbeTrustManager` 读取叶子证书 SHA-256 后立即抛出异常中断握手，不信任任何证书。
-2. 把指纹展示给用户；用户可选「与 `GET /api/security` 的 `tls_fingerprint` 比对」后再确认。
+2. 把指纹展示给用户；用户可选「与 `GET /api/security` 的 `network.tls_fingerprint` 比对」后再确认。
 3. 确认添加时把规范化指纹写入面板配置。
 
 之后的每个请求都走 `PinnedTrustManager`：只接受叶子证书 SHA-256 等于固定指纹且证书在有效期内的链。指纹不一致时握手失败，客户端记录不匹配状态并映射为 `PinMismatch`，UI 提示重新确认指纹。
