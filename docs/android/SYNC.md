@@ -22,7 +22,7 @@ engine = SyncEngine(
 - 手机侧发起的共享在 `shares()` 里出现，任务的 `share_id` 直接取共享 id，`remote_path` 为空表示共享根。
 - 一个进程里多个任务共用同一个 hub；客户端本身很轻，任务结束即 `close`。
 
-生产进程可以按 peer 类型分派到不同工厂（mesh 用 `_fileshare_client`，设备用 `device_client_factory`），`SyncEngine` 不感知差异。当前生产进程尚未接线：`monitor_server.py:4137-4139` 仍只向引擎提供 mesh peers，设备链路目前只在 `tools/device_sync_selftest.py` 内成立。
+生产进程按 `peer["kind"]` 分发：`monitor_server.py` 的 `_fileshare_client` 对 `kind="device"` 返回 `DeviceFileshareClient`，其余仍走 mesh 隧道。`_fileshare_webdav_peers()` 在 mesh 行之后追加 `SECURITY.devices_snapshot()["devices"]` 中未吊销的设备，`online` 由 `last_seen` 是否在 120 s 内决定；合并与分发逻辑在 `mozunitor/fileshare/sync_peers.py`，`SyncEngine` 不感知差异。生产装配由 `monitor_server.py:4137-4139` 把这两个函数传给引擎。
 
 ## 任务
 

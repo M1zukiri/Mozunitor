@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT))
 
 from mozunitor.fileshare import device_channel as dc                     # noqa: E402
 from mozunitor.fileshare import protocol                                 # noqa: E402
+from mozunitor.fileshare import sync_peers                               # noqa: E402
 from mozunitor.fileshare.shares import ShareError, ShareStore            # noqa: E402
 from mozunitor.fileshare.sync import (CHUNK, SyncEngine, SyncStore,
                                       device_client_factory)              # noqa: E402
@@ -266,6 +267,28 @@ def _run(engine: SyncEngine, tid: str, timeout: float = 120.0) -> bool:
 
 # ---------------------------------------------------------------- 全链路
 def test_sync(tmp: Path) -> None:
+    print("[peers] 设备行并入与客户端分发")
+    now = time.time()
+    devices = [
+        {"id": "dev-fresh", "name": "手机 A", "last_seen": now - 5, "revoked": False},
+        {"id": "dev-stale", "name": "手机 B", "last_seen": now - 600, "revoked": False},
+        {"id": "dev-gone", "name": "旧手机", "last_seen": now - 5, "revoked": True},
+    ]
+    mesh_rows = [{"id": "mesh-1", "name": "主机", "online": True, "fileshare": True}]
+    rows = sync_peers.peer_rows(mesh_rows, devices)
+    dev_rows = [row for row in rows if row.get("kind") == "device"]
+    check("peers：mesh 行形状不变",
+          rows[0] == mesh_rows[0] and "kind" not in rows[0])
+    check("peers：设备行按 last_seen 判定在线",
+          [row["id"] for row in dev_rows] == ["dev-fresh", "dev-stale"]
+          and dev_rows[0]["online"] and not dev_rows[1]["online"])
+    check("peers：已吊销设备跳过",
+          all(row["id"] != "dev-gone" for row in rows))
+    called = []
+    client = sync_peers.client_for_peer(dev_rows[0], lambda peer: called.append(peer))
+    check("peers：设备行返回 DeviceFileshareClient",
+          isinstance(client, dc.DeviceFileshareClient) and not called)
+
     print("[live] 20 MiB 目录树 + 真实 SyncEngine")
     phone = tmp / "phone"
     desktop = tmp / "desktop"
