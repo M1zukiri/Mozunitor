@@ -65,8 +65,12 @@ class OpsModelsTest {
         assertEquals(OpsLevel.WRITE, service.ops.first { it.id == "model_restart" }.level)
 
         val setNote = service.ops.first { it.id == "set_note" }
-        assertEquals(listOf("note"), setNote.fields.map { it.name })
-        assertEquals("备注", setNote.fields.single().label)
+        assertEquals(listOf("note", "count"), setNote.fields.map { it.name })
+        assertEquals("备注", setNote.fields.first().label)
+        val count = setNote.fields.first { it.name == "count" }
+        assertEquals(1.0, count.min)
+        assertEquals(10.0, count.max)
+        assertEquals(2.0, count.step)
 
         val run = service.ops.first { it.id == "model_restart" }
         assertEquals("/api/model", run.endpoint)
@@ -149,13 +153,13 @@ class OpsModelsTest {
         )
 
         assertEquals(
-            mapOf("on" to "true", "mode" to "b", "other" to "x", "n" to "3", "text" to ""),
+            mapOf("on" to "true", "mode" to "b", "other" to "", "n" to "3", "text" to ""),
             OpsFormDefaults.values(definition),
         )
     }
 
     @Test
-    fun `必填校验只对非 bool 字段生效`() {
+    fun `空字段不拦截且有值才校验格式`() {
         val definition = OpsDefinition(
             id = "advance",
             name = "高级操作",
@@ -164,26 +168,68 @@ class OpsModelsTest {
             fields = listOf(
                 OpsField("on", "启用", OpsFieldType.BOOL),
                 OpsField("note", "备注", OpsFieldType.STRING),
-                OpsField("count", "数量", OpsFieldType.INT),
-                OpsField("ratio", "比例", OpsFieldType.FLOAT),
-                OpsField("mode", "模式", OpsFieldType.CHOICE, choices = listOf("a")),
+                OpsField(
+                    "count", "数量", OpsFieldType.INT,
+                    min = 1.0, max = 10.0, step = 2.0,
+                ),
+                OpsField("ratio", "比例", OpsFieldType.FLOAT, min = 0.0, max = 1.0),
+                OpsField("mode", "模式", OpsFieldType.CHOICE, choices = listOf("a", "b")),
             ),
         )
 
-        val note = OpsFormValidator.validate(definition, mapOf("on" to "", "note" to " "))
-        assertEquals("note", note?.field?.name)
-        assertEquals(OpsFieldIssue.REQUIRED, note?.issue)
-
-        val count = OpsFormValidator.validate(definition, mapOf("note" to "x", "count" to "abc"))
-        assertEquals("count", count?.field?.name)
-        assertEquals(OpsFieldIssue.NUMBER, count?.issue)
-
-        val ratio = OpsFormValidator.validate(
-            definition,
-            mapOf("note" to "x", "count" to "2", "ratio" to "1.5"),
+        assertNull(OpsFormValidator.validate(definition, emptyMap()))
+        assertNull(
+            OpsFormValidator.validate(
+                definition,
+                mapOf("on" to "", "note" to " ", "count" to "", "ratio" to "", "mode" to ""),
+            ),
         )
-        assertEquals("mode", ratio?.field?.name)
-        assertEquals(OpsFieldIssue.REQUIRED, ratio?.issue)
+
+        assertEquals(
+            OpsFieldIssue.NUMBER,
+            OpsFormValidator.validate(definition, mapOf("count" to "abc"))?.issue,
+        )
+        assertEquals(
+            OpsFieldIssue.RANGE,
+            OpsFormValidator.validate(definition, mapOf("count" to "11"))?.issue,
+        )
+        assertEquals(
+            OpsFieldIssue.STEP,
+            OpsFormValidator.validate(definition, mapOf("count" to "4"))?.issue,
+        )
+        assertEquals(
+            OpsFieldIssue.CHOICE,
+            OpsFormValidator.validate(definition, mapOf("mode" to "z"))?.issue,
+        )
+        assertNull(
+            OpsFormValidator.validate(
+                definition,
+                mapOf("count" to "3", "ratio" to "0.5", "mode" to "a", "note" to "x"),
+            ),
+        )
+    }
+
+    @Test
+    fun `可选字段为空时不进入提交体`() {
+        val definition = OpsDefinition(
+            id = "set",
+            name = "设置",
+            kind = OpsKind.ACTION,
+            level = OpsLevel.WRITE,
+            fields = listOf(
+                OpsField("note", "备注", OpsFieldType.STRING),
+                OpsField("count", "数量", OpsFieldType.INT),
+                OpsField("mode", "模式", OpsFieldType.CHOICE, choices = listOf("a", "b")),
+            ),
+        )
+        val body = json.parseToJsonElement(
+            OpPayload.formBody(
+                definition,
+                mapOf("note" to " ", "count" to "", "mode" to ""),
+            ),
+        ).jsonObject
+
+        assertTrue(body.isEmpty())
     }
 
     @Test
@@ -274,6 +320,8 @@ class OpsModelsTest {
                         {"id": "status", "name": "查看状态", "kind": "view"},
                         {"id": "set_note", "name": "写入备注", "kind": "action", "fields": [
                           {"name": "note", "label": "备注", "type": "string"},
+                          {"name": "count", "label": "数量", "type": "int",
+                           "min": 1, "max": 10, "step": 2},
                           {"name": "from_field", "from": "server", "type": "string"}
                         ]},
                         {"id": "cleanup", "name": "清理", "kind": "script", "level": "write"},

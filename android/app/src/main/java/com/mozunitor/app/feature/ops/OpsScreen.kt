@@ -61,6 +61,7 @@ import com.mozunitor.app.R
 import com.mozunitor.app.core.model.SessionState
 import com.mozunitor.app.feature.overview.PanelLookup
 import com.mozunitor.app.feature.overview.lookupPanel
+import java.util.Locale
 import kotlinx.coroutines.delay
 
 /**
@@ -683,14 +684,12 @@ private fun OpsFormDialog(
                 form.error?.let { error ->
                     val label = error.field.label
                     val message = when (error.issue) {
-                        OpsFieldIssue.REQUIRED ->
-                            if (error.field.type == OpsFieldType.CHOICE) {
-                                stringResource(R.string.ops_op_choice_empty, label)
-                            } else {
-                                stringResource(R.string.ops_op_required, label)
-                            }
+                        OpsFieldIssue.CHOICE ->
+                            stringResource(R.string.ops_op_choice_invalid, label)
 
                         OpsFieldIssue.NUMBER -> stringResource(R.string.ops_op_number, label)
+                        OpsFieldIssue.RANGE -> stringResource(R.string.ops_op_range, label)
+                        OpsFieldIssue.STEP -> stringResource(R.string.ops_op_step, label)
                     }
                     Text(
                         message,
@@ -717,7 +716,7 @@ private fun OpsFormDialog(
 private fun OpsFieldInput(field: OpsField, value: String, onChange: (String) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
-            if (field.type == OpsFieldType.BOOL) field.label else "${field.label} *",
+            field.label,
             style = MaterialTheme.typography.titleSmall,
         )
         when (field.type) {
@@ -843,14 +842,14 @@ private fun OpsResultDialog(result: OpsResult, onDismiss: () -> Unit) {
                 )
                 result.elapsedSeconds?.let { seconds ->
                     Text(
-                        stringResource(R.string.ops_result_elapsed, "%.1f".format(seconds)),
+                        stringResource(R.string.ops_result_elapsed, "%.1f".format(Locale.ROOT, seconds)),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 result.freedMb?.let { freed ->
                     Text(
-                        stringResource(R.string.ops_result_freed, "%.1f".format(freed)),
+                        stringResource(R.string.ops_result_freed, "%.1f".format(Locale.ROOT, freed)),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

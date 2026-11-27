@@ -3,6 +3,7 @@ package com.mozunitor.app.feature.ops
 import com.mozunitor.app.core.model.ApiError
 import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.network.PanelHttpClient
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -141,7 +142,7 @@ class OpsViewModelTest {
         var submits = 0
         val viewModel = viewModel(submit = { _, _ ->
             submits += 1
-            Result.failure(PanelHttpClient.HttpFailure(ApiError.RestartLocked))
+            Result.failure(PanelHttpClient.HttpFailure(ApiError.RestartLocked()))
         })
         advanceUntilIdle()
 
@@ -193,7 +194,7 @@ class OpsViewModelTest {
     }
 
     @Test
-    fun `自定义 action 必填校验后只提交声明字段`() = runTest {
+    fun `自定义 action 提交声明字段`() = runTest {
         val submits = mutableListOf<Pair<String, String>>()
         val viewModel = viewModel(submit = { path, body ->
             submits += path to body
@@ -204,10 +205,6 @@ class OpsViewModelTest {
         viewModel.requestOp("set_note")
         assertNotNull(viewModel.ui.value.form)
         assertEquals(mapOf("note" to "", "count" to ""), viewModel.ui.value.form!!.values)
-
-        viewModel.submitForm()
-        assertEquals(OpsFieldIssue.REQUIRED, viewModel.ui.value.form?.error?.issue)
-        assertTrue(submits.isEmpty())
 
         viewModel.updateField("note", "hello")
         viewModel.updateField("count", "2")
@@ -222,6 +219,25 @@ class OpsViewModelTest {
         assertNull(viewModel.ui.value.form)
         assertNotNull(viewModel.ui.value.result)
         assertEquals("写入备注", viewModel.ui.value.result!!.title)
+    }
+
+    @Test
+    fun `空字段不拦截且不进入提交体`() = runTest {
+        val submits = mutableListOf<String>()
+        val viewModel = viewModel(submit = { _, body ->
+            submits += body
+            Result.success(ACTION_OK)
+        })
+        advanceUntilIdle()
+
+        viewModel.requestOp("set_note")
+        viewModel.submitForm()
+        advanceUntilIdle()
+
+        assertEquals(1, submits.size)
+        assertTrue(json.parseToJsonElement(submits.single()).jsonObject.isEmpty())
+        assertNull(viewModel.ui.value.form)
+        assertNotNull(viewModel.ui.value.result)
     }
 
     @Test
@@ -374,6 +390,40 @@ class OpsViewModelTest {
         assertNull(viewModel.ui.value.running)
         assertFalse(viewModel.ui.value.locked)
         assertEquals("连接超时", viewModel.ui.value.actionError)
+    }
+
+    @Test
+    fun `操作完成时正在刷新则排队再拉一次状态`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        var stateCalls = 0
+        val paths = mutableListOf<String>()
+        val viewModel = viewModel(
+            fetch = { path ->
+                paths += path
+                if (path.startsWith("/api/history")) {
+                    Result.success(HISTORY)
+                } else {
+                    stateCalls += 1
+                    if (stateCalls == 2) gate.await()
+                    Result.success(STATE)
+                }
+            },
+        )
+        advanceUntilIdle()
+        viewModel.refresh()
+        assertTrue(viewModel.ui.value.refreshing)
+
+        viewModel.requestRestart()
+        viewModel.confirm()
+        advanceUntilIdle()
+        assertEquals(2, paths.count { it == "/api/state" })
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(3, paths.count { it == "/api/state" })
+        assertNull(viewModel.ui.value.running)
+        assertNotNull(viewModel.ui.value.result)
     }
 
     private fun defaultFetch(paths: MutableList<String>): suspend (String) -> Result<String> = { path ->

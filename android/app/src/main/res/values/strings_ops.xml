@@ -22,7 +22,7 @@
     <string name="ops_stop_warn">注意：%1$s</string>
     <string name="ops_confirm">确认</string>
     <string name="ops_cancel">取消</string>
-    <string name="ops_locked_hint">已有操作在执行，请刷新状态后重试。</string>
+    <string name="ops_locked_hint">重启锁未释放，刷新后再试。</string>
     <string name="ops_history_title">操作历史</string>
     <string name="ops_history_empty">还没有记录到任何动作。</string>
     <string name="ops_custom_title">自定义操作</string>
@@ -32,9 +32,10 @@
     <string name="ops_op_submit">执行</string>
     <string name="ops_op_view">查看</string>
     <string name="ops_op_fill">填写</string>
-    <string name="ops_op_required">请填写「%1$s」。</string>
     <string name="ops_op_number">「%1$s」需要是数字。</string>
-    <string name="ops_op_choice_empty">请选择「%1$s」。</string>
+    <string name="ops_op_choice_invalid">「%1$s」不在可选项中。</string>
+    <string name="ops_op_range">「%1$s」超出允许范围。</string>
+    <string name="ops_op_step">「%1$s」不符合步长要求。</string>
     <string name="ops_result_title">执行结果</string>
     <string name="ops_result_ok">成功</string>
     <string name="ops_result_failed">失败</string>

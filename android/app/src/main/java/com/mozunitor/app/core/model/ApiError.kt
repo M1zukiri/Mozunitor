@@ -6,7 +6,9 @@ sealed interface ApiError {
 
     /** 403 但响应体不含 CSRF；[detail] 保留服务端给出的原因。 */
     data class Forbidden(val detail: String? = null) : ApiError
-    data object RestartLocked : ApiError
+
+    /** 409 重启锁；[detail] 保留服务端给出的原因，缺省时用本地文案。 */
+    data class RestartLocked(val detail: String? = null) : ApiError
 
     /** 叶子证书 SHA-256 与固定值不一致，连接已阻断。 */
     data object PinMismatch : ApiError
@@ -23,7 +25,8 @@ fun ApiError.describe(): String = when (this) {
         detail == "权限不足" -> detail
         else -> "权限不足：$detail"
     }
-    ApiError.RestartLocked -> "服务正忙（重启锁未释放），请稍后重试"
+    is ApiError.RestartLocked -> detail?.takeIf { it.isNotBlank() }
+        ?: "服务正忙（重启锁未释放），请稍后重试"
     ApiError.PinMismatch -> "服务器证书指纹不匹配，连接已阻断"
     is ApiError.Network -> detail ?: "网络不可用"
     is ApiError.Server -> buildString {

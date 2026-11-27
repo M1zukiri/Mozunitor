@@ -101,6 +101,19 @@ class OpsSectionsTest {
     }
 
     @Test
+    fun `202 的字符串 steps 逐条显示`() {
+        val result = OpsResultParser.parse(
+            """{"started":true,"steps":["创建任务","等待执行"],"at":"2026-11-27T10:00:00"}""",
+            json,
+            "运行",
+        )!!
+
+        assertTrue(result.ok)
+        assertEquals(listOf("创建任务", "等待执行"), result.steps.map { it.message })
+        assertTrue(result.steps.all { it.label.isEmpty() })
+    }
+
+    @Test
     fun `结果非法 JSON 返回 null`() {
         assertNull(OpsResultParser.parse("not-json", json, "停止"))
     }

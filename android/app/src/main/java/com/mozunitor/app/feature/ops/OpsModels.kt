@@ -13,6 +13,8 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import java.net.URLEncoder
+import kotlin.math.abs
+import kotlin.math.round
 
 /** `/api/state` 在本页只需要服务、停止/重启声明与 ops。 */
 @Serializable
@@ -105,6 +107,9 @@ data class OpsField(
     val choices: List<String> = emptyList(),
     val default: String = "",
     val note: String = "",
+    val min: Double? = null,
+    val max: Double? = null,
+    val step: Double? = null,
 )
 
 data class OpsDefinition(
@@ -249,6 +254,9 @@ internal object OpsMapper {
             default = string("default").orEmpty(),
             note = string("note")?.trim().orEmpty()
                 .ifBlank { string("help")?.trim().orEmpty() },
+            min = double("min"),
+            max = double("max"),
+            step = double("step"),
         )
     }
 }
@@ -259,39 +267,58 @@ object OpsFormDefaults {
 
     private fun initial(field: OpsField): String = when (field.type) {
         OpsFieldType.BOOL -> (field.default.toBooleanStrictOrNull() ?: false).toString()
-        OpsFieldType.CHOICE ->
-            if (field.default in field.choices) field.default else field.choices.firstOrNull().orEmpty()
+        OpsFieldType.CHOICE -> if (field.default in field.choices) field.default else ""
         else -> field.default
     }
 }
 
 enum class OpsFieldIssue {
-    REQUIRED,
     NUMBER,
+    CHOICE,
+    RANGE,
+    STEP,
 }
 
 data class OpsFormError(val field: OpsField, val issue: OpsFieldIssue)
 
+/**
+ * 服务端契约没有 `required`：空字段直接不提交，由服务端决定是否接受。
+ * 只有填了值才在客户端校验格式，避免可选字段被挡在本地。
+ */
 object OpsFormValidator {
     fun validate(definition: OpsDefinition, values: Map<String, String>): OpsFormError? {
         definition.fields.forEach { field ->
             val raw = values[field.name].orEmpty().trim()
+            if (raw.isEmpty()) return@forEach
             when (field.type) {
-                OpsFieldType.BOOL -> Unit
-                OpsFieldType.INT -> when {
-                    raw.isEmpty() -> return OpsFormError(field, OpsFieldIssue.REQUIRED)
-                    raw.toIntOrNull() == null -> return OpsFormError(field, OpsFieldIssue.NUMBER)
+                OpsFieldType.BOOL, OpsFieldType.STRING, OpsFieldType.TEXT -> Unit
+                OpsFieldType.INT -> {
+                    val number = raw.toLongOrNull() ?: return OpsFormError(field, OpsFieldIssue.NUMBER)
+                    numberIssue(field, number.toDouble())?.let { return OpsFormError(field, it) }
                 }
-                OpsFieldType.FLOAT -> when {
-                    raw.isEmpty() -> return OpsFormError(field, OpsFieldIssue.REQUIRED)
-                    raw.toDoubleOrNull() == null -> return OpsFormError(field, OpsFieldIssue.NUMBER)
+                OpsFieldType.FLOAT -> {
+                    val number = raw.toDoubleOrNull()?.takeIf { it.isFinite() }
+                        ?: return OpsFormError(field, OpsFieldIssue.NUMBER)
+                    numberIssue(field, number)?.let { return OpsFormError(field, it) }
                 }
-                OpsFieldType.CHOICE, OpsFieldType.STRING, OpsFieldType.TEXT ->
-                    if (raw.isEmpty()) return OpsFormError(field, OpsFieldIssue.REQUIRED)
+                OpsFieldType.CHOICE ->
+                    if (field.choices.isNotEmpty() && raw !in field.choices) {
+                        return OpsFormError(field, OpsFieldIssue.CHOICE)
+                    }
             }
         }
         return null
     }
+
+    private fun numberIssue(field: OpsField, value: Double): OpsFieldIssue? {
+        if (field.min != null && value < field.min) return OpsFieldIssue.RANGE
+        if (field.max != null && value > field.max) return OpsFieldIssue.RANGE
+        val step = field.step?.takeIf { it > 0 } ?: return null
+        val steps = (value - (field.min ?: 0.0)) / step
+        return if (abs(steps - round(steps)) > STEP_EPSILON) OpsFieldIssue.STEP else null
+    }
+
+    private const val STEP_EPSILON = 1e-9
 }
 
 object OpPayload {

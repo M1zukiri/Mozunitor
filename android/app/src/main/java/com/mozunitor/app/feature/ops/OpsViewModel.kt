@@ -66,6 +66,9 @@ class OpsViewModel(
     private val _ui = MutableStateFlow(OpsUiState())
     val ui: StateFlow<OpsUiState> = _ui.asStateFlow()
 
+    /** 操作完成时若已有刷新在跑，记一次，等当前请求结束后补跑。 */
+    private var pendingReload = false
+
     init {
         load()
     }
@@ -121,7 +124,7 @@ class OpsViewModel(
         }
         if (_ui.value.running != null) return
         if (op.writes && _ui.value.locked) {
-            _ui.update { it.copy(actionError = ApiError.RestartLocked.describe()) }
+            _ui.update { it.copy(actionError = ApiError.RestartLocked().describe()) }
             return
         }
         when (op.kind) {
@@ -153,7 +156,7 @@ class OpsViewModel(
         val form = _ui.value.form ?: return
         if (_ui.value.running != null) return
         if (form.definition.writes && _ui.value.locked) {
-            _ui.update { it.copy(actionError = ApiError.RestartLocked.describe()) }
+            _ui.update { it.copy(actionError = ApiError.RestartLocked().describe()) }
             return
         }
         val issue = OpsFormValidator.validate(form.definition, form.values)
@@ -180,7 +183,11 @@ class OpsViewModel(
 
     private fun load() {
         val current = _ui.value
-        if (current.loading || current.refreshing) return
+        if (current.loading || current.refreshing) {
+            pendingReload = true
+            return
+        }
+        pendingReload = false
         val hasContent = current.loaded
         _ui.value = current.copy(
             loading = !hasContent,
@@ -194,6 +201,10 @@ class OpsViewModel(
                 onSuccess = { applyState(it) },
                 onFailure = { applyLoadFailure(it) },
             )
+            if (pendingReload) {
+                pendingReload = false
+                load()
+            }
         }
     }
 
@@ -341,7 +352,7 @@ class OpsViewModel(
                 )
             }
 
-            ApiError.RestartLocked -> _ui.update {
+            is ApiError.RestartLocked -> _ui.update {
                 it.copy(running = null, locked = true, actionError = error.describe())
             }
 

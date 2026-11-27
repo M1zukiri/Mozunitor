@@ -130,7 +130,7 @@ class PanelHttpClientReadTest {
 
         val failure = client.getJson("/api/state").exceptionOrNull()
 
-        assertEquals(ApiError.RestartLocked, (failure as PanelHttpClient.HttpFailure).error)
+        assertEquals(ApiError.RestartLocked("restart locked"), (failure as PanelHttpClient.HttpFailure).error)
         assertTrue(client.session.value is SessionState.LoggedIn)
     }
 }

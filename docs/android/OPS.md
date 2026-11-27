@@ -26,7 +26,7 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId} → ops/{p
 | `items[].restart_why` | 重启不可用时的原因 |
 | `items[].ops[]` | 自定义操作；`id`、`name`、`kind`、`level`、`fields`、`url`、`endpoint`、`body` |
 
-- 服务端可能按会话权限过滤 `ops`；客户端按登录 scope 再过滤一次，避免把无权限操作渲染出来：`read` 看不到 `write`/`admin` 操作，`write` 看不到 `admin` 操作。
+- 服务端在 `/api/state` 中原样下发 `ops` 定义（定义本身不是秘密）；真正的权限在路由 scope 与 op 级 `_authorized(level)`。客户端按登录 scope 过滤，只为不渲染当前会话不可用的操作：`read` 看不到 `write`/`admin` 操作，`write` 看不到 `admin` 操作。
 - `kind == "link"` 的 op 不在操作页显示，它属于服务入口页。
 - 缺少 `id` 或 `kind` 无法识别的 op 直接跳过。
 - `level` 缺省时按服务端规则推导：`action`、`run` 为 `write`，其余为 `read`。
@@ -40,7 +40,7 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId} → ops/{p
 - 存在 `stop_warn` 时，确认弹窗用错误色显示提示。
 - 只读会话两个按钮都禁用，并显示「当前会话是只读权限」。
 - 请求进行中按钮禁用并显示进度；同一时间只允许一个操作。
-- 409 表示服务端重启锁未释放，提示「服务正忙（重启锁未释放），请稍后重试」，并保持按钮禁用，直到用户刷新或重新进入页面。
+- 409 优先显示服务端返回的 `error` 原文（重启/终止与通用操作两套文案），本地「服务正忙」只作兜底；页面进入锁定状态，写操作禁用，直到用户刷新或重新进入页面。
 - 不提供独立的「启动」按钮：服务端没有 `/api/start`，`/api/restart` 同时完成终止与启动，把「启动」映射到重启会误导用户。
 
 ## 自定义操作
@@ -59,9 +59,9 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId} → ops/{p
 表单规则：
 
 - 字段类型按 `type` 映射：`int`、`float`、`bool`、`choice`、`string`、`text`；`choice` 的选项取 `choices`（兼容 `options`）。
-- 默认值取 `default`；布尔缺省为 `false`，选项的默认值不在候选中时取第一项。
-- 必填规则：非布尔字段为空即拦截，不发请求；整数与小数还要校验格式。布尔字段始终提交，值取开关状态。
-- 只提交服务端声明过的字段；空白文本不提交。
+- 默认值取 `default`；布尔缺省为 `false`，选项的默认值不在候选中时留空，不自动选中第一项。
+- 服务端契约没有「必填」概念：非布尔字段为空时不拦截，也不提交该字段，由服务端决定是否接受；只有填了值才校验格式：整数/小数可解析且满足 `min`/`max`/`step`，`choice` 必须落在 `choices` 内。布尔字段始终提交，值取开关状态。
+- 只提交服务端声明过的非空字段；空白文本不提交。
 - `run` 类操作如果声明了固定 `body`，客户端按服务端 `{**payload, **op.body}` 的顺序合并，固定字段覆盖同名表单值；提交时服务端仍会再合并一次，`id` 始终以 URL 为准。
 - 提交成功或失败后都渲染 POST 响应中的 `sections` 与 `steps`；`ok == false` 显示失败标题，但保留步骤与 section 内容。
 - `action`、`script` 的 `write` 操作与停止/重启共用服务端重启锁；冲突时同样进入 409 状态。
@@ -78,7 +78,7 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId} → ops/{p
 ## 错误与会话
 
 - 所有 POST 由 `PanelHttpClient` 的 `CsrfInterceptor` 自动补 `X-Mozunitor-CSRF`；调用方不接触令牌。403 响应体含 CSRF 时提示「CSRF 令牌失效，请重新登录」，其余 403 提示「权限不足」或服务端给出的原因。
-- 409 统一提示重启锁并禁用写操作，直到刷新。
+- 409 优先显示服务端返回的 `error` 原文，缺省时用本地「服务正忙」兜底；进入锁定状态并禁用写操作，直到刷新。
 - 401 清空该面板会话并跳回登录页；不把 Cookie、CSRF 令牌或服务端口令写进日志。
 - 首次加载失败显示整页错误态；已有内容时刷新失败保留旧内容，只在顶部显示错误与重试。
 - 面板配置尚未读出、面板被删除、服务不在 `/api/state` 中，分别显示对应的缺失态。
@@ -100,9 +100,9 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId} → ops/{p
 
 单元测试（`app/src/test/java/com/mozunitor/app/feature/ops/`）：
 
-- `OpsModelsTest`：服务与 op 解析、未知 kind 与缺 id 跳过、scope 过滤、`stoppable`/`restart_kind` 缺失时的按钮可用性与原因、只读会话、表单默认值、必填与数字校验、只提交声明字段、`run` 固定字段覆盖、停止 body 与 URL 编码。
-- `OpsSectionsTest`：`kv`/`table`/`notes`/`text` 四种 section、未知 kind 跳过、`rows` 为数组、空历史、缺 `sections`、非法 JSON、停止结果的 `ok`/耗时/释放内存/提权/步骤、`started` 与 `ok=false`。
-- `OpsViewModelTest`：状态与历史加载顺序、停止/重启的确认与只发一次、不可用服务不发请求、409 锁与重复提交拦截、403 不跳登录、401 标记会话失效、action 表单校验与提交、`run` 合并、`view` 的 GET sections、历史 401 与格式错误、刷新失败保留旧内容、服务缺失、只读会话拒绝写操作、状态 JSON 错误、失败后恢复可操作。
+- `OpsModelsTest`：服务与 op 解析、未知 kind 与缺 id 跳过、scope 过滤、`stoppable`/`restart_kind` 缺失时的按钮可用性与原因、只读会话、表单默认值、空字段不拦截、数字/范围/步长/choice 校验、只提交声明字段、`run` 固定字段覆盖、停止 body 与 URL 编码。
+- `OpsSectionsTest`：`kv`/`table`/`notes`/`text` 四种 section、未知 kind 跳过、`rows` 为数组、空历史、缺 `sections`、非法 JSON、停止结果的 `ok`/耗时/释放内存/提权/步骤、字符串步骤、`started` 与 `ok=false`。
+- `OpsViewModelTest`：状态与历史加载顺序、停止/重启的确认与只发一次、不可用服务不发请求、409 锁与重复提交拦截、403 不跳登录、401 标记会话失效、action 表单校验与提交、空字段提交、刷新期间操作完成后补拉状态、`run` 合并、`view` 的 GET sections、历史 401 与格式错误、刷新失败保留旧内容、服务缺失、只读会话拒绝写操作、状态 JSON 错误、失败后恢复可操作。
 
 ## 已知缺口
 
