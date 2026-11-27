@@ -360,6 +360,33 @@ class SyncViewModelTest {
     }
 
     @Test
+    fun `切设备后旧请求晚到不覆盖新设备`() = runTest {
+        val api = FakeApi().apply {
+            syncResult = DeviceResult.Ok(snapshot(task("new")))
+        }
+        api.syncQueue.addLast(DeviceResult.Ok(snapshot(task("old"))))
+        val devices = listOf(credentialsOf("dev_1"), credentialsOf("dev_2"))
+        val viewModel = viewModel(api, credentials = { devices })
+
+        val gate = CompletableDeferred<Unit>()
+        api.syncGate = gate
+        viewModel.onVisible()
+        runCurrent()
+        assertEquals("p1/dev_1", viewModel.ui.value.selectedKey)
+
+        viewModel.selectDevice("p1/dev_2")
+        runCurrent()
+        assertEquals("p1/dev_2", viewModel.ui.value.selectedKey)
+        assertEquals(listOf("new"), viewModel.ui.value.tasks.map { it.id })
+
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals("p1/dev_2", viewModel.ui.value.selectedKey)
+        assertEquals(listOf("new"), viewModel.ui.value.tasks.map { it.id })
+        viewModel.onHidden()
+    }
+
+    @Test
     fun `冲突标签首次加载并倒序排列`() = runTest {
         val older = SyncConflict("t1", "a.txt", "l1", "r1", "both", "2026-11-27T10:00:00Z")
         val newer = SyncConflict("t1", "b.txt", "l2", "r2", "both", "2026-11-27T11:00:00Z")
@@ -493,12 +520,16 @@ class SyncViewModelTest {
         var syncCalls = 0
         var conflictsCalls = 0
         var closeCalls = 0
+        val syncQueue = ArrayDeque<DeviceResult<SyncSnapshot>>()
         val operations = mutableListOf<Pair<SyncOp, String>>()
 
         override suspend fun sync(): DeviceResult<SyncSnapshot> {
             syncCalls++
-            syncGate?.await()
-            return syncResult
+            val result = if (syncQueue.isNotEmpty()) syncQueue.removeFirst() else syncResult
+            val gate = syncGate
+            syncGate = null
+            gate?.await()
+            return result
         }
 
         override suspend fun operate(op: SyncOp, taskId: String): DeviceResult<List<SyncTask>> {

@@ -16,8 +16,10 @@ import com.mozunitor.app.core.device.SyncConflict
 import com.mozunitor.app.core.device.SyncTask
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -72,6 +74,10 @@ class SyncViewModel(
     private var visible = false
     private var tasksInFlight = false
     private var conflictsInFlight = false
+
+    /** 每次切换设备或清掉令牌自增；晚到的旧请求按此丢弃。 */
+    @Volatile
+    private var generation = 0
 
     private data class ApiKey(
         val panelId: String,
@@ -133,6 +139,9 @@ class SyncViewModel(
 
     fun selectDevice(key: String) {
         if (_ui.value.selectedKey == key) return
+        generation++
+        tasksInFlight = false
+        conflictsInFlight = false
         _ui.update {
             it.copy(
                 selectedKey = key,
@@ -186,11 +195,13 @@ class SyncViewModel(
 
     private suspend fun reloadDevices() {
         val devices = withContext(io) { runCatching(loadCredentials).getOrDefault(emptyList()) }
+        var switched = false
         _ui.update { state ->
             val key = state.selectedKey
                 .takeIf { current -> devices.any { deviceKey(it) == current } }
                 ?: devices.firstOrNull()?.let(::deviceKey).orEmpty()
             val changed = key != state.selectedKey
+            switched = changed
             state.copy(
                 devices = devices,
                 selectedKey = key,
@@ -201,6 +212,11 @@ class SyncViewModel(
                 loading = false,
                 refreshing = false,
             )
+        }
+        if (switched) {
+            generation++
+            tasksInFlight = false
+            conflictsInFlight = false
         }
     }
 
@@ -233,6 +249,7 @@ class SyncViewModel(
             return
         }
         tasksInFlight = true
+        val gen = generation
         if (!silent) {
             _ui.update { it.copy(loading = !it.loaded, refreshing = it.loaded) }
         }
@@ -244,6 +261,7 @@ class SyncViewModel(
         } finally {
             tasksInFlight = false
         }
+        if (gen != generation) return
         when (result) {
             is DeviceResult.Ok -> _ui.update {
                 it.copy(
@@ -284,6 +302,7 @@ class SyncViewModel(
             return
         }
         conflictsInFlight = true
+        val gen = generation
         if (!silent) {
             _ui.update { it.copy(conflictsLoading = !it.conflictsLoaded, refreshing = it.conflictsLoaded) }
         }
@@ -295,6 +314,7 @@ class SyncViewModel(
         } finally {
             conflictsInFlight = false
         }
+        if (gen != generation) return
         when (result) {
             is DeviceResult.Ok -> _ui.update {
                 it.copy(
@@ -337,35 +357,54 @@ class SyncViewModel(
             token = credentials.token,
         )
         synchronized(apiCache) { apiCache[key] }?.let { return it }
-        val created = withContext(io) { apiFor(credentials) }
-        return synchronized(apiCache) {
+
+        var created: SyncApi? = null
+        try {
+            withContext(io) { created = apiFor(credentials) }
+        } catch (e: CancellationException) {
+            created?.let { api -> withContext(NonCancellable + io) { runCatching { api.close() } } }
+            throw e
+        }
+        val newApi = created ?: throw IllegalStateException("apiFor 未返回客户端")
+
+        val closing = mutableListOf<SyncApi>()
+        val result = synchronized(apiCache) {
             val existing = apiCache[key]
             if (existing != null) {
-                created.close()
+                closing += newApi
                 existing
             } else {
                 apiCache.keys
                     .filter { it.panelId == key.panelId && it.deviceId == key.deviceId }
-                    .forEach { stale -> apiCache.remove(stale)?.close() }
-                apiCache[key] = created
-                created
+                    .forEach { stale -> apiCache.remove(stale)?.let { closing += it } }
+                apiCache[key] = newApi
+                newApi
             }
         }
+        if (closing.isNotEmpty()) {
+            withContext(NonCancellable + io) { closing.forEach { runCatching { it.close() } } }
+        }
+        return result
     }
 
-    private fun releaseDevice(panelId: String, deviceId: String) {
-        synchronized(apiCache) {
+    private suspend fun releaseDevice(panelId: String, deviceId: String) {
+        val closing = synchronized(apiCache) {
             apiCache.keys
                 .filter { it.panelId == panelId && it.deviceId == deviceId }
-                .forEach { key -> apiCache.remove(key)?.close() }
+                .mapNotNull { apiCache.remove(it) }
         }
+        if (closing.isEmpty()) return
+        withContext(NonCancellable + io) { closing.forEach { runCatching { it.close() } } }
     }
 
     override fun onCleared() {
-        synchronized(apiCache) {
-            apiCache.values.forEach { it.close() }
+        val closing = synchronized(apiCache) {
+            val values = apiCache.values.toList()
             apiCache.clear()
+            values
         }
+        if (closing.isEmpty()) return
+        CoroutineScope(io).launch { closing.forEach { runCatching { it.close() } } }
     }
 
     private fun currentCredentials(): DeviceCredentials? {
@@ -374,9 +413,12 @@ class SyncViewModel(
             ?: state.devices.firstOrNull()
     }
 
-    private fun handleTokenInvalid(credentials: DeviceCredentials) {
+    private suspend fun handleTokenInvalid(credentials: DeviceCredentials) {
         if (_ui.value.tokenExpired) return
         onTokenInvalid(credentials)
+        generation++
+        tasksInFlight = false
+        conflictsInFlight = false
         releaseDevice(credentials.panelId, credentials.deviceId)
         visible = false
         pollJob?.cancel()
