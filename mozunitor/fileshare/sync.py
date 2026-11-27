@@ -376,6 +376,8 @@ class SyncEngine:
         task = self.store.get(str(task_id))
         if task is None:
             raise SyncError("没有这个同步任务")
+        if not task.get("enabled", True):
+            raise SyncError("任务已暂停，请先继续同步")
         with self._lock:
             self._retry.pop(task["id"], None)
         try:

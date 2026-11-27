@@ -3887,9 +3887,10 @@ def _fileshare_content_kind(path: str) -> str:
     return "text"
 
 
-def _fileshare_conflict_rows(limit: int = 1000) -> tuple[list[dict], bool]:
+def _fileshare_conflict_rows(limit: int = 1000,
+                             roots: list[dict] | None = None) -> tuple[list[dict], bool]:
     rows: list[dict] = []
-    for root in _fileshare_conflict_roots():
+    for root in (roots if roots is not None else _fileshare_conflict_roots()):
         base = root["path"]
         for current, dirs, files in os.walk(base):
             dirs[:] = [d for d in dirs if d != ".sync"
@@ -3932,6 +3933,86 @@ def _fileshare_conflict_rows(limit: int = 1000) -> tuple[list[dict], bool]:
                     return rows, True
     rows.sort(key=lambda r: (r["root_label"], r["path"]))
     return rows, False
+
+
+# ---- 设备作用域同步（pr-108 的契约见 docs/android/DEVICE_API.md） ----------
+_DEVICE_SYNC_TASK_FIELDS = ("id", "name", "enabled", "state", "mode", "local_path",
+                            "remote_path", "stats", "progress", "waiting_reason",
+                            "next_try")
+_DEVICE_AUDIT_INTERVAL_S = 300.0
+_DEVICE_AUDIT_MAX_KEYS = 2000
+_DEVICE_AUDIT_LAST: dict[tuple[str, str], float] = {}
+_DEVICE_AUDIT_LOCK = threading.Lock()
+_DEVICE_CONFLICT_INTERVAL_S = 2.0
+_DEVICE_CONFLICT_LAST: dict[str, float] = {}
+_DEVICE_CONFLICT_LOCK = threading.Lock()
+
+
+def _device_sync_tasks(device_id: str) -> list[dict]:
+    return [{key: task.get(key) for key in _DEVICE_SYNC_TASK_FIELDS}
+            for task in _fileshare_sync_status()
+            if str(task.get("peer_id") or "") == device_id]
+
+
+def _device_conflict_rows(device_id: str) -> tuple[list[dict], bool]:
+    store = FILESHARE_SYNC_STORE
+    if store is None:
+        return [], False
+    tasks = [t for t in store.list() if str(t.get("peer_id") or "") == device_id]
+    by_root = {f"t:{t['id']}": t for t in tasks}
+    roots = [{"key": f"t:{t['id']}", "label": str(t.get("name") or t["id"]),
+              "kind": "sync", "path": str(t.get("local_path") or "")}
+             for t in tasks]
+    rows, truncated = _fileshare_conflict_rows(roots=roots)
+    out: list[dict] = []
+    for row in rows:
+        task = by_root.get(str(row.get("root") or ""))
+        if task is None:
+            continue
+        rel = str(row.get("path") or "")
+        head, _, _tail = rel.rpartition("/")
+        original = f"{head}/{row['original']}" if head else str(row["original"])
+        remote_root = str(task.get("remote_path") or "").strip("/")
+        stamp = None
+        try:
+            stamp = datetime.strptime(str(row.get("stamp") or ""), "%Y%m%d-%H%M%S")
+        except ValueError:
+            pass
+        out.append({
+            "task_id": task["id"],
+            "path": original,
+            "local": rel,
+            "remote": f"{remote_root}/{rel}" if remote_root else rel,
+            "kept": "both",
+            "at": stamp.astimezone().isoformat(timespec="seconds") if stamp else "",
+        })
+    return out, truncated
+
+
+def _device_conflict_wait(device_id: str) -> float:
+    """冲突扫描按设备限频：2 秒内重复请求返回需等待的秒数，0 表示放行。"""
+    now = time.time()
+    with _DEVICE_CONFLICT_LOCK:
+        last = _DEVICE_CONFLICT_LAST.get(device_id)
+        if last is not None and now - last < _DEVICE_CONFLICT_INTERVAL_S:
+            return _DEVICE_CONFLICT_INTERVAL_S - (now - last)
+        _DEVICE_CONFLICT_LAST[device_id] = now
+    return 0.0
+
+
+def _device_audit_throttled(event: str, device_id: str, **fields) -> None:
+    """GET 轮询只留低频审计，避免手机刷新刷爆 security.jsonl。"""
+    now = time.time()
+    key = (event, device_id)
+    with _DEVICE_AUDIT_LOCK:
+        if now - _DEVICE_AUDIT_LAST.get(key, 0.0) < _DEVICE_AUDIT_INTERVAL_S:
+            return
+        if len(_DEVICE_AUDIT_LAST) >= _DEVICE_AUDIT_MAX_KEYS:
+            for stale in sorted(_DEVICE_AUDIT_LAST,
+                                key=_DEVICE_AUDIT_LAST.get)[:_DEVICE_AUDIT_MAX_KEYS // 2]:
+                _DEVICE_AUDIT_LAST.pop(stale, None)
+        _DEVICE_AUDIT_LAST[key] = now
+    SECURITY.audit.write(event, device=device_id, **fields)
 
 
 def _fileshare_conflict_detail(root_key: str, rel: str) -> dict:
@@ -6449,6 +6530,101 @@ class Handler(BaseHTTPRequestHandler):
                 SECURITY.limiter.fail(key)
         self._send(status, body)
 
+    def _deny_device(self, status: int, error: str, *, reason: str,
+                     op: str = "", task_id: str = "", code: str = "") -> None:
+        device_id = str(getattr(self._auth, "device_id", "") or "")
+        SECURITY.audit.write("device_sync_denied",
+                             device=device_id or "-",
+                             task=str(task_id or "-")[:64],
+                             op=str(op or "-")[:32],
+                             reason=reason, ip=self._client_ip())
+        body = {"ok": False, "error": error}
+        if code:
+            body["code"] = code
+        self._send(status, body)
+
+    def _require_device(self, *, op: str = "", task_id: str = "") -> str:
+        device_id = str(getattr(self._auth, "device_id", "") or "")
+        if not device_id:
+            self._deny_device(401, "该接口只接受设备令牌", reason="unauth",
+                              op=op, task_id=task_id, code="E_DEVICE")
+        return device_id
+
+    def _handle_device_sync_get(self) -> None:
+        device_id = self._require_device()
+        if not device_id:
+            return
+        if FILESHARE_SYNC_ENGINE is None:
+            self._send(400, {"ok": False, "error": "同步引擎未启动"})
+            return
+        device = {"id": device_id, "name": ""}
+        for row in SECURITY.devices_snapshot().get("devices") or []:
+            if str(row.get("id") or "") == device_id:
+                device["name"] = str(row.get("name") or "")
+                break
+        tasks = _device_sync_tasks(device_id)
+        _device_audit_throttled("device_sync_list", device_id,
+                                tasks=len(tasks), ip=self._client_ip())
+        self._send(200, {"ok": True, "device": device, "tasks": tasks})
+
+    def _handle_device_sync_post(self, payload: dict) -> None:
+        op = str(payload.get("op") or "")
+        task_id = str(payload.get("id") or "")
+        device_id = self._require_device(op=op, task_id=task_id)
+        if not device_id:
+            return
+        store = FILESHARE_SYNC_STORE
+        engine = FILESHARE_SYNC_ENGINE
+        if store is None or engine is None:
+            self._send(400, {"ok": False, "error": "同步引擎未启动"})
+            return
+        if op not in ("pause", "resume", "run"):
+            self._deny_device(400, "未知操作", reason="bad_op",
+                              op=op, task_id=task_id)
+            return
+        task = store.get(task_id)
+        if task is None or str(task.get("peer_id") or "") != device_id:
+            self._deny_device(404, "没有这个同步任务", reason="not_found",
+                              op=op, task_id=task_id)
+            return
+        try:
+            if op == "run":
+                running = any(str(row.get("id") or "") == task_id
+                              and (row.get("progress") or {}).get("running")
+                              for row in _fileshare_sync_status())
+                if running:
+                    self._deny_device(409, "已有操作在执行，请稍候再试",
+                                      reason="busy", op=op, task_id=task_id)
+                    return
+                engine.run_now(task_id)
+            else:
+                store.update(task_id, enabled=(op == "resume"))
+        except fileshare_sync.SyncError as exc:
+            self._send(400, {"ok": False, "error": str(exc)})
+            return
+        SECURITY.audit.write(f"device_sync_{op}", device=device_id, task=task_id,
+                             ip=self._client_ip())
+        self._send(200, {"ok": True, "tasks": _device_sync_tasks(device_id)})
+
+    def _handle_device_conflicts_get(self) -> None:
+        device_id = self._require_device()
+        if not device_id:
+            return
+        wait = _device_conflict_wait(device_id)
+        if wait > 0:
+            self._send(429, {"ok": False, "error": "请求过于频繁", "code": "E_LIMIT",
+                             "retry_after": round(wait, 3)},
+                       extra_headers=[("Retry-After", str(max(1, int(wait + 0.999))))])
+            return
+        try:
+            rows, truncated = _device_conflict_rows(device_id)
+        except OSError as exc:
+            self._send(500, {"ok": False, "error": str(exc)})
+            return
+        _device_audit_throttled("device_sync_conflicts", device_id,
+                                conflicts=len(rows), ip=self._client_ip())
+        self._send(200, {"ok": True, "conflicts": rows, "truncated": truncated})
+
     def _handle_fileshare_snapshot(self, payload: dict) -> None:
         from mozunitor.fileshare import snapshot
         share_id = str(payload.get("share") or "")
@@ -6758,6 +6934,10 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_fileshare_conflicts_get()
         elif path == "/api/fileshare/conflict":
             self._handle_fileshare_conflict_get(query)
+        elif path == "/api/device/sync":
+            self._handle_device_sync_get()
+        elif path == "/api/device/conflicts":
+            self._handle_device_conflicts_get()
         else:
             self._send(404, {"error": "not found"})
 
@@ -6864,6 +7044,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/fileshare/snapshot":
             self._handle_fileshare_snapshot(payload)
+            return
+        if path == "/api/device/sync":
+            self._handle_device_sync_post(payload)
             return
         if path == "/api/device/channel":
             self._handle_device_channel(payload)
