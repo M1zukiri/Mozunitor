@@ -42,10 +42,3 @@ data class SecurityNetwork(
 fun reportedTlsFingerprint(json: Json, body: String): String? = runCatching {
     json.decodeFromString(SecuritySnapshot.serializer(), body).network.tlsFingerprint
 }.getOrNull()?.takeIf { it.isNotBlank() }
-
-data class SessionInfo(
-    val csrf: String,
-    val scope: String,
-    val nodeName: String?,
-    val version: String?,
-)

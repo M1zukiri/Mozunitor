@@ -7,7 +7,8 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 
 /**
- * 面板口令的落盘位置。设备令牌由配对流程单独管理，不在这里。
+ * 面板登录口令的落盘位置，只存本 PR 用到的面板口令。
+ * 设备令牌（mozd_）由 pr-107 的配对流程实现，不在这里。
  *
  * Keystore 不可用时 [isPersistent] 为 false，所有写入只留在进程内存，
  * UI 必须提示用户每次重新输入。

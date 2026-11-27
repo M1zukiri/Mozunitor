@@ -2,7 +2,6 @@ package com.mozunitor.app.core.network
 
 import com.mozunitor.app.core.auth.LoginRequest
 import com.mozunitor.app.core.auth.LoginResponse
-import com.mozunitor.app.core.auth.SessionInfo
 import com.mozunitor.app.core.auth.reportedTlsFingerprint
 import com.mozunitor.app.core.model.ApiError
 import com.mozunitor.app.core.model.PanelConfig
