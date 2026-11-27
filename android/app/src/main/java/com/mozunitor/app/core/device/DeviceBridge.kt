@@ -1,0 +1,133 @@
+package com.mozunitor.app.core.device
+
+import com.mozunitor.app.core.security.PinnedHostnameVerifier
+import com.mozunitor.app.core.security.PinnedTrustManager
+import com.mozunitor.app.core.security.SecureClientFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import okhttp3.CookieJar
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/**
+ * 设备桥的生命周期：持有一个长轮询任务与当前设备令牌。
+ *
+ * 进程内只应该有一个实例（由 [com.mozunitor.app.AppContainer] 持有）。通道客户端与
+ * 协程作用域随一次 start 创建，stop 取消作用域并置空；重复 stop 是幂等的。
+ */
+class DeviceBridge(
+    private val shareRoot: File,
+    private val store: DeviceTokenStore? = null,
+) {
+
+    private val _status = MutableStateFlow(ChannelStatus())
+    val status: StateFlow<ChannelStatus> = _status.asStateFlow()
+
+    private val _active = MutableStateFlow<DeviceCredentials?>(null)
+    val active: StateFlow<DeviceCredentials?> = _active.asStateFlow()
+
+    private var scope: CoroutineScope? = null
+    private var job: Job? = null
+    private var channelClient: DeviceChannelClient? = null
+    private var restoreJob: Job? = null
+
+    /** 进程启动时恢复上次的通道；没有令牌或 Keystore 不可用时什么都不做。 */
+    fun restore() {
+        val tokenStore = store ?: return
+        if (_active.value != null) return
+        restoreJob = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val credentials = runCatching { tokenStore.list().firstOrNull() }.getOrNull() ?: return@launch
+            start(credentials)
+        }
+    }
+
+    @Synchronized
+    fun start(credentials: DeviceCredentials) {
+        val current = _active.value
+        if (job?.isActive == true && current?.panelId == credentials.panelId &&
+            current.deviceId == credentials.deviceId
+        ) {
+            return
+        }
+        cancelLocked()
+
+        val trustManager = PinnedTrustManager(credentials.certSha256)
+        val http = SecureClientFactory.pinnedClient(
+            trustManager = trustManager,
+            cookieJar = CookieJar.NO_COOKIES,
+            verifier = PinnedHostnameVerifier(),
+            interceptors = emptyList(),
+        ).newBuilder()
+            .readTimeout(CHANNEL_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+
+        val executor = try {
+            LocalOpExecutor(
+                root = shareRoot,
+                nodeId = credentials.deviceId,
+                nodeName = credentials.deviceName,
+            )
+        } catch (e: IOException) {
+            _status.value = ChannelStatus(phase = ChannelPhase.FAILED, lastError = "无法创建共享目录")
+            _active.value = null
+            return
+        }
+
+        val client = DeviceChannelClient(
+            baseUrl = credentials.baseUrl,
+            credentials = credentials,
+            executor = executor,
+            http = http,
+            trustManager = trustManager,
+        )
+        val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        scope = newScope
+        channelClient = client
+        _active.value = credentials
+        job = newScope.launch {
+            try {
+                client.run { status ->
+                    if (channelClient === client) _status.value = status
+                }
+            } finally {
+                if (channelClient === client) {
+                    channelClient = null
+                    _active.value = null
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        val hadChannel = job != null || _active.value != null
+        cancelLocked()
+        _active.value = null
+        if (hadChannel || _status.value.phase != ChannelPhase.STOPPED) {
+            _status.value = _status.value.copy(phase = ChannelPhase.STOPPED)
+        }
+    }
+
+    private fun cancelLocked() {
+        restoreJob?.cancel()
+        restoreJob = null
+        job?.cancel()
+        job = null
+        channelClient = null
+        scope?.cancel()
+        scope = null
+    }
+
+    companion object {
+        const val SHARE_DIR = "bridge"
+        private const val CHANNEL_READ_TIMEOUT_SECONDS = 40L
+    }
+}
