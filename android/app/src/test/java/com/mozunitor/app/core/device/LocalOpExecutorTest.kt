@@ -263,13 +263,112 @@ class LocalOpExecutorTest {
             "E_LIMIT",
         )
         assertFailure(executor.execute("move", params("ghost")), "E_NOTFOUND")
-        assertFailure(executor.execute("part", buildJsonObject { }), "E_OP")
+        assertFailure(executor.execute("part", buildJsonObject { }), "E_TRAVERSAL")
     }
 
     @Test
     fun `未知方法返回 E_OP`() = runBlocking {
-        val reply = executor().execute("manifest_sig", params(""))
+        val reply = executor().execute("bogus", params(""))
         assertFailure(reply, "E_OP")
+    }
+
+    @Test
+    fun `manifest_sig 与 manifest_page 分页一致`() = runBlocking {
+        val executor = executor()
+        File(tmp.root, "sub").mkdirs()
+        File(tmp.root, "empty").mkdirs()
+        File(tmp.root, "a.txt").writeText("a")
+        File(tmp.root, "sub/x.txt").writeText("xx")
+        File(tmp.root, ".sync").mkdirs()
+        File(tmp.root, ".sync/state.json").writeText("{}")
+        File(tmp.root, "stale.mozu-part").writeText("stale")
+
+        val sigReply = executor.execute("manifest_sig", params(""))
+        val sig = sigReply.payload["sig"]!!.jsonPrimitive.content
+        assertEquals(64, sig.length)
+        assertEquals(4, sigReply.payload["count"]!!.jsonPrimitive.int)
+
+        val first = executor.execute(
+            "manifest_page",
+            params("") {
+                put("limit", 2)
+                put("sig", sig)
+            },
+        )
+        val firstPaths = first.payload["entries"]!!.jsonArray.map { it.jsonObject["path"]!!.jsonPrimitive.content }
+        assertEquals(listOf("a.txt", "empty"), firstPaths)
+        assertEquals(2L, first.payload["next"]!!.jsonPrimitive.long)
+
+        val second = executor.execute(
+            "manifest_page",
+            params("") {
+                put("limit", 2)
+                put("cursor", 2)
+                put("sig", sig)
+            },
+        )
+        val secondPaths = second.payload["entries"]!!.jsonArray.map { it.jsonObject["path"]!!.jsonPrimitive.content }
+        assertEquals(listOf("sub", "sub/x.txt"), secondPaths)
+        assertEquals(0L, second.payload["next"]!!.jsonPrimitive.long)
+
+        val reset = executor.execute(
+            "manifest_page",
+            params("") {
+                put("sig", "0".repeat(64))
+            },
+        )
+        assertEquals(true, reset.payload["reset"]!!.jsonPrimitive.boolean)
+        assertEquals(sig, reset.payload["sig"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `manifest 分页按字节切帧且每帧不超过 512 KiB`() {
+        val rows = (0 until 3000).map { index ->
+            ManifestRow(
+                path = "dir-" + "x".repeat(180) + "/file-" + index.toString().padStart(4, '0'),
+                dir = false,
+                size = 1L,
+                mtime = 1_000_000L,
+            )
+        }
+        val first = pageManifest(rows, 0, LocalOpExecutor.PAGE_LIMIT)
+        assertTrue(first.entries.isNotEmpty())
+        assertTrue(first.next > 0)
+        assertTrue(first.entries.size < rows.size)
+
+        val payload = buildJsonObject {
+            put("ok", true)
+            put("sig", "0".repeat(64))
+            put("next", first.next.toLong())
+            put("entries", kotlinx.serialization.json.JsonArray(first.entries))
+        }
+        assertTrue(payload.toString().toByteArray().size <= ChannelProtocol.MAX_PAYLOAD_BYTES)
+        assertTrue(ChannelProtocol.reportFrames("0123456789abcdef", payload, ByteArray(0)).isNotEmpty())
+
+        var cursor = first.next
+        var pages = 1
+        while (cursor != 0) {
+            val page = pageManifest(rows, cursor, LocalOpExecutor.PAGE_LIMIT)
+            assertTrue(page.entries.isNotEmpty())
+            cursor = page.next
+            pages++
+        }
+        assertTrue(pages > 1)
+    }
+
+    @Test
+    fun `part 返回暂存偏移且完成后归零`() = runBlocking {
+        val executor = executor()
+        val data = ByteArray(10) { it.toByte() }
+        val partial = executor.execute("write", writeParams("resume.bin", 0L, data.size.toLong(), data.copyOf(4)))
+        assertEquals(false, partial.payload["done"]!!.jsonPrimitive.boolean)
+
+        val pending = executor.execute("part", params("resume.bin"))
+        assertEquals(4L, pending.payload["offset"]!!.jsonPrimitive.long)
+
+        executor.execute("write", writeParams("resume.bin", 4L, data.size.toLong(), data.copyOfRange(4, data.size)))
+        val done = executor.execute("part", params("resume.bin"))
+        assertEquals(0L, done.payload["offset"]!!.jsonPrimitive.long)
     }
 
     @Test

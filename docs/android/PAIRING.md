@@ -76,7 +76,7 @@
 
 ## 本地 op 白名单
 
-只实现 brief 要求的子集；`part`、`manifest_sig`、`manifest_page` 等未列出的方法返回 `E_OP`。
+方法按 mozf1 的请求/响应形状实现；表外的方法返回 `E_OP`。
 
 | 方法 | 参数 | 成功结果 |
 | --- | --- | --- |
@@ -91,17 +91,22 @@
 | `delete` | `share`、`path` | 空对象 |
 | `hash` / `sha256` | `share`、`path` | `sha256`、`size` |
 | `manifest` | `share`、`path`、可选 `limit` | `entries:[{path,dir,size,mtime_ns}]`、`truncated` |
+| `manifest_sig` | `share`、`path` | `sig`、`count` |
+| `manifest_page` | `share`、`path`、可选 `cursor`/`limit`/`sig` | `entries:[{path,dir,size,mtime_ns}]`、`sig`、`next`；sig 过期时 `reset:true` |
+| `part` | `share`、`path` | `offset`（暂存文件大小） |
 
 只广告一个共享：id `a10001`、名称「本机文件」、`access: write`、`error: null`。`share` 不等于该 id 时按 `E_TRAVERSAL` 拒绝。
 
 - 列表最多 5000 条，目录在前、按小写名排序，跳过符号链接。
 - `read` 的 `len` 缺省与上限都是 1 MiB（`MAX_CHUNK`），`offset` 夹到文件末尾，返回实际读到的字节。
-- `write` 的块解码后不超过 1 MiB。数据先写 `<目标>.mozu-part`，`offset == 0` 时截断重来；`total > 0` 且 `offset + size >= total`，或 `offset == 0 && total == 0 && data` 为空时，用 `REPLACE_EXISTING` 原子替换目标。目标目录不存在报 `E_NOTFOUND`。
+- `write` 的 `data` 解码后不超过 1 MiB，否则 `E_LIMIT`；`total > 0` 时校验 `offset + size <= total`。数据先写 `<目标>.mozu-part`，`offset == 0` 时截断重来；`total > 0` 且 `offset + size >= total`，或 `offset == 0 && total == 0 && data` 为空时，用 `REPLACE_EXISTING` 原子替换目标。`total == 0` 但带非空 `data` 时只写暂存、不提交。目标目录不存在报 `E_NOTFOUND`。
 - `mkdir` 幂等；同名文件的存在报 `E_IO`。
 - `move` 覆盖已存在的目标，目标目录必须存在。
 - `delete` 只删单层，目录非空时报 `E_IO`。
 - `hash` 流式读取 SHA-256，不在内存里整文件加载。
-- `manifest` 递归收集文件，跳过 `.sync` 目录与符号链接，路径用 `/` 分隔；默认上限 20000 条，达到上限时置 `truncated: true`。
+- `manifest` 递归收集文件，跳过 `.sync` 目录、符号链接与 `.mozu-part`，路径用 `/` 分隔；默认上限 20000 条；结果按实际编码字节截到 384 KiB 以内，被截断时置 `truncated: true`。
+- `manifest_sig` 与 `manifest_page` 共用同一份清单：含目录（目录 `size=0`、`mtime_ns=0`），按 `path` 排序；`sig` 是逐条 `path + NUL + size + NUL + mtime_ns + LF` 的 SHA-256，与桌面端一致；清单缓存 30 秒，本地写操作后立即失效。
+- `manifest_page` 的 `limit` 缺省 2000、范围 1–20000；每页按编码后 384 KiB 预算切分，`next` 指向下一页游标，末页为 0；传入的 `sig` 与当前不一致时返回 `{ok:true, reset:true, sig}`，桌面据此从头重拉。
 
 ### 路径校验
 
@@ -132,3 +137,11 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 | `E_OP` | 不在白名单内的 op |
 
 通道级失败：401/403 需要重新配对；429 只退避；`E_RECONNECT`/`E_NOOP` 属于协议内重试。分片被 400/413 拒绝后不能重发同一片——该 op 的结果已无法按 offset 装配，客户端丢弃剩余分片，桌面侧按超时处理。
+
+## 生产分派未接线
+
+`monitor_server.py:4137-4139` 的 `/api/device/channel` 仍把 op 交给 `_fileshare_client`（桌面端处理器），尚未把设备通道的 op 分派到本机执行器。因此当前版本能验证通道线格式、配对与本地 op 单测，桌面侧经通道操作手机文件的链路要等接线单元合入。
+
+## 已知缺口
+
+- 桌面界面还没有「生成并展示配对码」的入口，目前要由管理员手工调用 `POST /api/pair/start`。手机端的配对码输入已经就绪，桌面入口由后续单元补。
