@@ -41,6 +41,15 @@ class SyncError(ValueError):
     """同步任务校验或运行错误；message 直接给 UI。"""
 
 
+class _SyncPaused(Exception):
+    """传输中任务被暂停：中止本轮，保留断点与 xfer 记录。"""
+
+    def __init__(self, direction: str = "", count: int = 0):
+        super().__init__("任务已暂停")
+        self.direction = direction
+        self.count = max(0, int(count))
+
+
 def _new_stats() -> dict:
     return {key: 0 for key in STAT_KEYS}
 
@@ -393,6 +402,8 @@ class SyncEngine:
             state = str(row.get("state") or "idle")
             if not row.get("enabled", True) and not progress.get("running"):
                 state = "paused"
+            elif row.get("enabled", True) and state == "paused":
+                state = "idle"
             row["state"] = state
             row["waiting_reason"] = str(row.get("waiting_reason") or "")
             row["next_try"] = float(row.get("next_try") or 0)
@@ -448,7 +459,7 @@ class SyncEngine:
                 continue
             if float(task.get("next_try") or 0) > now:
                 continue
-            if str(task.get("state") or "") != "waiting":
+            if str(task.get("state") or "") not in ("waiting", "paused"):
                 gap = self._task_gap(task["id"])
                 if now - float(task.get("last_run") or 0) < gap:
                     continue
@@ -516,6 +527,18 @@ class SyncEngine:
                 self.store.update(tid, last_run=now, last_ok=now, state="idle",
                                   waiting_reason="", next_try=0.0, error="",
                                   stats=stats)
+        except _SyncPaused as exc:
+            if exc.count:
+                if exc.direction == "in":
+                    stats["bytes_in"] += exc.count
+                else:
+                    stats["bytes_out"] += exc.count
+                self._add_bytes(tid, exc.count)
+            try:
+                self.store.update(tid, state="paused", waiting_reason="",
+                                  error="", next_try=0.0, stats=stats)
+            except (SyncError, OSError):
+                pass
         except FileshareError as exc:
             if _is_waiting_error(exc):
                 self._wait_task(tid, f"连接失败：{exc}")
@@ -569,6 +592,14 @@ class SyncEngine:
             self.store.update(task_id, state=state)
         except (SyncError, OSError):
             pass
+
+    def _paused(self, task_id: str) -> bool:
+        """任务被用户暂停（enabled=False）；读不到任务时不当作暂停。"""
+        try:
+            task = self.store.get(task_id)
+        except (SyncError, OSError):
+            return False
+        return task is not None and not task.get("enabled", True)
 
     def _peer(self, peer_id: str) -> dict | None:
         try:
@@ -864,6 +895,8 @@ class SyncEngine:
                   "delete_remote": "delete"}
         max_attempts = 0
         for index, action in enumerate(plan):
+            if self._paused(tid):
+                raise _SyncPaused()
             phase = phases.get(action["op"], "scan")
             self._progress(tid, phase=phase, done=index)
             try:
@@ -872,6 +905,8 @@ class SyncEngine:
                 if action["rel"] in xfer:
                     self._xfer_drop(xfer, action["rel"])
                     self._save_xfer(tid, xfer)
+            except _SyncPaused:
+                raise
             except Exception as exc:                     # noqa: BLE001 —— 单文件失败继续
                 errors.append(f"{action['rel']}：{exc}")
                 attempts = self._bump_attempts(xfer, action["rel"], action["op"])
@@ -1005,6 +1040,8 @@ class SyncEngine:
         with open(local_file, "rb") as handle:
             handle.seek(offset)
             while offset < size:
+                if tid and self._paused(tid):
+                    raise _SyncPaused("out", offset - start)
                 block = handle.read(min(CHUNK, size - offset))
                 if not block:
                     raise SyncError("本地文件在同步过程中变短")
@@ -1053,6 +1090,8 @@ class SyncEngine:
         digest = hashlib.sha256()
         with open(tmp, "ab" if start else "wb") as handle:
             while written < size:
+                if tid and self._paused(tid):
+                    raise _SyncPaused("in", written - start)
                 data, _total, _eof = client.read(share, remote_rel, written,
                                                  min(CHUNK, size - written))
                 if not data:
@@ -1128,7 +1167,7 @@ class SyncEngine:
             client.move(share, remote_rel, remote_conf)
             sent, sent_hash = self._push_file(
                 client, share, remote_rel, local_src, int(left["size"]),
-                str(left["hash"]), int(left["mtime_ns"]))
+                str(left["hash"]), int(left["mtime_ns"]), tid=tid)
             if sent_hash and not str(left.get("hash") or ""):
                 left["hash"] = sent_hash
             canonical_mtime = self._remote_mtime(client, share, remote_rel,
@@ -1136,7 +1175,7 @@ class SyncEngine:
             self._align_mtime(local_src, int(left["mtime_ns"]), canonical_mtime)
             got, got_hash = self._pull_file(
                 client, share, remote_conf, local_conf, int(right["size"]),
-                int(right["mtime_ns"]), str(right["hash"]))
+                int(right["mtime_ns"]), str(right["hash"]), tid=tid)
             if got_hash and not str(right.get("hash") or ""):
                 right["hash"] = got_hash
             base[rel] = {"hash": left["hash"], "size": int(left["size"]),
@@ -1149,12 +1188,12 @@ class SyncEngine:
             os.replace(local_src, local_conf)
             got, got_hash = self._pull_file(
                 client, share, remote_rel, local_src, int(right["size"]),
-                int(right["mtime_ns"]), str(right["hash"]))
+                int(right["mtime_ns"]), str(right["hash"]), tid=tid)
             if got_hash and not str(right.get("hash") or ""):
                 right["hash"] = got_hash
             sent, sent_hash = self._push_file(
                 client, share, remote_conf, local_conf, int(left["size"]),
-                str(left["hash"]), int(left["mtime_ns"]))
+                str(left["hash"]), int(left["mtime_ns"]), tid=tid)
             if sent_hash and not str(left.get("hash") or ""):
                 left["hash"] = sent_hash
             conf_mtime = self._remote_mtime(client, share, remote_conf,
@@ -1388,3 +1427,12 @@ class SyncEngine:
                 elapsed = max(time.monotonic() - float(row.get("_started") or 0), 0.001)
                 row["speed_bps"] = round(
                     (row["bytes"] - int(row.get("_bytes0") or 0)) / elapsed, 1)
+
+
+def device_client_factory(hub=None, *, timeout: float = 600.0):
+    """返回 ``SyncEngine`` 的客户端工厂：每个任务经设备通道新开一个客户端。"""
+    def factory(peer: dict):
+        from .device_channel import DeviceFileshareClient
+        return DeviceFileshareClient(peer, hub=hub, timeout=timeout)
+
+    return factory

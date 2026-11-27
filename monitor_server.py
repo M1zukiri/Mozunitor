@@ -40,6 +40,7 @@ from mozunitor.mesh import tunnel as mesh_tunnel
 from mozunitor.mesh.discovery import Discovery, DiscoveryOptions
 from mozunitor.fileshare import limit as fileshare_limit
 from mozunitor.fileshare import sync as fileshare_sync
+from mozunitor.fileshare import sync_peers as fileshare_sync_peers
 from mozunitor.fileshare import mount as fileshare_mount
 from mozunitor.fileshare import protocol as fileshare_protocol
 from mozunitor.fileshare import webdav as fileshare_webdav
@@ -3714,16 +3715,17 @@ def _fileshare_token() -> str:
 
 
 def _fileshare_webdav_peers() -> list[dict]:
-    """给 WebDAV 代理的设备清单；不在这里发网络请求。"""
+    """给 WebDAV 代理与同步引擎的 peer 清单；不在这里发网络请求。"""
     rows = []
     for rec in SECURITY.mesh_peers.list():
         st = MESH_PEER_STATE.get(rec.id) or {}
         rows.append({"id": rec.id, "name": rec.name, "online": bool(st.get("online")),
                      "fileshare": True})
-    return rows
+    devices = (SECURITY.devices_snapshot() or {}).get("devices") or []
+    return fileshare_sync_peers.peer_rows(rows, devices)
 
 
-def _fileshare_client(peer: dict) -> fileshare_protocol.FileshareClient:
+def _mesh_fileshare_client(peer: dict) -> fileshare_protocol.FileshareClient:
     pid = str(peer.get("id") or "")
     rec = SECURITY.mesh_peers.get(pid)
     if rec is None:
@@ -3755,6 +3757,10 @@ def _fileshare_client(peer: dict) -> fileshare_protocol.FileshareClient:
         raise RuntimeError("隧道打开失败")
 
     return fileshare_protocol.FileshareClient(peer, _opener)
+
+
+def _fileshare_client(peer: dict):
+    return fileshare_sync_peers.client_for_peer(peer, _mesh_fileshare_client)
 
 
 def _fileshare_probe_peer(rec) -> dict:
