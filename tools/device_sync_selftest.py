@@ -461,13 +461,18 @@ def test_sync(tmp: Path) -> None:
         check("pause：库内残留 paused 由下一轮改写",
               (store.get(ptid) or {}).get("state") == "paused",
               str((store.get(ptid) or {}).get("state")))
+        store.update(ptid, last_run=time.time())    # 模拟上一轮刚结束
         last_run = float((store.get(ptid) or {}).get("last_run") or 0)
+        gap = engine._task_gap(ptid)
+        check("pause：继续时仍在上一轮间隔内",
+              time.time() - last_run < gap,
+              f"距上轮 {time.time() - last_run:.1f}s / 间隔 {gap:.1f}s")
         t0 = time.monotonic()
         engine._tick()
         started = wait_until(
             lambda: ((_row(engine, ptid).get("progress") or {}).get("running")
                      or float((store.get(ptid) or {}).get("last_run") or 0) > last_run),
-            5.0)
+            3.0)
         check("pause：_tick 门控调度续传", started)
         resumed = wait_until(
             lambda: (not (_row(engine, ptid).get("progress") or {}).get("running")

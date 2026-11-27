@@ -459,7 +459,7 @@ class SyncEngine:
                 continue
             if float(task.get("next_try") or 0) > now:
                 continue
-            if str(task.get("state") or "") != "waiting":
+            if str(task.get("state") or "") not in ("waiting", "paused"):
                 gap = self._task_gap(task["id"])
                 if now - float(task.get("last_run") or 0) < gap:
                     continue
