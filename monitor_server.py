@@ -6415,6 +6415,34 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(200, {"ok": True, "conflict": detail})
 
+    def _handle_device_channel(self, payload: dict) -> None:
+        from mozunitor.fileshare import device_channel
+
+        device_id = str(getattr(self._auth, "device_id", "") or "")
+        if not device_id:
+            self._send(403, {"error": "设备通道只接受 mozd_ 设备令牌",
+                             "code": "E_DEVICE"})
+            return
+        route = getattr(self._auth, "route", None)
+        limited = bool(route is not None and getattr(route, "rate_limit", False))
+        key = f"device-channel:{device_id}"
+        if limited:
+            allowed, wait = SECURITY.limiter.allow(key)
+            if not allowed:
+                self._send(429, {"error": "请求过于频繁", "code": "E_LIMIT",
+                                 "retry_after": wait},
+                           [("Retry-After", str(max(1, int(wait or 1))))])
+                return
+        status, body = device_channel.get_hub().handle_post(
+            device_id, payload, client_ip=self._client_ip(),
+            audit=SECURITY.audit.write)
+        if limited:
+            if status == 200:
+                SECURITY.limiter.success(key)
+            elif status in (400, 409):
+                SECURITY.limiter.fail(key)
+        self._send(status, body)
+
     def _handle_fileshare_snapshot(self, payload: dict) -> None:
         from mozunitor.fileshare import snapshot
         share_id = str(payload.get("share") or "")
@@ -6729,10 +6757,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:                               # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
-        if length > 65536:
+        path = self.path.split("?", 1)[0]
+        # 设备通道的回报分片带 512 KiB 二进制（base64 后约 683 KiB），
+        # 只有这一条路由放宽；其余端点仍按 64 KiB 拒掉。
+        limit = 2 * 1024 * 1024 if path == "/api/device/channel" else 65536
+        if length > limit:
             self._send(413, {"error": "请求体过大"})
             return
-        path = self.path.split("?", 1)[0]
         if not self._run_gate("POST", path):
             return
         try:
@@ -6827,6 +6858,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/fileshare/snapshot":
             self._handle_fileshare_snapshot(payload)
+            return
+        if path == "/api/device/channel":
+            self._handle_device_channel(payload)
             return
 
         if path in ("/api/restart", "/api/stop"):

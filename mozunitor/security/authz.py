@@ -32,6 +32,7 @@ class Route:
     csrf: bool = False
     content_type: str | None = None   # "json" 时必须 application/json
     audit: bool = False
+    rate_limit: bool = False          # 布尔型请求（长轮询）按设备限流
     note: str = ""
 
     def matches(self, method: str, path: str) -> bool:
@@ -145,6 +146,10 @@ ROUTES: tuple[Route, ...] = (
     _r("GET", r"^/api/fileshare/conflict$", "read", listener="local"),
     _r("POST", r"^/api/fileshare/snapshot$", "write", listener="local", csrf=True,
        content_type="json", audit=True, note="共享快照创建/计划/恢复"),
+    # ---- 1.3 设备通道（手机长轮询领取 op 并回报；只接受 mozd_ 设备令牌）
+    _r("POST", r"^/api/device/channel$", "write", listener="network", csrf=True,
+       content_type="json", audit=True, rate_limit=True,
+       note="反向 HTTP：桌面投 op、手机长轮询；按设备限流"),
 )
 
 # 1.0.0 的旧通道：明确下线，返回 410 并指向新流程；不再接受任何凭据。
