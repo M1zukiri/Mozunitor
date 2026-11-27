@@ -205,11 +205,13 @@ class DeviceChannelHub:
     def __init__(self, *, hold_s: float = HOLD_S, op_timeout_s: float = OP_TIMEOUT_S,
                  fragment_bytes: int = FRAGMENT_BYTES,
                  max_result_bytes: int = MAX_RESULT_BYTES,
+                 finished_ttl_s: float = FINISHED_TTL_S,
                  max_pending: int = MAX_PENDING_OPS, audit=None):
         self.hold_s = float(hold_s)
         self.op_timeout_s = float(op_timeout_s)
         self.fragment_bytes = int(fragment_bytes)
         self.max_result_bytes = int(max_result_bytes)
+        self.finished_ttl_s = float(finished_ttl_s)
         self.max_pending = int(max_pending)
         self._audit = audit
         self._lock = threading.Condition()
@@ -240,7 +242,7 @@ class DeviceChannelHub:
             self._close_locked(dev, "reconnect", ip)
         dev.channel = channel
         dev.opened = True
-        dev.opened_at = time.time()
+        dev.opened_at = time.monotonic()
         dev.generation += 1
         self._emit("device_channel_open", device=dev.device_id,
                    channel=channel, generation=dev.generation, ip=ip)
@@ -258,7 +260,7 @@ class DeviceChannelHub:
         for pending in dev.pending.values():
             pending.failure = ChannelError(409, code, message)
             pending.done = True
-            dev.finished[pending.op.id] = time.time()
+            dev.finished[pending.op.id] = time.monotonic()
         dev.pending.clear()
         dev.queue.clear()
         self._lock.notify_all()
@@ -266,7 +268,7 @@ class DeviceChannelHub:
     def _forget_locked(self, dev: _Device, op_id: str) -> None:
         dev.pending.pop(op_id, None)
         dev.queue = [op for op in dev.queue if op.id != op_id]
-        dev.finished[op_id] = time.time()
+        dev.finished[op_id] = time.monotonic()
         self._lock.notify_all()
 
     def _sweep_locked(self, now: float) -> None:
@@ -283,10 +285,10 @@ class DeviceChannelHub:
                 pending.done = True
                 dev.pending.pop(op_id, None)
                 dev.queue = [op for op in dev.queue if op.id != op_id]
-                dev.finished[op_id] = time.time()
+                dev.finished[op_id] = time.monotonic()
                 self._emit("device_channel_op_timeout", device=dev.device_id,
                            op=op_id, method=pending.op.method)
-            cutoff = now - FINISHED_TTL_S
+            cutoff = now - self.finished_ttl_s
             for op_id in [k for k, v in dev.finished.items() if v < cutoff]:
                 dev.finished.pop(op_id, None)
         self._lock.notify_all()
@@ -296,15 +298,16 @@ class DeviceChannelHub:
             dev = self._device_locked(device_id)
             self._open_locked(dev, channel or "implicit", ip)
 
-    def close(self, device_id: str, channel: str = "", *, ip: str = "") -> bool:
+    def close(self, device_id: str, channel: str = "", *, ip: str = "") -> None:
+        """关闭当前通道；没有打开的通道或通道号不匹配时抛 ``ChannelError``。"""
         with self._lock:
             dev = self._devices.get(device_id)
             if dev is None or not dev.opened:
-                return False
+                raise ChannelError(404, "E_NO_CHANNEL", "设备没有打开的通道")
             if channel and dev.channel != channel:
-                return False
+                raise ChannelError(409, "E_CHANNEL_MISMATCH",
+                                   "通道号与当前连接不一致")
             self._close_locked(dev, "device", ip)
-            return True
 
     # ---------------------------------------------------------------- 桌面侧
     def submit(self, device_id: str, method: str, params: dict | None = None,
@@ -366,7 +369,7 @@ class DeviceChannelHub:
                 self._open_locked(dev, channel, ip)
             elif not dev.opened:
                 self._open_locked(dev, "implicit", ip)
-            dev.last_poll_at = time.time()
+            dev.last_poll_at = time.monotonic()
             self._sweep_locked(time.monotonic())
             while not dev.queue:
                 remaining = deadline - time.monotonic()
@@ -437,7 +440,7 @@ class DeviceChannelHub:
             b"" if not ok else bytes(pending.data))
         pending.done = True
         dev.pending.pop(pending.op.id, None)
-        dev.finished[pending.op.id] = time.time()
+        dev.finished[pending.op.id] = time.monotonic()
         self._lock.notify_all()
 
     # ---------------------------------------------------------------- HTTP 入口
