@@ -1,6 +1,11 @@
 package com.mozunitor.app.feature.navigation
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -11,8 +16,10 @@ import com.mozunitor.app.feature.login.LoginScreen
 import com.mozunitor.app.feature.links.LinksScreen
 import com.mozunitor.app.feature.ops.OpsScreen
 import com.mozunitor.app.feature.overview.OverviewScreen
+import com.mozunitor.app.feature.pair.PairScreen
 import com.mozunitor.app.feature.panels.PanelsScreen
 import com.mozunitor.app.feature.settings.SettingsScreen
+import com.mozunitor.app.feature.sync.SyncScreen
 
 private object Routes {
     const val PANELS = "panels"
@@ -25,6 +32,7 @@ private object Routes {
     const val LINKS_PATTERN = "$LINKS/{panelId}"
     const val OPS = "ops"
     const val OPS_PATTERN = "$OPS/{panelId}/{serviceId}"
+    const val SYNC = "sync"
 }
 
 @Composable
@@ -116,7 +124,32 @@ fun MozunitorNavHost(container: AppContainer) {
             SettingsScreen(
                 container = container,
                 onBack = { navController.popBackStack() },
+                onOpenSync = { navController.navigate(Routes.SYNC) },
             )
+        }
+        composable(Routes.SYNC) {
+            var pairing by rememberSaveable { mutableStateOf(false) }
+            var refreshKey by rememberSaveable { mutableIntStateOf(0) }
+            if (pairing) {
+                PairScreen(
+                    container = container,
+                    onClose = {
+                        pairing = false
+                        refreshKey++
+                    },
+                    onOpenSync = {
+                        pairing = false
+                        refreshKey++
+                    },
+                )
+            } else {
+                SyncScreen(
+                    container = container,
+                    onBack = { navController.popBackStack() },
+                    onOpenPairing = { pairing = true },
+                    refreshKey = refreshKey,
+                )
+            }
         }
     }
 }

@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sync_title">设备同步</string>
+    <string name="sync_entry">设备同步</string>
+    <string name="sync_entry_hint">查看任务、暂停与冲突</string>
+    <string name="sync_back">返回</string>
+    <string name="sync_tab_tasks">任务</string>
+    <string name="sync_tab_conflicts">冲突</string>
+    <string name="sync_device_label">设备：%1$s</string>
+
+    <string name="sync_state_idle">空闲</string>
+    <string name="sync_state_scanning">扫描中</string>
+    <string name="sync_state_transferring">传输中</string>
+    <string name="sync_state_waiting">等待对端</string>
+    <string name="sync_state_retrying">重试中</string>
+    <string name="sync_state_paused">已暂停</string>
+    <string name="sync_state_error">错误</string>
+    <string name="sync_state_disabled">已停用</string>
+    <string name="sync_state_unknown">未知状态</string>
+
+    <string name="sync_action_run">立即同步</string>
+    <string name="sync_action_pause">暂停</string>
+    <string name="sync_action_resume">继续</string>
+
+    <string name="sync_mode_both">双向</string>
+    <string name="sync_mode_pull">只拉取</string>
+    <string name="sync_direction">方向：%1$s</string>
+    <string name="sync_local_path">本地：%1$s</string>
+    <string name="sync_remote_path">远端：%1$s</string>
+    <string name="sync_remote_root">共享根</string>
+    <string name="sync_progress">%1$d%% · %2$d/%3$d 文件 · %4$s · %5$s</string>
+    <string name="sync_waiting_reason">等待原因：%1$s</string>
+    <string name="sync_pending">处理中…</string>
+
+    <string name="sync_empty_unpaired_title">还没有配对设备</string>
+    <string name="sync_empty_unpaired_body">先在设备桥里用配对码完成配对。桌面分配任务后，这里会显示同步进度。</string>
+    <string name="sync_empty_pair">去配对</string>
+    <string name="sync_empty_tasks_title">桌面还没把任务分配给你</string>
+    <string name="sync_empty_tasks_body">在桌面端的文件同步里把任务分配到这台设备。</string>
+    <string name="sync_empty_conflicts_title">没有冲突</string>
+    <string name="sync_empty_conflicts_body">桌面检测到同名冲突时，冲突副本会显示在这里。</string>
+
+    <string name="sync_offline_title">通道未连接</string>
+    <string name="sync_offline_body">无法联系桌面端，页面可见时每 5 秒自动重试。</string>
+    <string name="sync_retry">重试</string>
+    <string name="sync_loading">加载中…</string>
+    <string name="sync_conflicts_truncated">冲突超过 1000 条，仅显示前 1000 条。</string>
+    <string name="sync_conflict_local">本地副本：%1$s</string>
+    <string name="sync_conflict_remote">远端副本：%1$s</string>
+    <string name="sync_conflict_time">时间：%1$s</string>
+
+    <string name="sync_token_invalid">设备令牌已失效，请重新配对</string>
+    <string name="sync_forbidden">该设备没有写权限，请在桌面端重新授权</string>
+    <string name="sync_pin_mismatch">桌面证书指纹不匹配，连接已阻断</string>
+    <string name="sync_bad_request">请求被拒绝：%1$s</string>
+    <string name="sync_task_missing">任务已不存在，请刷新</string>
+    <string name="sync_task_running">该任务正在运行，请稍后再试</string>
+    <string name="sync_rate_limited">请求过于频繁，%1$s 秒后重试</string>
+    <string name="sync_server_error">桌面返回错误（HTTP %1$s）：%2$s</string>
+    <string name="sync_channel_down">无法连接桌面端，请检查网络或通道</string>
+    <string name="sync_bad_response">桌面返回了无法解析的数据</string>
+
+    <string name="sync_pause_requested">已请求暂停，等待传输停止</string>
+    <string name="sync_resume_requested">已请求继续同步</string>
+    <string name="sync_run_requested">已请求立即同步</string>
+    <string name="sync_pair_open">打开同步页</string>
+</resources>

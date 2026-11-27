@@ -30,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -37,6 +38,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mozunitor.app.AppContainer
 import com.mozunitor.app.BuildConfig
+import com.mozunitor.app.R
 import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.security.TlsFingerprint
 
@@ -45,6 +47,7 @@ import com.mozunitor.app.core.security.TlsFingerprint
 fun SettingsScreen(
     container: AppContainer,
     onBack: () -> Unit,
+    onOpenSync: () -> Unit,
 ) {
     val viewModel: SettingsViewModel = viewModel(
         factory = SettingsViewModel.factory(container.panels, container.sessions, container.credentials),
@@ -71,6 +74,16 @@ fun SettingsScreen(
             contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            item {
+                SettingsCard(title = stringResource(R.string.sync_title)) {
+                    Bullet(stringResource(R.string.sync_entry_hint))
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = onOpenSync) {
+                        Text(stringResource(R.string.sync_entry))
+                    }
+                }
+            }
+
             item {
                 SettingsCard(title = "会话与指纹") {
                     Bullet("每个面板使用独立的 OkHttpClient 与 CookieJar。")
@@ -129,7 +142,7 @@ fun SettingsScreen(
             item {
                 SettingsCard(title = "关于") {
                     Bullet("Mozunitor Android ${BuildConfig.VERSION_NAME}")
-                    Bullet("本版本包含登录、面板管理与总览；服务入口、操作与文件同步尚未实现。")
+                    Bullet("本版本包含登录、面板管理、总览、服务入口、操作与设备同步。")
                 }
             }
         }
