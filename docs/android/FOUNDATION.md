@@ -1,6 +1,6 @@
 # Android 客户端基础壳
 
-`android/` 是 Mozunitor 的 Kotlin 原生客户端，当前版本只提供可运行的地基：面板配置、登录会话、CSRF、TOFU 证书固定与设置持久化。总览、服务入口、操作与文件同步不在本版本范围内。
+`android/` 是 Mozunitor 的 Kotlin 原生客户端，当前版本提供可运行的地基：面板配置、登录会话、CSRF、TOFU 证书固定、设置持久化，以及登录后的节点总览。总览读取 `GET /api/state` 展示节点摘要与分组服务卡片，只读；服务入口、操作与文件同步不在本版本范围内。
 
 ## 模块
 
@@ -8,7 +8,7 @@
 
 ```
 core/
-  model/      PanelUrl、PanelConfig、SessionState、ApiError
+  model/      PanelUrl、PanelConfig、SessionState、ApiError、PanelState
   network/    PanelHttpClient、MemoryCookieJar、CsrfInterceptor、ApiErrorMapper
   auth/       Protocol（登录请求/响应）、CredentialStore
   security/   TlsFingerprint、PinnedTrustManager、FingerprintProbeTrustManager、SecureClientFactory
@@ -16,7 +16,8 @@ core/
   ui/theme/   Compose 主题
 feature/
   login/      登录页与 LoginViewModel
-  panels/     面板列表、添加面板与指纹探测
+  panels/     面板列表、添加面板与指纹探测、已登录卡片入口
+  overview/   节点总览、状态模型与手动刷新
   settings/   指纹录入、清除内存会话
   navigation/ NavHost 与路由
 ```
@@ -113,6 +114,6 @@ cd android
 
 工程路径含非 ASCII 字符时，AGP 需要 `android.overridePathCheck=true`（已写入 `gradle.properties`）；此外 Gradle 8.13 的测试 worker 在这类路径下会以 `ClassNotFoundException` 加载失败，可先用 `subst X: <工程根>` 映射一个纯 ASCII 盘符，再从 `X:\android` 执行同一命令。
 
-产物在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖面板地址解析、CSRF 头注入、Cookie 隔离、指纹规范化与固定、错误映射，以及基于 MockWebServer 与自签证书的登录、注销、指纹不匹配阻断。
+产物在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖面板地址解析、CSRF 头注入、Cookie 隔离、指纹规范化与固定、错误映射、`PanelState` 状态解析、读请求错误分流与总览刷新，以及基于 MockWebServer 与自签证书的登录、注销、指纹不匹配阻断。
 
 模拟器与真机验收（冷启动、登录往返、双面板不串会话）不在自动化范围内。

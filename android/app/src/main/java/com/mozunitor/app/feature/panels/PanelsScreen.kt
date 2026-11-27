@@ -52,6 +52,7 @@ fun PanelsScreen(
     container: AppContainer,
     onOpenSettings: () -> Unit,
     onLogin: (panelId: String) -> Unit,
+    onOpenOverview: (panelId: String) -> Unit,
 ) {
     val viewModel: PanelsViewModel = viewModel(
         factory = PanelsViewModel.factory(
@@ -99,6 +100,7 @@ fun PanelsScreen(
                         panel = panel,
                         container = container,
                         onLogin = { onLogin(panel.id) },
+                        onOpenOverview = { onOpenOverview(panel.id) },
                         onLogout = { viewModel.logout(panel) },
                         onDelete = { viewModel.delete(panel) },
                     )
@@ -144,6 +146,7 @@ private fun PanelCard(
     panel: PanelConfig,
     container: AppContainer,
     onLogin: () -> Unit,
+    onOpenOverview: () -> Unit,
     onLogout: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -218,10 +221,18 @@ private fun PanelCard(
                 IconButton(onClick = onDelete) {
                     Icon(Icons.Default.Delete, contentDescription = "删除面板")
                 }
-                if (session is SessionState.LoggedIn) {
-                    TextButton(onClick = onLogout) { Text("登出") }
-                } else {
-                    TextButton(onClick = onLogin, enabled = panel.hasPin) { Text("登录") }
+                panelActions(session, panel.hasPin).forEach { action ->
+                    when (action) {
+                        PanelAction.OPEN_OVERVIEW -> {
+                            TextButton(onClick = onOpenOverview) { Text("打开总览") }
+                        }
+                        PanelAction.LOGOUT -> {
+                            TextButton(onClick = onLogout) { Text("登出") }
+                        }
+                        PanelAction.LOGIN -> {
+                            TextButton(onClick = onLogin, enabled = panel.hasPin) { Text("登录") }
+                        }
+                    }
                 }
             }
         }
@@ -312,4 +323,13 @@ private fun AddPanelDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
+}
+
+internal enum class PanelAction { OPEN_OVERVIEW, LOGOUT, LOGIN }
+
+/** 已登录卡片同时给出「打开总览」与「登出」；未登录且已固定指纹时才给出登录。 */
+internal fun panelActions(session: SessionState, hasPin: Boolean): List<PanelAction> = when {
+    session is SessionState.LoggedIn -> listOf(PanelAction.OPEN_OVERVIEW, PanelAction.LOGOUT)
+    hasPin -> listOf(PanelAction.LOGIN)
+    else -> emptyList()
 }

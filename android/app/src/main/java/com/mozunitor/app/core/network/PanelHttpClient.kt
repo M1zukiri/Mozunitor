@@ -163,6 +163,32 @@ class PanelHttpClient(
     }
 
     /**
+     * 读取 JSON 响应体。404 等非 2xx 状态走 [ApiErrorMapper]；401 清空本地会话，
+     * 调用方据此回到登录页。
+     */
+    suspend fun getJson(path: String): Result<String> = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(panelUrl.apiUrl(path))
+            .header("Accept", "application/json")
+            .build()
+        runCatching { client.newCall(request).execute().use { it.toOutcome() } }.fold(
+            onSuccess = { outcome ->
+                if (outcome.isSuccessful) {
+                    Result.success(outcome.body.orEmpty())
+                } else {
+                    val error = outcome.error()
+                    if (error == ApiError.Unauthorized) clearSession()
+                    Result.failure(HttpFailure(error))
+                }
+            },
+            onFailure = { Result.failure(HttpFailure(mapFailure(it))) },
+        )
+    }
+
+    /** [getJson] 的非 2xx/传输失败都以本异常承载，[error] 已归类。 */
+    class HttpFailure(val error: ApiError) : Exception(error.describe())
+
+    /**
      * 指纹不匹配时 JSSE 可能把 [java.security.cert.CertificateException] 包成
      * SSLHandshakeException 甚至丢失 cause，所以以 TrustManager 的实际判定为准。
      */
