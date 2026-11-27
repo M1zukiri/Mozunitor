@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -38,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mozunitor.app.AppContainer
+import com.mozunitor.app.R
 import com.mozunitor.app.core.device.ChannelPhase
 import com.mozunitor.app.core.device.ChannelStatus
 import com.mozunitor.app.core.device.DeviceCredentials
@@ -51,6 +53,7 @@ import java.util.Locale
 fun PairScreen(
     container: AppContainer,
     onClose: () -> Unit,
+    onOpenSync: (() -> Unit)? = null,
 ) {
     val viewModel: PairViewModel = viewModel(
         factory = PairViewModel.factory(container),
@@ -99,6 +102,7 @@ fun PairScreen(
                         onDeviceName = viewModel::setDeviceName,
                         onCode = viewModel::setCode,
                         onPair = viewModel::pair,
+                        onOpenSync = onOpenSync,
                     )
                 }
                 item { ChannelCard(channel) }
@@ -216,6 +220,7 @@ private fun PairCard(
     onDeviceName: (String) -> Unit,
     onCode: (String) -> Unit,
     onPair: () -> Unit,
+    onOpenSync: (() -> Unit)?,
 ) {
     val selected = panels.firstOrNull { it.id == ui.selectedPanelId }
     Card(
@@ -313,6 +318,11 @@ private fun PairCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
+                if (onOpenSync != null) {
+                    TextButton(onClick = onOpenSync) {
+                        Text(stringResource(R.string.sync_pair_open))
+                    }
+                }
             }
             ui.error?.let {
                 Text(
