@@ -40,12 +40,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mozunitor.app.AppContainer
+import com.mozunitor.app.R
 import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.model.PanelState
 import com.mozunitor.app.core.model.ServiceHealth
@@ -78,6 +80,7 @@ fun OverviewScreen(
     panelId: String,
     onBack: () -> Unit,
     onSessionExpired: () -> Unit,
+    onOpenLinks: (String) -> Unit,
 ) {
     val panels by container.panels.panels.collectAsStateWithLifecycle(initialValue = null)
     val panel = when (val lookup = lookupPanel(panels, panelId)) {
@@ -116,6 +119,9 @@ fun OverviewScreen(
                     }
                 },
                 actions = {
+                    TextButton(onClick = { onOpenLinks(panelId) }) {
+                        Text(stringResource(R.string.links_entry))
+                    }
                     if (ui.refreshing) {
                         CircularProgressIndicator(
                             modifier = Modifier

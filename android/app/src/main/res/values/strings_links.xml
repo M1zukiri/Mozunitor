@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="links_entry">服务入口</string>
+    <string name="links_title">服务入口</string>
+    <string name="links_allow_external">允许外部打开</string>
+    <string name="links_allow_external_summary">HTTP 或非面板主机的链接交给系统浏览器打开，地址会进入浏览器历史与网络。默认关闭。</string>
+    <string name="links_badge_webview">应用内</string>
+    <string name="links_badge_browser">浏览器</string>
+    <string name="links_badge_blocked">已拦截</string>
+    <string name="links_open">打开</string>
+    <string name="links_refresh">刷新</string>
+    <string name="links_back">返回</string>
+    <string name="links_close">关闭</string>
+    <string name="links_retry">重试</string>
+    <string name="links_empty">面板没有声明可打开的服务</string>
+    <string name="links_empty_hint">服务需要在 ops 里声明 kind=link，或在 access 里给出 url。</string>
+    <string name="links_loading">正在读取服务入口…</string>
+    <string name="links_panel_loading">正在读取面板…</string>
+    <string name="links_panel_missing">面板不存在或已被删除</string>
+    <string name="links_load_error">无法读取面板状态</string>
+    <string name="links_no_browser">没有可用的浏览器</string>
+    <string name="links_webview_error">页面加载失败</string>
+    <string name="links_auth_missing">该页面需要认证口令；请回登录页勾选「记住口令」后重试。</string>
+</resources>
