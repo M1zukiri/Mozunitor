@@ -498,21 +498,22 @@ class Client:
             return -1, {}, repr(exc).encode()
 
 
-def _raw_oversize(total: int, token: str) -> int:
-    """只发头、不发体：服务端应在读 body 之前就 413。"""
-    head = (
-        "POST /api/device/channel HTTP/1.1\r\n"
-        f"Host: 127.0.0.1:{NET_PORT}\r\n"
-        "Content-Type: application/json\r\n"
-        f"Authorization: Bearer {token}\r\n"
-        f"Content-Length: {total}\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-    )
+def _raw_status(path: str, total: int, *, token: str = "", port: int = NET_PORT,
+                tls: bool = True) -> int:
+    """只发头、不发体：服务端应在读 body 之前就给出 413。"""
+    lines = [
+        f"POST {path} HTTP/1.1",
+        f"Host: 127.0.0.1:{port}",
+        "Content-Type: application/json",
+    ]
+    if token:
+        lines.append(f"Authorization: Bearer {token}")
+    lines += [f"Content-Length: {total}", "Connection: close", "", ""]
     ctx = ssl._create_unverified_context()
-    with socket.create_connection(("127.0.0.1", NET_PORT), timeout=15) as raw:
-        with ctx.wrap_socket(raw, server_hostname="127.0.0.1") as sock:
-            sock.sendall(head.encode("ascii"))
+    with socket.create_connection(("127.0.0.1", port), timeout=15) as raw:
+        sock = ctx.wrap_socket(raw, server_hostname="127.0.0.1") if tls else raw
+        with sock:
+            sock.sendall("\r\n".join(lines).encode("ascii"))
             data = b""
             while b"\r\n" not in data:
                 chunk = sock.recv(4096)
@@ -595,20 +596,26 @@ def test_real_server(tmp: Path) -> None:
         audit_log = ROOT / "logs" / "security.jsonl"
         audit_off = audit_log.stat().st_size if audit_log.is_file() else 0
 
-        code, _, _ = anon.req("POST", "/api/state",
-                              body={"pad": "x" * (70 * 1024)})
-        check("体积：普通端点 70 KiB → 413", code == 413, str(code))
+        # 413 在读 body 之前就发出，客户端若还往已关闭的 socket 写体会被 RST；
+        # 这里与超大请求同样只发头，避免本机回环下的发送竞态。
+        status = _raw_status("/api/state", 70 * 1024, port=HTTP_PORT, tls=False)
+        check("体积：普通端点 70 KiB → 413", status == 413, str(status))
         code, _, _ = dev.req("POST", "/api/device/channel",
                              body={"channel": "real-1", "wait": 0,
                                    "device_id": device_id,
                                    "pad": "y" * (1536 * 1024)}, headers=auth)
         check("体积：通道 1.5 MiB 通过（非 413）", code == 200, str(code))
-        code, _, _ = dev.req("POST", "/api/device/channel",
-                             body={"channel": "real-1", "wait": 0,
-                                   "pad": "z" * (2 * 1024 * 1024 - 300)},
-                             headers=auth)
-        check("体积：2 MiB 边界通过", code == 200, str(code))
-        status = _raw_oversize(3 * 1024 * 1024, token)
+        exact = 2 * 1024 * 1024
+        probe = {"channel": "real-1", "wait": 0, "pad": ""}
+        pad = exact - len(json.dumps(probe).encode())
+        body = {"channel": "real-1", "wait": 0, "pad": "z" * pad}
+        check("体积：构造的请求体恰好 2 MiB", len(json.dumps(body).encode()) == exact,
+              str(len(json.dumps(body).encode())))
+        code, _, _ = dev.req("POST", "/api/device/channel", body=body, headers=auth)
+        check("体积：通道恰好 2 MiB 通过", code == 200, str(code))
+        status = _raw_status("/api/device/channel", exact + 1, token=token)
+        check("体积：通道 2 MiB + 1 字节 → 413", status == 413, str(status))
+        status = _raw_status("/api/device/channel", 3 * 1024 * 1024, token=token)
         check("体积：通道 3 MiB → 413", status == 413, str(status))
 
         code, _, _ = dev.req("POST", "/api/device/channel",
@@ -631,9 +638,19 @@ def test_real_server(tmp: Path) -> None:
         code, _, _ = stranger.req("POST", "/api/device/channel",
                                   body={"wait": 0})
         check("鉴权：无令牌 401", code == 401, str(code))
+        forged = Client(f"https://127.0.0.1:{NET_PORT}",
+                        ssl._create_unverified_context())
+        code, _, _ = forged.req("POST", "/api/device/channel", body={"wait": 0},
+                                headers={"Authorization": "Bearer mozd_" + "0" * 48})
+        check("鉴权：格式合法但未登记的 mozd_ 令牌 401/403",
+              code in (401, 403), str(code))
         code, _, _ = anon.req("POST", "/api/device/channel", body={"wait": 0},
                               headers=auth)
         check("监听面：local 口拒绝通道请求 403", code == 403, str(code))
+
+        code, _, _ = dev.req("POST", "/api/device/channel",
+                             body={"close": True, "channel": "real-1"}, headers=auth)
+        check("通道：close 请求 200", code == 200, str(code))
 
         text = ""
         if audit_log.is_file():
@@ -642,6 +659,15 @@ def test_real_server(tmp: Path) -> None:
                 text = fh.read()
         check("审计：记录通道连接", "device_channel_open" in text)
         check("审计：记录结果拒绝", "device_channel_result_reject" in text)
+        close_lines = [ln for ln in text.splitlines() if "device_channel_close" in ln]
+        check("审计：记录通道断开",
+              any('"reason": "device"' in ln for ln in close_lines),
+              close_lines[-1] if close_lines else "未找到 device_channel_close")
+        leaks = [label for label, secret in
+                 (("设备令牌", token), ("本地令牌", tok), ("口令", PASSWORD))
+                 if secret and secret in text]
+        check("审计：尾段不含令牌与口令明文",
+              not leaks and "mozd_" not in text, str(leaks))
 
         dev.req("POST", "/api/device/channel",
                 body={"channel": "real-1", "wait": 0}, headers=auth)   # 预热
@@ -818,9 +844,25 @@ def test_live(tmp: Path) -> None:
     def row() -> dict:
         return next((r for r in engine.status() if r["id"] == tid), {})
 
-    def run(timeout: float = 90.0) -> bool:
+    def run(timeout: float = 120.0) -> bool:
+        """触发一轮并等它结束。
+
+        ``SyncEngine.run_now`` 在上一轮线程还没退出 ``_running`` 时会静默忽略，
+        而 ``last_run`` 先于线程退出写入，所以这里靠进度里的 ``running``
+        确认新一轮真的开跑，没开跑就再触发一次。
+        """
         before = float(row().get("last_run") or 0)
-        engine.run_now(tid)
+        deadline = time.monotonic() + timeout
+        started = False
+        while time.monotonic() < deadline:
+            engine.run_now(tid)
+            if wait_until(lambda: (row().get("progress") or {}).get("running")
+                          or float(row().get("last_run") or 0) > before, 3.0):
+                started = True
+                break
+            time.sleep(0.05)
+        if not started:
+            return False
         return wait_until(lambda: (float(row().get("last_run") or 0) > before
                                    and not (row().get("progress") or {}).get(
                                        "running")), timeout)
@@ -879,7 +921,7 @@ def test_live(tmp: Path) -> None:
               and (remote / "冲突.txt").read_text(encoding="utf-8") == "远端版本")
 
         device.stop()
-        engine.run_now(tid)
+        run()
         check("live：杀假手机后任务 waiting",
               wait_until(lambda: row().get("state") == "waiting", 40),
               str(row().get("state")))
@@ -892,11 +934,15 @@ def test_live(tmp: Path) -> None:
                              channel="phone-2")
         device2.start()
         try:
-            engine.run_now(tid)
+            check("live：假手机以新通道重连",
+                  wait_until(lambda: hub.stats(LIVE_DEVICE).get("channel")
+                             == "phone-2", 15),
+                  str(hub.stats(LIVE_DEVICE).get("channel")))
             check("live：重连后补齐远端新增",
-                  wait_until(lambda: (local / "重启后.txt").is_file()
-                             and (local / "重启后.txt").read_text(encoding="utf-8")
-                             == "重连补齐", 60))
+                  run() and wait_until(
+                      lambda: (local / "重启后.txt").is_file()
+                      and (local / "重启后.txt").read_text(encoding="utf-8")
+                      == "重连补齐", 60))
             check("live：补齐后回到 idle",
                   wait_until(lambda: row().get("state") == "idle", 30),
                   str(row().get("state")))
