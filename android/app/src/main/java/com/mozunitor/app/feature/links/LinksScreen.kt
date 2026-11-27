@@ -91,13 +91,14 @@ fun LinksScreen(
             json = container.json,
             client = container.sessions.clientFor(panel),
             settings = settings,
+            credentials = container.credentials,
         )
     }
     val viewModel: LinksViewModel = viewModel(key = panel.id, factory = factory)
     val ui by viewModel.ui.collectAsStateWithLifecycle()
+    val password by viewModel.password.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-    val password = remember(panel.id) { container.credentials.loadPassword(panel.id) }
 
     var openUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var openTitle by rememberSaveable { mutableStateOf("") }

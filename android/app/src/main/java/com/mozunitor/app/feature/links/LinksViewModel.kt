@@ -4,16 +4,19 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.mozunitor.app.core.auth.CredentialStore
 import com.mozunitor.app.core.model.ApiError
 import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.model.PanelUrl
 import com.mozunitor.app.core.model.describe
 import com.mozunitor.app.core.network.PanelHttpClient
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 data class LinksUiState(
@@ -33,6 +36,7 @@ class LinksViewModel(
     private val json: Json,
     private val fetchState: suspend () -> Result<String>,
     private val settings: LinksSettingsStore,
+    private val passwordLoader: () -> String?,
 ) : ViewModel() {
 
     private val panelUrl: PanelUrl? = panel.url().getOrNull()
@@ -40,7 +44,15 @@ class LinksViewModel(
     private val _ui = MutableStateFlow(LinksUiState(allowExternal = settings.allowExternal(panel.id)))
     val ui: StateFlow<LinksUiState> = _ui.asStateFlow()
 
+    private val _password = MutableStateFlow<String?>(null)
+    val password: StateFlow<String?> = _password.asStateFlow()
+
     init {
+        viewModelScope.launch {
+            _password.value = withContext(Dispatchers.IO) {
+                runCatching { passwordLoader() }.getOrNull()
+            }
+        }
         load()
     }
 
@@ -118,9 +130,16 @@ class LinksViewModel(
             json: Json,
             client: PanelHttpClient,
             settings: LinksSettingsStore,
+            credentials: CredentialStore,
         ) = viewModelFactory {
             initializer {
-                LinksViewModel(panel, json, { client.getJson("/api/state") }, settings)
+                LinksViewModel(
+                    panel = panel,
+                    json = json,
+                    fetchState = { client.getJson("/api/state") },
+                    settings = settings,
+                    passwordLoader = { credentials.loadPassword(panel.id) },
+                )
             }
         }
     }

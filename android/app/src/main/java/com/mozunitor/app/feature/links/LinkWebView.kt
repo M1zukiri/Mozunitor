@@ -8,11 +8,13 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.HttpAuthHandler
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -53,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mozunitor.app.R
 import com.mozunitor.app.core.model.PanelConfig
+import com.mozunitor.app.core.model.PanelUrl
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 
@@ -87,10 +90,10 @@ fun LinkWebViewPage(
     var errorText by remember { mutableStateOf<String?>(null) }
     val holder = remember { WebViewHolder() }
     val timing = remember { Timing() }
-    val panelHost = remember(panel.baseUrl) { panel.url().getOrNull()?.host.orEmpty() }
+    val panelUrl = remember(panel.baseUrl) { panel.url().getOrNull() }
     val authMissingText = stringResource(R.string.links_auth_missing)
 
-    val client = remember(panel.id, panel.certSha256, panel.username, password, panelHost) {
+    val client = remember(panel.id, panel.baseUrl, panel.certSha256, panel.username, password) {
         object : WebViewClient() {
             override fun onPageStarted(
                 view: WebView?,
@@ -137,10 +140,22 @@ fun LinkWebViewPage(
                 handler: SslErrorHandler?,
                 sslError: SslError?,
             ) {
-                if (handler == null || sslError == null) return
-                when (val verdict = SslPin.verify(panel.certSha256, sslError.certificate?.toX509())) {
+                if (handler == null) return
+                val target = panelUrl
+                val verdict = if (target == null) {
+                    SslPin.Verdict.Cancel("面板地址无效，无法校验证书")
+                } else {
+                    SslPin.decide(
+                        hasSslError = sslError != null,
+                        requestUrl = sslError?.url,
+                        panel = target,
+                        pin = panel.certSha256,
+                        certificate = sslError?.certificate?.toX509(),
+                    )
+                }
+                when (verdict) {
                     SslPin.Verdict.Proceed -> {
-                        Log.i(TAG, "ssl-ok host=${hostOf(sslError.url)}")
+                        Log.i(TAG, "ssl-ok host=${hostOf(sslError?.url)}")
                         handler.proceed()
                     }
 
@@ -160,15 +175,28 @@ fun LinkWebViewPage(
                 realm: String?,
             ) {
                 if (handler == null) return
-                val targetHost = hostOnly(host)
-                if (targetHost.equals(panelHost, ignoreCase = true) && !password.isNullOrEmpty()) {
-                    Log.i(TAG, "basic-auth host=$targetHost")
-                    handler.proceed(panel.username, password)
-                } else {
-                    handler.cancel()
-                    loading = false
-                    errorText = authMissingText
-                    Log.w(TAG, "basic-auth-cancel host=$targetHost")
+                val target = panelUrl
+                val challengeHost = host.orEmpty()
+                val targetHost = hostOf(challengeHost)
+                when {
+                    target == null || !PanelOrigin.authAllowed(host, view?.url, target) -> {
+                        handler.cancel()
+                        loading = false
+                        errorText = "该地址不是面板本机，已取消认证"
+                        Log.w(TAG, "basic-auth-cancel host=$targetHost reason=origin-mismatch")
+                    }
+
+                    password.isNullOrEmpty() -> {
+                        handler.cancel()
+                        loading = false
+                        errorText = authMissingText
+                        Log.w(TAG, "basic-auth-cancel host=$targetHost reason=missing-password")
+                    }
+
+                    else -> {
+                        Log.i(TAG, "basic-auth host=$targetHost")
+                        handler.proceed(panel.username, password)
+                    }
                 }
             }
 
@@ -178,10 +206,11 @@ fun LinkWebViewPage(
             ): Boolean {
                 if (request == null || !request.isForMainFrame) return false
                 val target = request.url
-                if (target.scheme == "https" && target.host.equals(panelHost, ignoreCase = true)) {
+                val origin = panelUrl
+                if (origin != null && PanelOrigin.urlMatches(target.toString(), origin)) {
                     return false
                 }
-                errorText = "已阻止跳转到 ${target.host}：应用内只加载面板同主机的 HTTPS 页面"
+                errorText = "已阻止跳转到 ${target.host}：应用内只加载面板本身的 HTTPS 页面"
                 Log.w(TAG, "blocked-navigation scheme=${target.scheme} host=${target.host}")
                 return true
             }
@@ -229,6 +258,7 @@ fun LinkWebViewPage(
                         loadUrl(url)
                     }
                 },
+                update = { view -> view.webViewClient = client },
                 modifier = Modifier.fillMaxSize(),
             )
             if (loading && errorText == null) {
@@ -266,6 +296,10 @@ fun LinkWebViewPage(
                 destroy()
             }
             holder.view = null
+            val cookies = CookieManager.getInstance()
+            cookies.removeAllCookies(null)
+            cookies.flush()
+            WebStorage.getInstance().deleteAllData()
         }
     }
 }
@@ -304,12 +338,6 @@ private fun WebViewError(message: String, onRetry: () -> Unit, onClose: () -> Un
             }
         }
     }
-}
-
-private fun hostOnly(raw: String?): String {
-    if (raw.isNullOrBlank()) return ""
-    val value = if (raw.contains("://")) raw else "http://$raw"
-    return runCatching { Uri.parse(value).host }.getOrNull().orEmpty()
 }
 
 private fun hostOf(raw: String?): String =

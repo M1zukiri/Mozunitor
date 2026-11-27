@@ -1,5 +1,6 @@
 package com.mozunitor.app.feature.links
 
+import com.mozunitor.app.core.model.PanelUrl
 import com.mozunitor.app.core.security.TlsFingerprint
 import java.security.cert.CertificateExpiredException
 import java.security.cert.CertificateNotYetValidException
@@ -30,5 +31,23 @@ object SslPin {
         } catch (_: CertificateNotYetValidException) {
             Verdict.Cancel("证书尚未生效")
         }
+    }
+
+    /**
+     * WebView 的 SSL 错误回调入口：没有 SSL 错误时直接放行；有错误时先确认出错
+     * 的地址就是面板来源（scheme/host/端口全等），再按固定指纹校验。
+     */
+    fun decide(
+        hasSslError: Boolean,
+        requestUrl: String?,
+        panel: PanelUrl,
+        pin: String,
+        certificate: X509Certificate?,
+    ): Verdict {
+        if (!hasSslError) return Verdict.Proceed
+        if (requestUrl == null || !PanelOrigin.urlMatches(requestUrl, panel)) {
+            return Verdict.Cancel("证书不是来自面板主机")
+        }
+        return verify(pin, certificate)
     }
 }
