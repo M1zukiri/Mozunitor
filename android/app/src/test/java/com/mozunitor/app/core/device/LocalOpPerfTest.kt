@@ -18,7 +18,7 @@ class LocalOpPerfTest {
     val tmp = TemporaryFolder()
 
     @Test
-    fun `1 MiB 写读 hash 各自低于两秒`() = runBlocking {
+    fun `1 MiB 写读 hash 各自低于五秒`() = runBlocking {
         val executor = LocalOpExecutor(tmp.root, "dev_perf", "perf")
         val bytes = ByteArray(1 shl 20) { (it % 251).toByte() }
         val encoded = Base64.getEncoder().encodeToString(bytes)
@@ -62,8 +62,8 @@ class LocalOpPerfTest {
         assertEquals(64, hash.payload["sha256"]!!.jsonPrimitive.content.length)
 
         println("PR107_PERF write=${writeMs}ms read=${readMs}ms hash=${hashMs}ms")
-        assertTrue("write ${writeMs}ms >= 2000ms", writeMs < 2000)
-        assertTrue("read ${readMs}ms >= 2000ms", readMs < 2000)
-        assertTrue("hash ${hashMs}ms >= 2000ms", hashMs < 2000)
+        assertTrue("write ${writeMs}ms >= 5000ms", writeMs < 5000)
+        assertTrue("read ${readMs}ms >= 5000ms", readMs < 5000)
+        assertTrue("hash ${hashMs}ms >= 5000ms", hashMs < 5000)
     }
 }

@@ -6,6 +6,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import com.mozunitor.app.core.security.PinnedTrustManager
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,6 +37,7 @@ class DeviceChannelClient(
     private val credentials: DeviceCredentials,
     private val executor: LocalOpExecutor,
     private val http: OkHttpClient,
+    private val trustManager: PinnedTrustManager? = null,
     initialChannelId: String = ChannelProtocol.newChannelId(),
 ) {
 
@@ -71,6 +73,12 @@ class DeviceChannelClient(
                         ),
                     )
                 } catch (e: IOException) {
+                    if (trustManager?.mismatchDetected == true) {
+                        lastError = "服务器证书指纹不匹配，通道已阻断"
+                        phase = ChannelPhase.FAILED
+                        emit(onStatus, ChannelPhase.FAILED)
+                        return
+                    }
                     lastError = e.message ?: "网络错误"
                     channel = ChannelProtocol.newChannelId()
                     emit(onStatus, ChannelPhase.RETRYING)

@@ -5,27 +5,24 @@
 ## 配对前提
 
 - 面板已固定 TLS 指纹（`PanelConfig.certSha256`）。配对复用固定连接，不再做一次 TOFU；没有指纹的面板直接拒绝配对。
-- 发起配对需要 admin scope；只读账号在登录步骤被拒绝。
-- 面板地址走 `PanelUrl` 的根路径规则。`pair/start` 与 `devices/revoke` 要求 admin 会话、CSRF 与 `Content-Type: application/json`；`pair/complete` 在服务端声明为 `listener=network`，从本地管理面调用会返回 403，手机必须走网络入口。完成配对靠一次性配对码，不需要会话。
+- 手机不登录管理面、不保存管理员口令。配对码由管理员在桌面侧生成（见「已知缺口」），有效期 5 分钟、一次性使用。
+- 面板地址走 `PanelUrl` 的根路径规则。`pair/start` 要求 admin 会话与 CSRF，只由桌面调用；`pair/complete` 在服务端声明为 `listener=network`、不需要会话，手机从网络入口调用，body 只带 `code`、`name`、`fingerprint`。
 
-## 三步配对
+## 配对流程
 
 | 步骤 | 请求 | 使用的响应字段 |
 | --- | --- | --- |
-| 登录 | `POST /api/session/login`，`{"username","password"}` | `csrf`、`scope` |
-| 发起 | `POST /api/pair/start`，`{}` | `code`、`pair.fingerprint` |
 | 完成 | `POST /api/pair/complete`，`{"code","name","fingerprint"}` | `device.id`、`device.name`、`token` |
 
-`PairingClient` 持有独立的 `MemoryCookieJar` 与 CSRF 引用，不复用登录页的会话；配对结束后这份会话即丢弃。
+`PairingClient` 用固定指纹新建一条无 Cookie 的短连接，完成配对后即丢弃。
 
-- 登录后要求 `ok`、`csrf` 非空、`scope == "admin"`。口令错误返回 401，界面显示「登录失败：…」。
-- `pair/start` 返回的 `pair.fingerprint` 先规范化，再与本地固定指纹比对。缺失或不一致都按 `PinMismatch` 中止，配对码不落地；界面显示「发起配对失败：服务器证书指纹不匹配，连接已阻断」。
+- 配对码先去掉首尾空白；空码不发请求，直接提示「配对失败：请输入配对码」。
 - 配对码由服务端一次性签发，过期或重复使用返回 403（「配对码不正确或已过期」）；请求过频返回 429。两者都带步骤前缀显示。
-- `pair/complete` 的 `fingerprint` 填本地固定值，服务端据此记录设备。响应必须 `ok`、`token` 以 `mozd_` 开头、`device.id` 以 `dev_` 开头，否则按服务端错误处理。
+- 服务端返回的证书必须与本地固定指纹一致；握手阶段发现不一致时按 `PinMismatch` 中止，界面显示「配对失败：服务器证书指纹不匹配，连接已阻断」，不会重试。
+- `fingerprint` 填本地固定值，服务端据此记录设备。响应必须 `ok`、`token` 以 `mozd_` 开头、`device.id` 以 `dev_` 开头，否则按服务端错误处理。
 - 设备名去空白，空值回落到「Android 设备」。
-- 成功后先把 `DeviceCredentials` 写入令牌存储，再启动通道；界面提示「配对成功，设备令牌已加密保存」。
+- 成功后先把 `DeviceCredentials` 写入令牌存储，再启动通道；界面提示「配对成功，设备令牌已加密保存」（Keystore 不可用时提示只能保存在内存中）。
 
-口令来源：输入框优先；留空时读取面板已保存的口令（与登录页共用 `CredentialStore`）。勾选「记住口令」且本次输入了口令时才写回，避免把读取到的旧口令重复保存。口令不进入 `DeviceCredentials`，也不写日志。
 
 ## 设备令牌
 
@@ -37,12 +34,14 @@
 
 ## 通道客户端
 
-`DeviceBridge` 持有一条长轮询任务：
+`DeviceBridge` 由 `AppContainer` 持有，进程内只有一个实例：
 
 - 用固定指纹重建 `OkHttpClient`（无 Cookie），读超时 40 秒，覆盖服务端 25 秒 hold。
 - 每条连接生成一个 `ch-` 加 16 位十六进制的通道 id；重连换新 id。
 - 共享根是应用私有目录 `filesDir/bridge`，启动时创建；创建失败直接置为 FAILED，不启动任务。
-- `start` 先停旧任务；旧任务晚到的状态通过 `channelClient === client` 判断后丢弃。`stop` 只取消协程，客户端在 `finally` 里用 `NonCancellable` 发一次 `{"close": true}`。
+- `start` 先停旧任务（同一设备且任务仍在时为空操作）；旧任务晚到的状态通过 `channelClient === client` 判断后丢弃。
+- `stop` 取消协程作用域并清空活动设备，重复调用幂等；客户端在 `finally` 里用 `NonCancellable` 发一次 `{"close": true}`。
+- 进程启动时 `restore()` 从令牌存储取最近一台设备并自动开通道；配对页进入时若没有活动通道也会启动一次，避免重启后共享要人工点一次。
 
 请求形态与 `docs/android/CHANNEL.md` 一致：
 
@@ -69,6 +68,7 @@
 | 409 `E_NOOP` | 500 毫秒后继续领取 |
 | 200 但响应形状非法 | 500 毫秒后重试 |
 | 其它 4xx/5xx | 按指数退避重试 |
+| TLS 指纹不匹配 | 停止循环，阶段置为「已阻断」，不重试 |
 | 401/403 | 停止循环，阶段置为「令牌失效」 |
 | 回报网络异常 | 最多重试 2 次（200/400 毫秒），仍失败则丢弃该 op 的剩余分片 |
 | 回报 400/409/413 | 丢弃剩余分片，不重发同一片 |
@@ -145,3 +145,4 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 ## 已知缺口
 
 - 桌面界面还没有「生成并展示配对码」的入口，目前要由管理员手工调用 `POST /api/pair/start`。手机端的配对码输入已经就绪，桌面入口由后续单元补。
+- 共享根目前固定为应用私有目录，手机上的照片、下载等真实文件进不来。SAF 的 `OpenDocumentTree` 选择器与持久化 URI 权限尚未接入，需要先把执行器从 `File` 抽象成存储根接口；`app/build.gradle.kts` 也还没有 `documentfile` 依赖（构建文件不在本单元写集内）。

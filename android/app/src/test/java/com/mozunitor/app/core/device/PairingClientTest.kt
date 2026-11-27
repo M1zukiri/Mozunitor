@@ -13,6 +13,7 @@ import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -56,43 +57,19 @@ class PairingClientTest {
             .addHeader("Content-Type", "application/json")
             .setBody(body)
 
-    private fun loginBody(scope: String = "admin"): String = buildJsonObject {
-        put("ok", true)
-        put("scope", scope)
-        put("csrf", "csrf-1")
-    }.toString()
-
-    private fun startBody(fingerprint: String = TlsFingerprint.pretty(pin())): String = buildJsonObject {
-        put("ok", true)
-        put("code", "ABCD2345")
-        put("expires_in", 300)
-        put(
-            "pair",
-            buildJsonObject {
-                put("url", "https://localhost/")
-                put("fingerprint", fingerprint)
-                put("code", "ABCD2345")
-                put(
-                    "node",
-                    buildJsonObject {
-                        put("id", "n1")
-                        put("name", "M1")
-                    },
-                )
-            },
-        )
-    }.toString()
-
     private fun fakeToken(): String =
         listOf("mozd", "0123456789abcdef".repeat(3)).joinToString("_")
 
-    private fun completeBody(token: String = fakeToken()): String = buildJsonObject {
+    private fun completeBody(
+        token: String = fakeToken(),
+        deviceId: String = "dev_0123456789ab",
+    ): String = buildJsonObject {
         put("ok", true)
         put("token", token)
         put(
             "device",
             buildJsonObject {
-                put("id", "dev_0123456789ab")
+                put("id", deviceId)
                 put("name", "测试机")
                 put("fingerprint", pin())
                 put("scope", "write")
@@ -100,15 +77,13 @@ class PairingClientTest {
         )
     }.toString()
 
-    private fun client(): PairingClient = PairingClient(panel, json, "pw-good")
+    private fun client(): PairingClient = PairingClient(panel, json)
 
     @Test
-    fun `配对三步成功后返回设备凭据`() = runBlocking {
-        server.enqueue(jsonResponse(loginBody()))
-        server.enqueue(jsonResponse(startBody()))
+    fun `配对码换令牌成功并发出 complete 请求`() = runBlocking {
         server.enqueue(jsonResponse(completeBody()))
 
-        val result = client().pair("测试机")
+        val result = client().pair(" abcd2345 ", "测试机")
 
         assertTrue(result is PairingResult.Success)
         val credentials = (result as PairingResult.Success).credentials
@@ -117,30 +92,22 @@ class PairingClientTest {
         assertEquals("测试机", credentials.deviceName)
         assertEquals(pin(), credentials.certSha256)
         assertEquals("dev_0123456789ab", credentials.deviceId)
-        assertTrue(credentials.token.startsWith("mozd"))
+        assertTrue(credentials.token.startsWith("mozd_"))
         assertTrue(credentials.endpoint.endsWith("/api/device/channel"))
-        assertTrue(!credentials.endpoint.contains("//api/device/channel"))
 
-        val login = server.takeRequest()
-        val start = server.takeRequest()
-        val complete = server.takeRequest()
-        assertEquals("POST", login.method)
-        assertEquals("/api/session/login", login.path)
-        assertTrue(login.body.readUtf8().contains("\"username\":\"admin\""))
-        assertEquals("/api/pair/start", start.path)
-        assertEquals("csrf-1", start.getHeader("X-Mozunitor-CSRF"))
-        assertEquals("{}", start.body.readUtf8())
-        assertEquals("/api/pair/complete", complete.path)
-        val completeBody = complete.body.readUtf8()
-        assertTrue(completeBody.contains("\"code\":\"ABCD2345\""))
-        assertTrue(completeBody.contains("\"name\":\"测试机\""))
-        assertTrue(completeBody.contains(pin()))
+        val request = server.takeRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/api/pair/complete", request.path)
+        assertNull(request.getHeader("X-Mozunitor-CSRF"))
+        val body = request.body.readUtf8()
+        assertTrue(body.contains("\"code\":\"abcd2345\""))
+        assertTrue(body.contains("\"name\":\"测试机\""))
+        assertTrue(body.contains(pin()))
+        assertTrue(!body.contains("password"))
     }
 
     @Test
-    fun `配对码过期返回 Forbidden`() = runBlocking {
-        server.enqueue(jsonResponse(loginBody()))
-        server.enqueue(jsonResponse(startBody()))
+    fun `配对码错误返回 Forbidden`() = runBlocking {
         server.enqueue(
             jsonResponse(
                 buildJsonObject { put("error", "配对码不正确或已过期") }.toString(),
@@ -148,7 +115,7 @@ class PairingClientTest {
             ),
         )
 
-        val result = client().pair("测试机")
+        val result = client().pair("abcd2345", "测试机")
 
         assertTrue(result is PairingResult.Failure)
         val failure = result as PairingResult.Failure
@@ -158,84 +125,75 @@ class PairingClientTest {
     }
 
     @Test
-    fun `口令错误返回 Unauthorized`() = runBlocking {
-        server.enqueue(
-            jsonResponse(buildJsonObject { put("error", "用户名或口令错误") }.toString(), 401),
-        )
-
-        val result = client().pair("测试机")
-
-        assertTrue(result is PairingResult.Failure)
-        val failure = result as PairingResult.Failure
-        assertEquals(PairingStep.LOGIN, failure.step)
-        assertTrue(failure.error is ApiError.Unauthorized)
-    }
-
-    @Test
-    fun `非 admin 会话被拒绝`() = runBlocking {
-        server.enqueue(jsonResponse(loginBody(scope = "write")))
-
-        val result = client().pair("测试机")
-
-        assertTrue(result is PairingResult.Failure)
-        val failure = result as PairingResult.Failure
-        assertEquals(PairingStep.LOGIN, failure.step)
-        assertTrue(failure.error is ApiError.Forbidden)
-        assertTrue((failure.error as ApiError.Forbidden).detail!!.contains("管理员"))
-    }
-
-    @Test
-    fun `服务端指纹不匹配时返回 PinMismatch`() = runBlocking {
-        server.enqueue(jsonResponse(loginBody()))
-        server.enqueue(jsonResponse(startBody(TlsFingerprint.pretty("0".repeat(64)))))
-
-        val result = client().pair("测试机")
-
-        assertTrue(result is PairingResult.Failure)
-        val failure = result as PairingResult.Failure
-        assertEquals(PairingStep.START, failure.step)
-        assertTrue(failure.error is ApiError.PinMismatch)
-    }
-
-    @Test
-    fun `token 前缀不对时拒绝保存`() = runBlocking {
-        server.enqueue(jsonResponse(loginBody()))
-        server.enqueue(jsonResponse(startBody()))
-        server.enqueue(jsonResponse(completeBody(token = "not-a-device-token")))
-
-        val result = client().pair("测试机")
-
-        assertTrue(result is PairingResult.Failure)
-        val failure = result as PairingResult.Failure
-        assertEquals(PairingStep.COMPLETE, failure.step)
-        assertTrue(failure.error is ApiError.Server)
-    }
-
-    @Test
     fun `429 返回限流错误`() = runBlocking {
-        server.enqueue(jsonResponse(loginBody()))
         server.enqueue(jsonResponse("{}", 429))
 
-        val result = client().pair("测试机")
+        val result = client().pair("abcd2345", "测试机")
 
         assertTrue(result is PairingResult.Failure)
-        val failure = result as PairingResult.Failure
-        assertEquals(PairingStep.START, failure.step)
-        val error = failure.error
+        val error = (result as PairingResult.Failure).error
         assertTrue(error is ApiError.Server)
         assertEquals(429, (error as ApiError.Server).code)
     }
 
     @Test
-    fun `start 缺少指纹时报 PinMismatch`() = runBlocking {
-        server.enqueue(jsonResponse(loginBody()))
-        server.enqueue(jsonResponse(buildJsonObject { put("ok", true); put("code", "ABCD2345") }.toString()))
+    fun `服务端证书与固定指纹不一致时返回 PinMismatch`() = runBlocking {
+        val wrong = panel.copy(certSha256 = "0".repeat(64))
 
-        val result = client().pair("测试机")
+        val result = PairingClient(wrong, json).pair("abcd2345", "测试机")
 
         assertTrue(result is PairingResult.Failure)
         val failure = result as PairingResult.Failure
-        assertEquals(PairingStep.START, failure.step)
         assertTrue(failure.error is ApiError.PinMismatch)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `token 前缀不对时拒绝保存`() = runBlocking {
+        server.enqueue(jsonResponse(completeBody(token = "not-a-device-token")))
+
+        val result = client().pair("abcd2345", "测试机")
+
+        assertTrue(result is PairingResult.Failure)
+        assertTrue((result as PairingResult.Failure).error is ApiError.Server)
+    }
+
+    @Test
+    fun `设备 ID 前缀不对时拒绝保存`() = runBlocking {
+        server.enqueue(jsonResponse(completeBody(deviceId = "node_1")))
+
+        val result = client().pair("abcd2345", "测试机")
+
+        assertTrue(result is PairingResult.Failure)
+        assertTrue((result as PairingResult.Failure).error is ApiError.Server)
+    }
+
+    @Test
+    fun `空配对码不发请求`() = runBlocking {
+        val result = client().pair("   ", "测试机")
+
+        assertTrue(result is PairingResult.Failure)
+        val error = (result as PairingResult.Failure).error
+        assertTrue(error is ApiError.Server)
+        assertEquals(400, (error as ApiError.Server).code)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `响应缺少设备 ID 时拒绝保存`() = runBlocking {
+        server.enqueue(
+            jsonResponse(
+                buildJsonObject {
+                    put("ok", true)
+                    put("token", fakeToken())
+                    put("device", buildJsonObject { put("name", "测试机") })
+                }.toString(),
+            ),
+        )
+
+        val result = client().pair("abcd2345", "测试机")
+
+        assertTrue(result is PairingResult.Failure)
+        assertTrue((result as PairingResult.Failure).error is ApiError.Server)
     }
 }

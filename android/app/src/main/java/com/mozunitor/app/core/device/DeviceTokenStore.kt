@@ -15,20 +15,26 @@ import kotlinx.serialization.json.Json
  */
 class DeviceTokenStore(context: Context, private val json: Json) {
 
-    private val prefs: SharedPreferences? = runCatching {
-        val masterKey = MasterKey.Builder(context.applicationContext)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context.applicationContext,
-            FILE_NAME,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }.getOrElse {
-        Log.w(TAG, "Keystore 不可用，设备令牌仅保留在内存")
-        null
+    /**
+     * 加密存储延迟到第一次读写时创建：创建过程要访问 Keystore，
+     * 不应该落在主线程上。首次调用通常来自 IO 线程的 restore 或配对保存。
+     */
+    private val prefs: SharedPreferences? by lazy {
+        runCatching {
+            val masterKey = MasterKey.Builder(context.applicationContext)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context.applicationContext,
+                FILE_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+        }.getOrElse {
+            Log.w(TAG, "Keystore 不可用，设备令牌仅保留在内存")
+            null
+        }
     }
 
     private val memory = linkedMapOf<String, String>()
@@ -38,8 +44,9 @@ class DeviceTokenStore(context: Context, private val json: Json) {
     fun save(credentials: DeviceCredentials) {
         val key = key(credentials.panelId, credentials.deviceId)
         val encoded = json.encodeToString(DeviceCredentials.serializer(), credentials)
-        if (prefs != null) {
-            prefs.edit().putString(key, encoded).apply()
+        val store = prefs
+        if (store != null) {
+            store.edit().putString(key, encoded).apply()
         } else {
             memory[key] = encoded
         }

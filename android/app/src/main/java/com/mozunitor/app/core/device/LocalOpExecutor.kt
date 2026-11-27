@@ -261,6 +261,7 @@ class LocalOpExecutor(
 
     private fun delete(params: JsonObject): OpReply {
         val target = params.path()
+        if (target.canonicalPath == root.canonicalPath) return fail("E_TRAVERSAL", "不能删除共享根")
         if (!target.exists()) return fail("E_NOTFOUND", "路径不存在")
         if (!target.delete()) return fail("E_IO", "删除失败（目录可能非空）")
         touch()

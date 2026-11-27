@@ -1,31 +1,25 @@
 package com.mozunitor.app.core.device
 
-import com.mozunitor.app.core.auth.LoginRequest
-import com.mozunitor.app.core.auth.LoginResponse
-import com.mozunitor.app.core.auth.NodeInfo
 import com.mozunitor.app.core.model.ApiError
 import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.model.PanelUrl
 import com.mozunitor.app.core.network.ApiErrorMapper
-import com.mozunitor.app.core.network.CsrfInterceptor
-import com.mozunitor.app.core.network.MemoryCookieJar
 import com.mozunitor.app.core.security.PinnedHostnameVerifier
 import com.mozunitor.app.core.security.PinnedTrustManager
 import com.mozunitor.app.core.security.SecureClientFactory
-import com.mozunitor.app.core.security.TlsFingerprint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.CookieJar
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicReference
 
-enum class PairingStep { LOGIN, START, COMPLETE }
+enum class PairingStep { COMPLETE }
 
 sealed interface PairingResult {
     data class Success(val credentials: DeviceCredentials) : PairingResult
@@ -34,16 +28,14 @@ sealed interface PairingResult {
 }
 
 /**
- * 在面板 admin 会话里完成设备配对：
- * 登录拿 CSRF → `POST /api/pair/start` 取一次性配对码 → `POST /api/pair/complete` 换设备令牌。
+ * 用桌面面板生成的一次性配对码换设备令牌。
  *
- * 使用独立的 CookieJar 与 CSRF 引用，不触碰 [com.mozunitor.app.core.network.PanelHttpClient]
- * 的会话；令牌与口令都不写日志。
+ * `POST /api/pair/complete` 只接受 `{code, name, fingerprint}`，不需要管理员会话，
+ * 因此手机端不保存、也不传输面板的管理员口令。令牌不写日志。
  */
 class PairingClient(
     private val panel: PanelConfig,
     private val json: Json,
-    private val password: String,
 ) {
 
     init {
@@ -54,70 +46,35 @@ class PairingClient(
         throw IllegalArgumentException("面板地址无效：${panel.baseUrl}")
     }
 
-    private val cookieJar = MemoryCookieJar()
-    private val csrf = AtomicReference<String?>(null)
     private val trustManager = PinnedTrustManager(panel.certSha256)
-    private val hostnameVerifier = PinnedHostnameVerifier()
 
     private val client: OkHttpClient = SecureClientFactory.pinnedClient(
         trustManager = trustManager,
-        cookieJar = cookieJar,
-        verifier = hostnameVerifier,
-        interceptors = listOf(CsrfInterceptor { csrf.get() }),
+        cookieJar = CookieJar.NO_COOKIES,
+        verifier = PinnedHostnameVerifier(),
+        interceptors = emptyList(),
     )
 
-    suspend fun pair(deviceName: String): PairingResult = withContext(Dispatchers.IO) {
-        var step = PairingStep.LOGIN
+    suspend fun pair(code: String, deviceName: String): PairingResult = withContext(Dispatchers.IO) {
+        val trimmed = code.trim()
+        if (trimmed.isEmpty()) {
+            return@withContext PairingResult.Failure(
+                PairingStep.COMPLETE,
+                ApiError.Server(400, "请输入配对码"),
+            )
+        }
         try {
-            login()
-            step = PairingStep.START
-            val code = startPairing()
-            step = PairingStep.COMPLETE
-            PairingResult.Success(completePairing(code, deviceName))
+            PairingResult.Success(complete(trimmed, deviceName))
         } catch (e: StepFailure) {
-            PairingResult.Failure(step, e.error)
+            PairingResult.Failure(PairingStep.COMPLETE, e.error)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            PairingResult.Failure(step, mapFailure(t))
+            PairingResult.Failure(PairingStep.COMPLETE, mapFailure(t))
         }
     }
 
-    private fun login() {
-        val payload = json.encodeToString(
-            LoginRequest.serializer(),
-            LoginRequest(panel.username, password),
-        )
-        val outcome = call("/api/session/login", payload)
-        if (!outcome.isSuccessful) throw StepFailure(statusError(outcome))
-        val parsed = runCatching {
-            json.decodeFromString(LoginResponse.serializer(), outcome.body)
-        }.getOrNull() ?: throw StepFailure(ApiError.Server(outcome.code, "登录响应不是合法 JSON"))
-        if (!parsed.ok || parsed.csrf.isBlank()) {
-            throw StepFailure(ApiError.Server(outcome.code, "登录响应缺少 csrf"))
-        }
-        if (parsed.scope != "admin") {
-            throw StepFailure(ApiError.Forbidden("设备配对需要管理员账号"))
-        }
-        csrf.set(parsed.csrf)
-    }
-
-    private fun startPairing(): String {
-        val outcome = call("/api/pair/start", EMPTY_JSON)
-        if (!outcome.isSuccessful) throw StepFailure(statusError(outcome))
-        val parsed = runCatching {
-            json.decodeFromString(PairStartResponse.serializer(), outcome.body)
-        }.getOrNull() ?: throw StepFailure(ApiError.Server(outcome.code, "配对响应不是合法 JSON"))
-        val reported = TlsFingerprint.normalize(parsed.pair.fingerprint)
-        if (reported == null || !TlsFingerprint.matches(panel.certSha256, reported)) {
-            throw StepFailure(ApiError.PinMismatch)
-        }
-        val code = parsed.code.ifBlank { parsed.pair.code }
-        if (code.isBlank()) throw StepFailure(ApiError.Server(outcome.code, "配对响应缺少配对码"))
-        return code
-    }
-
-    private fun completePairing(code: String, deviceName: String): DeviceCredentials {
+    private fun complete(code: String, deviceName: String): DeviceCredentials {
         val name = deviceName.trim().ifBlank { DEFAULT_DEVICE_NAME }
         val payload = json.encodeToString(
             PairCompleteRequest.serializer(),
@@ -178,21 +135,6 @@ class PairingClient(
     }
 
     @Serializable
-    private data class PairStartResponse(
-        val ok: Boolean = false,
-        val code: String = "",
-        val pair: PairInfo = PairInfo(),
-    )
-
-    @Serializable
-    private data class PairInfo(
-        val url: String = "",
-        val fingerprint: String = "",
-        val code: String = "",
-        val node: NodeInfo = NodeInfo(),
-    )
-
-    @Serializable
     private data class PairCompleteRequest(
         val code: String,
         val name: String,
@@ -216,7 +158,6 @@ class PairingClient(
 
     companion object {
         private const val DEFAULT_DEVICE_NAME = "Android 设备"
-        private const val EMPTY_JSON = "{}"
         private val JSON = "application/json; charset=utf-8".toMediaType()
     }
 }

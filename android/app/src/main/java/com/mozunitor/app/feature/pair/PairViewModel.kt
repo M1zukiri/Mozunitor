@@ -20,7 +20,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -29,9 +28,7 @@ import kotlinx.coroutines.withContext
 data class PairUiState(
     val selectedPanelId: String = "",
     val deviceName: String = "Android 设备",
-    val password: String = "",
-    val rememberPassword: Boolean = true,
-    val hasStoredPassword: Boolean = false,
+    val code: String = "",
     val pairing: Boolean = false,
     val message: String? = null,
     val error: String? = null,
@@ -39,59 +36,54 @@ data class PairUiState(
 
 class PairViewModel(
     private val container: AppContainer,
-    private val bridge: DeviceBridge,
-    private val store: DeviceTokenStore,
 ) : ViewModel() {
+
+    private val bridge: DeviceBridge = container.deviceBridge
+    private val store: DeviceTokenStore = container.deviceTokens
 
     val panels: StateFlow<List<PanelConfig>> = container.panels.panels
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    private val _devices = MutableStateFlow(store.list())
+    private val _devices = MutableStateFlow<List<DeviceCredentials>>(emptyList())
     val devices: StateFlow<List<DeviceCredentials>> = _devices.asStateFlow()
+
+    private val _persistent = MutableStateFlow(true)
+    val persistent: StateFlow<Boolean> = _persistent.asStateFlow()
 
     private val _ui = MutableStateFlow(PairUiState())
     val ui: StateFlow<PairUiState> = _ui.asStateFlow()
 
     val channel: StateFlow<ChannelStatus> = bridge.status
     val active: StateFlow<DeviceCredentials?> = bridge.active
-    val persistent: Boolean get() = store.isPersistent
 
     init {
         viewModelScope.launch {
             panels.collect { list ->
                 val current = _ui.value.selectedPanelId
                 if (list.none { it.id == current }) {
-                    val next = list.firstOrNull()?.id.orEmpty()
-                    _ui.update {
-                        it.copy(
-                            selectedPanelId = next,
-                            hasStoredPassword = next.isNotEmpty() && storedPassword(next) != null,
-                            password = "",
-                            error = null,
-                        )
-                    }
+                    _ui.update { it.copy(selectedPanelId = list.firstOrNull()?.id.orEmpty(), error = null) }
                 }
+            }
+        }
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                _persistent.value = store.isPersistent
+                store.list()
+            }
+            _devices.value = loaded
+            if (bridge.active.value == null && loaded.isNotEmpty()) {
+                bridge.start(loaded.first())
             }
         }
     }
 
     fun selectPanel(panelId: String) {
-        _ui.update {
-            it.copy(
-                selectedPanelId = panelId,
-                hasStoredPassword = storedPassword(panelId) != null,
-                password = "",
-                error = null,
-                message = null,
-            )
-        }
+        _ui.update { it.copy(selectedPanelId = panelId, error = null, message = null) }
     }
 
     fun setDeviceName(value: String) = _ui.update { it.copy(deviceName = value) }
 
-    fun setPassword(value: String) = _ui.update { it.copy(password = value) }
-
-    fun setRememberPassword(value: Boolean) = _ui.update { it.copy(rememberPassword = value) }
+    fun setCode(value: String) = _ui.update { it.copy(code = value) }
 
     fun pair() {
         val state = _ui.value
@@ -101,36 +93,33 @@ class PairViewModel(
             _ui.update { it.copy(error = "请先选择面板") }
             return
         }
-        if (panel.username.isBlank()) {
-            _ui.update { it.copy(error = "该面板没有用户名，请先在登录页填写") }
+        if (!panel.hasPin) {
+            _ui.update { it.copy(error = "该面板还没有固定证书指纹，请先在面板页完成探测") }
             return
         }
-        val typed = state.password
-        val password = typed.ifEmpty { storedPassword(panel.id).orEmpty() }
-        if (password.isEmpty()) {
-            _ui.update { it.copy(error = "请输入登录口令") }
+        if (state.code.isBlank()) {
+            _ui.update { it.copy(error = "请输入桌面面板生成的配对码") }
             return
         }
 
         _ui.update { it.copy(pairing = true, error = null, message = null) }
         viewModelScope.launch {
-            val result = PairingClient(panel, container.json, password).pair(state.deviceName)
+            val result = PairingClient(panel, container.json).pair(state.code, state.deviceName)
             when (result) {
                 is PairingResult.Success -> {
-                    if (state.rememberPassword && typed.isNotEmpty()) {
-                        withContext(Dispatchers.IO) {
-                            container.credentials.savePassword(panel.id, typed)
-                        }
-                    }
                     withContext(Dispatchers.IO) { store.save(result.credentials) }
-                    _devices.value = store.list()
+                    _devices.value = withContext(Dispatchers.IO) { store.list() }
+                    _persistent.value = withContext(Dispatchers.IO) { store.isPersistent }
                     bridge.start(result.credentials)
                     _ui.update {
                         it.copy(
                             pairing = false,
-                            password = "",
-                            hasStoredPassword = storedPassword(panel.id) != null,
-                            message = "配对成功，设备令牌已加密保存",
+                            code = "",
+                            message = if (_persistent.value) {
+                                "配对成功，设备令牌已加密保存"
+                            } else {
+                                "配对成功；本机 Keystore 不可用，令牌只保存在内存中，重启后需要重新配对"
+                            },
                         )
                     }
                 }
@@ -160,21 +149,16 @@ class PairViewModel(
             withContext(Dispatchers.IO) {
                 store.remove(credentials.panelId, credentials.deviceId)
             }
-            _devices.value = store.list()
+            _devices.value = withContext(Dispatchers.IO) { store.list() }
             _ui.update {
                 it.copy(error = null, message = "已移除设备：${credentials.deviceName}")
             }
         }
     }
 
-    private fun storedPassword(panelId: String): String? =
-        container.credentials.loadPassword(panelId)
-
     private fun describe(step: PairingStep, error: ApiError): String {
         val prefix = when (step) {
-            PairingStep.LOGIN -> "登录失败"
-            PairingStep.START -> "发起配对失败"
-            PairingStep.COMPLETE -> "确认配对失败"
+            PairingStep.COMPLETE -> "配对失败"
         }
         val detail = when (error) {
             is ApiError.Forbidden -> error.detail ?: "权限不足"
@@ -186,12 +170,8 @@ class PairViewModel(
     }
 
     companion object {
-        fun factory(
-            container: AppContainer,
-            bridge: DeviceBridge,
-            store: DeviceTokenStore,
-        ) = viewModelFactory {
-            initializer { PairViewModel(container, bridge, store) }
+        fun factory(container: AppContainer) = viewModelFactory {
+            initializer { PairViewModel(container) }
         }
     }
 }

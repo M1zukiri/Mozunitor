@@ -186,11 +186,12 @@ class ChannelProtocolTest {
     }
 
     @Test
-    fun `两帧结果均标 ok true`() {
+    fun `整片 512 KiB 只发一帧且标 ok true`() {
         val frames = ChannelProtocol.reportFrames(opId, buildJsonObject { put("ok", true) }, ByteArray(512 * 1024))
-        frames.forEach { frame ->
-            assertTrue(parse(frame)["result"]!!.jsonObject["ok"]!!.jsonPrimitive.content.toBoolean())
-        }
+        assertEquals(1, frames.size)
+        val result = parse(frames.single())["result"]!!.jsonObject
+        assertTrue(result["ok"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(result["final"]!!.jsonPrimitive.content.toBoolean())
     }
 
     @Test

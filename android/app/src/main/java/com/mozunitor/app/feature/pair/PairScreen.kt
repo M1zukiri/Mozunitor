@@ -9,12 +9,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -32,16 +32,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mozunitor.app.AppContainer
 import com.mozunitor.app.core.device.ChannelPhase
 import com.mozunitor.app.core.device.ChannelStatus
-import com.mozunitor.app.core.device.DeviceBridge
 import com.mozunitor.app.core.device.DeviceCredentials
-import com.mozunitor.app.core.device.DeviceTokenStore
 import com.mozunitor.app.core.model.PanelConfig
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,15 +50,14 @@ import java.util.Locale
 @Composable
 fun PairScreen(
     container: AppContainer,
-    bridge: DeviceBridge,
-    store: DeviceTokenStore,
     onClose: () -> Unit,
 ) {
     val viewModel: PairViewModel = viewModel(
-        factory = PairViewModel.factory(container, bridge, store),
+        factory = PairViewModel.factory(container),
     )
     val panels by viewModel.panels.collectAsStateWithLifecycle()
     val devices by viewModel.devices.collectAsStateWithLifecycle()
+    val persistent by viewModel.persistent.collectAsStateWithLifecycle()
     val ui by viewModel.ui.collectAsStateWithLifecycle()
     val channel by viewModel.channel.collectAsStateWithLifecycle()
     val active by viewModel.active.collectAsStateWithLifecycle()
@@ -97,18 +95,20 @@ fun PairScreen(
                     PairCard(
                         ui = ui,
                         panels = panels,
-                        persistent = viewModel.persistent,
                         onSelectPanel = viewModel::selectPanel,
                         onDeviceName = viewModel::setDeviceName,
-                        onPassword = viewModel::setPassword,
-                        onRemember = viewModel::setRememberPassword,
+                        onCode = viewModel::setCode,
                         onPair = viewModel::pair,
                     )
                 }
                 item { ChannelCard(channel) }
                 item {
                     Text(
-                        "设备令牌只保存在本机加密存储，页面最多显示前 4 位。",
+                        if (persistent) {
+                            "设备令牌只保存在本机加密存储，页面最多显示前 4 位。"
+                        } else {
+                            "本机 Keystore 不可用，令牌只保存在内存中，重启后需要重新配对。"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -212,11 +212,9 @@ private fun DeviceRow(
 private fun PairCard(
     ui: PairUiState,
     panels: List<PanelConfig>,
-    persistent: Boolean,
     onSelectPanel: (String) -> Unit,
     onDeviceName: (String) -> Unit,
-    onPassword: (String) -> Unit,
-    onRemember: (Boolean) -> Unit,
+    onCode: (String) -> Unit,
     onPair: () -> Unit,
 ) {
     val selected = panels.firstOrNull { it.id == ui.selectedPanelId }
@@ -231,7 +229,7 @@ private fun PairCard(
             Text("配对设备", style = MaterialTheme.typography.titleMedium)
             if (panels.isEmpty()) {
                 Text(
-                    "先添加面板并以管理员身份登录，再回来配对。",
+                    "先添加面板并固定证书指纹，再回来输入桌面生成的配对码。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -270,30 +268,23 @@ private fun PairCard(
             )
 
             OutlinedTextField(
-                value = ui.password,
-                onValueChange = onPassword,
-                label = {
-                    Text(if (ui.hasStoredPassword) "管理员口令（留空用已保存的）" else "管理员口令")
+                value = ui.code,
+                onValueChange = onCode,
+                label = { Text("配对码") },
+                supportingText = {
+                    Text("在桌面面板的设备页生成，5 分钟内有效。")
                 },
                 singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Characters,
+                    keyboardType = KeyboardType.Ascii,
+                ),
                 modifier = Modifier.fillMaxWidth(),
             )
-            if (ui.hasStoredPassword) {
-                Text(
-                    "本机已保存该面板的管理员口令。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = ui.rememberPassword, onCheckedChange = onRemember)
-                Text("记住口令（加密存储）", style = MaterialTheme.typography.bodySmall)
-            }
 
-            if (selected != null && selected.username.isBlank()) {
+            if (selected != null && !selected.hasPin) {
                 Text(
-                    "该面板没有用户名，请先在登录页填写用户名。",
+                    "该面板还没有固定证书指纹，请先在面板页完成探测。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -301,11 +292,10 @@ private fun PairCard(
 
             Button(
                 onClick = onPair,
-                enabled = !ui.pairing && selected != null && selected.username.isNotBlank() &&
-                    (ui.hasStoredPassword || ui.password.isNotEmpty()),
+                enabled = !ui.pairing && selected != null && selected.hasPin && ui.code.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(if (ui.pairing) "配对中…" else "开始配对")
+                Text(if (ui.pairing) "配对中…" else "配对")
             }
             if (ui.pairing) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -316,13 +306,6 @@ private fun PairCard(
                         modifier = Modifier.padding(start = 8.dp),
                     )
                 }
-            }
-            if (!persistent) {
-                Text(
-                    "本机 Keystore 不可用，令牌只能保存在内存中，重启后需要重新配对。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
             }
             ui.message?.let {
                 Text(
@@ -396,7 +379,7 @@ private fun phaseLabel(phase: ChannelPhase): String = when (phase) {
     ChannelPhase.POLLING -> "等待任务"
     ChannelPhase.WORKING -> "执行任务"
     ChannelPhase.RETRYING -> "重试中"
-    ChannelPhase.FAILED -> "令牌失效"
+    ChannelPhase.FAILED -> "已阻断"
     ChannelPhase.STOPPED -> "已停止"
 }
 
