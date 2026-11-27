@@ -34,8 +34,10 @@ object SslPin {
     }
 
     /**
-     * WebView 的 SSL 错误回调入口：没有 SSL 错误时直接放行；有错误时先确认出错
-     * 的地址就是面板来源（scheme/host/端口全等），再按固定指纹校验。
+     * WebView 的 SSL 错误回调入口。
+     *
+     * [hasSslError] 为 false 只用于框架内「本次请求没有 SSL 错误」的路径，直接放行；
+     * 它不是证书校验失败时的兜底入口——只要发生过 SSL 错误，就必须走来源与指纹比对。
      */
     fun decide(
         hasSslError: Boolean,

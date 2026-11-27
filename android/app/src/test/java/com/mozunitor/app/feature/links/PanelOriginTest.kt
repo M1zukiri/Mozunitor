@@ -44,6 +44,25 @@ class PanelOriginTest {
     }
 
     @Test
+    fun `同主机不同端口仍在应用内导航`() {
+        assertTrue(PanelOrigin.navigationAllowed("https://192.0.2.10:18544/next", panel))
+        assertTrue(PanelOrigin.navigationAllowed(panelPage, panel))
+        assertFalse(PanelOrigin.navigationAllowed("https://198.51.100.7:18543/", panel))
+        assertFalse(PanelOrigin.navigationAllowed("http://192.0.2.10:18543/", panel))
+        assertFalse(PanelOrigin.navigationAllowed(null, panel))
+    }
+
+    @Test
+    fun `认证 host 出现异常形态时拒绝`() {
+        assertFalse(PanelOrigin.authAllowed("192.0.2.10:18544@192.0.2.10", panelPage, panel))
+        assertFalse(PanelOrigin.authAllowed("192.0.2.10:18543:extra", panelPage, panel))
+        assertFalse(PanelOrigin.authAllowed("192.0.2.10:abc", panelPage, panel))
+        assertFalse(PanelOrigin.authAllowed("192.0.2.10:0", panelPage, panel))
+        assertFalse(PanelOrigin.authAllowed("192.0.2.10:70000", panelPage, panel))
+        assertFalse(PanelOrigin.authAllowed("[::1]x", panelPage, panel))
+    }
+
+    @Test
     fun `页面地址要求 scheme host 端口全等`() {
         assertTrue(PanelOrigin.urlMatches(panelPage, panel))
         assertFalse(PanelOrigin.urlMatches("https://192.0.2.10:18544/", panel))

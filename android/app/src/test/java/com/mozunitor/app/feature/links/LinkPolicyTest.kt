@@ -2,6 +2,7 @@ package com.mozunitor.app.feature.links
 
 import com.mozunitor.app.core.model.PanelUrl
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -52,6 +53,14 @@ class LinkPolicyTest {
     fun `同主机不同端口也走应用内`() {
         val decision = LinkPolicy.decide("https://192.0.2.10:9443/", panel, allowExternal = false)
         assertTrue(decision is LinkDecision.WebView)
+    }
+
+    @Test
+    fun `fwd_port 入口打开后同主机导航仍放行`() {
+        val rewritten = LinkUrl.rewrite("https://127.0.0.1:18543/", panel, 9443)
+        assertTrue(LinkPolicy.decide(rewritten, panel, allowExternal = false) is LinkDecision.WebView)
+        assertTrue(PanelOrigin.navigationAllowed("https://192.0.2.10:9443/login", panel))
+        assertFalse(PanelOrigin.navigationAllowed("https://198.51.100.7:9443/login", panel))
     }
 
     @Test

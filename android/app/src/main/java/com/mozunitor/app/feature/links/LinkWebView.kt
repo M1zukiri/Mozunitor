@@ -207,10 +207,10 @@ fun LinkWebViewPage(
                 if (request == null || !request.isForMainFrame) return false
                 val target = request.url
                 val origin = panelUrl
-                if (origin != null && PanelOrigin.urlMatches(target.toString(), origin)) {
+                if (origin != null && PanelOrigin.navigationAllowed(target.toString(), origin)) {
                     return false
                 }
-                errorText = "已阻止跳转到 ${target.host}：应用内只加载面板本身的 HTTPS 页面"
+                errorText = "已阻止跳转到 ${target.host}：应用内只加载面板主机上的 HTTPS 页面"
                 Log.w(TAG, "blocked-navigation scheme=${target.scheme} host=${target.host}")
                 return true
             }
@@ -292,13 +292,11 @@ fun LinkWebViewPage(
         onDispose {
             holder.view?.apply {
                 stopLoading()
-                webViewClient = WebViewClient()
                 destroy()
             }
             holder.view = null
             val cookies = CookieManager.getInstance()
-            cookies.removeAllCookies(null)
-            cookies.flush()
+            cookies.removeAllCookies { _ -> cookies.flush() }
             WebStorage.getInstance().deleteAllData()
         }
     }

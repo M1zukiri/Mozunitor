@@ -44,11 +44,13 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId}
 | scheme 不是 http/https、内嵌用户名或口令、空地址 | 不进入列表；策略层遇到时拦截并说明原因 |
 | HTTPS、面板也是 HTTPS、host 与面板一致 | 应用内 WebView，不受开关影响 |
 | 其余地址（HTTP、异主机 HTTPS、面板本身是 HTTP） | 开关关：拦截并提示；开关开：交给系统浏览器 |
-| 页面内主框架跳转到非面板本身（scheme/host/端口）的地址 | WebView 内拦截并提示 |
+| 页面内主框架跳转到非 HTTPS 或非面板 host 的地址 | WebView 内拦截并提示 |
 
 - 「允许外部打开」按面板独立保存，默认关闭；存放于 SharedPreferences `mozunitor_links`，键为 `allow_external:<panelId>`。
 - 开关下方的说明写明风险：地址会进入浏览器历史与网络。
 - 外部打开使用 `Intent.ACTION_VIEW`，不引入 Custom Tabs 依赖；没有可用浏览器时提示「没有可用的浏览器」。
+
+三处来源判定刻意不同：主框架导航按「HTTPS + 同 host」放行，让 `fwd_port` 转发的页面继续跳转；SSL 错误放行按「scheme/host/端口全等」，只信任面板本身；Basic Auth 回填按「认证 host 与页面地址都落在面板来源」，避免把凭据交给转发端口上的服务。
 
 ## 应用内 WebView
 
@@ -57,9 +59,9 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId}
 - JavaScript 与 DOM Storage 开启；文件访问与 content 访问关闭；`mixedContentMode = NEVER_ALLOW`。
 - `onReceivedSslError` 先确认出错地址的 scheme、host、端口与面板全等（`PanelOrigin.urlMatches`），再取面板的 `certSha256` 与服务器叶证书的 SHA-256 指纹比对（先归一化 `sha256:` 前缀、冒号、空白与大小写），最后校验证书有效期；通过才 `proceed()`，不通过 `cancel()` 并显示错误页。不因系统证书链错误而放行；`sslError == null` 时直接 `proceed()`。
 - HTTP Basic Auth 只对面板本身回填：回调的 host 与回调时的页面地址（scheme/host/端口）都匹配面板时才使用面板用户名与登录时保存的口令。WebView 的认证回调不提供被质询资源自己的端口，端口以页面地址为准；同主机不同端口（例如 `fwd_port` 转发端口）的页面一律 `cancel()`，避免把面板凭据交给转发端口上的第三方服务；未保存口令时取消并提示回登录页勾选「记住口令」。
-- WebView 是独立的未登录会话：不注入 OkHttp 的 Cookie/CSRF 会话，需要登录的页面在 WebView 内自行登录。退出 WebView 时调用 `CookieManager.removeAllCookies(null)` 与 `flush()`，并清空 `WebStorage`，会话不落盘到下次打开。
+- WebView 是独立的未登录会话：不注入 OkHttp 的 Cookie/CSRF 会话，需要登录的页面在 WebView 内自行登录。退出 WebView 时尽力清理：`removeAllCookies` 的回调里 `flush()`，并清空 `WebStorage`；系统可能保留到下次启动前，不保证下一次打开绝对不继承会话。
 - 主框架加载失败显示错误页，带「重试」与「关闭」。
-- 主框架导航只放行与面板来源（scheme/host/端口）全等的地址，其它跳转拦截并提示。
+- 主框架导航放行 HTTPS + 面板 host（不看端口），与打开策略一致；SSL 放行与 Basic Auth 仍要求面板来源全等。
 - 返回键先回退 WebView 历史，到根后关闭页面。
 - logcat 标签 `MozuLinks` 记录 `first-paint ms=`、`first-screen ms=`、`ssl-ok`、`ssl-cancel reason=`、`basic-auth host=`、`blocked-navigation`；只记 host 与 path，不记查询串、口令或指纹。
 
@@ -85,7 +87,7 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId}
 - `LinkRewriteTest`：回环地址改写为面板主机 + 转发端口、已有主机不改、IPv6 回环、无 `fwd_port` 原样、空路径补 `/`、路径/查询/片段保留、非法端口、IPv6 面板加方括号。
 - `LinkPolicyTest`：HTTP 默认拦截、开关放开后走外部、异主机 HTTPS、同主机 HTTPS 恒定走 WebView、面板本身是 HTTP、javascript、内嵌凭据。
 - `SslPinTest`：指纹匹配、带 `SHA256:` 与冒号的归一化匹配、指纹不一致、空证书、非法指纹、换证书；`decide` 覆盖无 SSL 错误直接放行、错误地址端口不同取消、地址缺失取消。
-- `PanelOriginTest`：认证 host 与页面地址同时匹配才回填、同主机转发端口不回填、host 不带端口、异主机、IPv6 方括号、页面地址 scheme/host/端口全等、空值与非法值。
+- `PanelOriginTest`：认证 host 与页面地址同时匹配才回填、同主机转发端口不回填、host 不带端口、异主机、IPv6 方括号、`@`/多余冒号/非法端口拒绝、导航只要求 HTTPS + 同 host、页面地址 scheme/host/端口全等、空值与非法值。
 - `UrlSchemeTest`：放行 http/https；拒绝 javascript、file、intent、data、ftp、ws 与内嵌凭据。
 - `LinkEntriesTest`：link op 解析与改写、`access` 回退、非法 scheme 过滤、重复地址去重、空分组与文案回退。
 
