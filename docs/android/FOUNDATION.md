@@ -1,6 +1,6 @@
 # Android 客户端基础壳
 
-`android/` 是 Mozunitor 的 Kotlin 原生客户端，当前版本提供可运行的地基：面板配置、登录会话、CSRF、TOFU 证书固定、设置持久化，以及登录后的节点总览。总览读取 `GET /api/state` 展示节点摘要与分组服务卡片，只读；服务入口、操作与文件同步不在本版本范围内。
+`android/` 是 Mozunitor 的 Kotlin 原生客户端，当前版本提供可运行的地基：面板配置、登录会话、CSRF、TOFU 证书固定、设置持久化，以及登录后的节点总览。总览读取 `GET /api/state` 展示节点摘要与分组服务卡片；顶栏「服务入口」进入 `links/{panelId}`（见 `LINKS.md`）。重启/停止操作与文件同步不在本版本范围内。
 
 ## 模块
 
