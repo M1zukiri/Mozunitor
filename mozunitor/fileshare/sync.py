@@ -44,6 +44,11 @@ class SyncError(ValueError):
 class _SyncPaused(Exception):
     """传输中任务被暂停：中止本轮，保留断点与 xfer 记录。"""
 
+    def __init__(self, direction: str = "", count: int = 0):
+        super().__init__("任务已暂停")
+        self.direction = direction
+        self.count = max(0, int(count))
+
 
 def _new_stats() -> dict:
     return {key: 0 for key in STAT_KEYS}
@@ -397,6 +402,8 @@ class SyncEngine:
             state = str(row.get("state") or "idle")
             if not row.get("enabled", True) and not progress.get("running"):
                 state = "paused"
+            elif row.get("enabled", True) and state == "paused":
+                state = "idle"
             row["state"] = state
             row["waiting_reason"] = str(row.get("waiting_reason") or "")
             row["next_try"] = float(row.get("next_try") or 0)
@@ -520,10 +527,16 @@ class SyncEngine:
                 self.store.update(tid, last_run=now, last_ok=now, state="idle",
                                   waiting_reason="", next_try=0.0, error="",
                                   stats=stats)
-        except _SyncPaused:
+        except _SyncPaused as exc:
+            if exc.count:
+                if exc.direction == "in":
+                    stats["bytes_in"] += exc.count
+                else:
+                    stats["bytes_out"] += exc.count
+                self._add_bytes(tid, exc.count)
             try:
                 self.store.update(tid, state="paused", waiting_reason="",
-                                  error="", next_try=0.0)
+                                  error="", next_try=0.0, stats=stats)
             except (SyncError, OSError):
                 pass
         except FileshareError as exc:
@@ -1028,7 +1041,7 @@ class SyncEngine:
             handle.seek(offset)
             while offset < size:
                 if tid and self._paused(tid):
-                    raise _SyncPaused()
+                    raise _SyncPaused("out", offset - start)
                 block = handle.read(min(CHUNK, size - offset))
                 if not block:
                     raise SyncError("本地文件在同步过程中变短")
@@ -1078,7 +1091,7 @@ class SyncEngine:
         with open(tmp, "ab" if start else "wb") as handle:
             while written < size:
                 if tid and self._paused(tid):
-                    raise _SyncPaused()
+                    raise _SyncPaused("in", written - start)
                 data, _total, _eof = client.read(share, remote_rel, written,
                                                  min(CHUNK, size - written))
                 if not data:
@@ -1416,7 +1429,7 @@ class SyncEngine:
                     (row["bytes"] - int(row.get("_bytes0") or 0)) / elapsed, 1)
 
 
-def device_client_factory(hub=None, *, timeout: float = 60.0):
+def device_client_factory(hub=None, *, timeout: float = 600.0):
     """返回 ``SyncEngine`` 的客户端工厂：每个任务经设备通道新开一个客户端。"""
     def factory(peer: dict):
         from .device_channel import DeviceFileshareClient

@@ -32,8 +32,8 @@ sys.path.insert(0, str(ROOT))
 from mozunitor.fileshare import device_channel as dc                     # noqa: E402
 from mozunitor.fileshare import protocol                                 # noqa: E402
 from mozunitor.fileshare.shares import ShareError, ShareStore            # noqa: E402
-from mozunitor.fileshare.sync import (SyncEngine, SyncStore,             # noqa: E402
-                                      device_client_factory)
+from mozunitor.fileshare.sync import (CHUNK, SyncEngine, SyncStore,
+                                      device_client_factory)              # noqa: E402
 
 DEVICE_ID = "dev-sync-1"
 MI = 1024 * 1024
@@ -434,30 +434,65 @@ def test_sync(tmp: Path) -> None:
               stopped and not final_path.exists() and 4 * MI <= part_size < big_size,
               f"part={part_size / MI:.1f} MiB / {big_size / MI:.0f} MiB，"
               f"远端成品={'存在' if final_path.exists() else '不存在'}")
-        check("pause：任务状态显示 paused",
-              _row(engine, ptid).get("state") == "paused",
-              str(_row(engine, ptid).get("state")))
+        paused_task = store.get(ptid) or {}
+        paused_stats = dict(paused_task.get("stats") or {})
+        check("pause：库里落盘 state=paused",
+              paused_task.get("state") == "paused",
+              str(paused_task.get("state")))
+        check("pause：暂停轮已传字节落库",
+              abs(int(paused_stats.get("bytes_out") or 0) - part_size) <= CHUNK,
+              f"stats.bytes_out={int(paused_stats.get('bytes_out') or 0) / MI:.1f} MiB，"
+              f"断点={part_size / MI:.1f} MiB")
         size_before = part_path.stat().st_size if part_path.is_file() else 0
         time.sleep(1.0)
         size_after = part_path.stat().st_size if part_path.is_file() else 0
         check("pause：停止后断点不再增长", size_after == size_before,
               f"{size_before} → {size_after}")
 
+        engine._tick()
+        time.sleep(0.3)
+        check("pause：停用期间 _tick 不调度",
+              not (_row(engine, ptid).get("progress") or {}).get("running"))
         device2.op_delay = 0.0
         store.update(ptid, enabled=True)
+        check("pause：继续后显示状态立即离开 paused",
+              _row(engine, ptid).get("state") == "idle",
+              str(_row(engine, ptid).get("state")))
+        check("pause：库内残留 paused 由下一轮改写",
+              (store.get(ptid) or {}).get("state") == "paused",
+              str((store.get(ptid) or {}).get("state")))
+        last_run = float((store.get(ptid) or {}).get("last_run") or 0)
         t0 = time.monotonic()
-        resumed = _run(engine, ptid, timeout=120.0)
+        engine._tick()
+        started = wait_until(
+            lambda: ((_row(engine, ptid).get("progress") or {}).get("running")
+                     or float((store.get(ptid) or {}).get("last_run") or 0) > last_run),
+            5.0)
+        check("pause：_tick 门控调度续传", started)
+        resumed = wait_until(
+            lambda: (not (_row(engine, ptid).get("progress") or {}).get("running")
+                     and float((store.get(ptid) or {}).get("last_run") or 0) > last_run
+                     and (store.get(ptid) or {}).get("state") == "idle"),
+            120.0)
         resume_s = time.monotonic() - t0
         check("pause：继续后补齐并校验哈希",
               resumed and final_path.is_file()
               and final_path.stat().st_size == big_size
               and _sha256_file(final_path) == big_hash,
               f"{resume_s:.1f}s")
-        stats = dict(_row(engine, ptid).get("stats") or {})
-        sent = int(stats.get("bytes_out") or 0)
-        check("pause：续传只补剩余字节",
-              0 < sent <= big_size and abs(sent - (big_size - part_size)) <= MI,
+        final_stats = dict((store.get(ptid) or {}).get("stats") or {})
+        sent = (int(final_stats.get("bytes_out") or 0)
+                - int(paused_stats.get("bytes_out") or 0))
+        check("pause：续传只补剩余字节（按落库 stats）",
+              0 < sent <= big_size - part_size + CHUNK
+              and abs(sent - (big_size - part_size)) <= CHUNK,
               f"续传 {sent / MI:.1f} MiB（断点 {part_size / MI:.1f} MiB）")
+        check("pause：累计字节不因暂停回退",
+              abs(int(final_stats.get("bytes_out") or 0) - big_size) <= CHUNK,
+              f"累计 {int(final_stats.get('bytes_out') or 0) / MI:.1f} MiB")
+        check("pause：续跑后库内状态回到 idle",
+              (store.get(ptid) or {}).get("state") == "idle",
+              str((store.get(ptid) or {}).get("state")))
 
         # ---- 性能
         dsc = dc.DeviceFileshareClient({"id": DEVICE_ID}, hub=hub, timeout=10.0)

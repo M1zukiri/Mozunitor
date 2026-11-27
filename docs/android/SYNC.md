@@ -17,12 +17,12 @@ engine = SyncEngine(
 )
 ```
 
-- 工厂对每个 peer 新建一个 `DeviceFileshareClient(peer, hub=hub, timeout=…)`；`peer["id"]` 是配对时生成的设备 id。
+- 工厂对每个 peer 新建一个 `DeviceFileshareClient(peer, hub=hub, timeout=…)`；`peer["id"]` 是配对时生成的设备 id。`timeout` 默认 600 s，与 `FileshareClient` 一致，示例显式传 60 s 便于快速失败。
 - `peers` 是同步引擎唯一的设备来源，每行至少要有 `id`、`online`。设备不在列表或 `online=False` 时任务进入等待，不发通道请求。
 - 手机侧发起的共享在 `shares()` 里出现，任务的 `share_id` 直接取共享 id，`remote_path` 为空表示共享根。
 - 一个进程里多个任务共用同一个 hub；客户端本身很轻，任务结束即 `close`。
 
-生产进程可以按 peer 类型分派到不同工厂（mesh 用 `_fileshare_client`，设备用 `device_client_factory`），`SyncEngine` 不感知差异。
+生产进程可以按 peer 类型分派到不同工厂（mesh 用 `_fileshare_client`，设备用 `device_client_factory`），`SyncEngine` 不感知差异。当前生产进程尚未接线：`monitor_server.py:4137-4139` 仍只向引擎提供 mesh peers，设备链路目前只在 `tools/device_sync_selftest.py` 内成立。
 
 ## 任务
 
@@ -73,9 +73,9 @@ engine = SyncEngine(
 
 ## 暂停与继续
 
-暂停就是 `SyncStore.update(task_id, enabled=False)`，与 WebUI 的「暂停/继续」一致。运行中的一轮在下一个 1 MiB 分块边界检查开关并中止：不写入新分块，保留 `.mozu-part`，任务置为 `paused`，进度停止；继续时把 `enabled` 改回 `True`，下一轮从断点续传，只补剩余字节。
+暂停就是 `SyncStore.update(task_id, enabled=False)`，与 WebUI 的「暂停/继续」一致。运行中的一轮在每个分块循环前检查开关并中止，短读时检查更频繁：不写入新分块，保留 `.mozu-part`，任务落盘为 `paused`，本轮已传字节记入 `stats`，进度停止；继续时把 `enabled` 改回 `True`，`status()` 立即不再显示暂停，随后 `_tick` 从断点续传，只补剩余字节。
 
-- 中止点不会落在半个分块上，已写入的分块对 `part` 可见。
+- 中止点落在分块之间，已写入的分块对 `part` 可见；已传字节计入任务 `stats`，继续后累计值不回退。
 - 本轮不保存 base，避免把未完成的动作记成已收敛。
 - 暂停发生在扫描阶段时不产生断点，下一轮重新扫描。
 - 任务未运行时暂停只影响调度，不改写 `last_run`。
