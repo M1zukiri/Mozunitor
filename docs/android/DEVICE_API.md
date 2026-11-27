@@ -214,7 +214,7 @@ Authorization: Bearer mozd_…
 | `device_sync_conflicts` | `GET /api/device/conflicts`，同一设备 5 分钟内最多一条 | `device`、`conflicts`（本次返回的冲突数，int）、`ip` |
 
 `GET` 做低频采样是为了避免 pr-108 的轮询把审计文件刷满；`POST` 每次都记。
-拒绝路径每条都写 `device_sync_denied`，不做节流，便于排查被吊销或越权的设备。
+上表列出的四条拒绝（`401` 非设备身份、`400` 未知 op、`404` 任务不存在或不属于本设备、`409` 正在跑）各写一条 `device_sync_denied`，不做节流，便于排查被吊销或越权的设备；`400` 任务已暂停、`400` 同步引擎未启动、`403` 网关拒绝不写。
 
 ## 已知限制
 

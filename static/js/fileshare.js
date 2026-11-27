@@ -410,7 +410,8 @@ function syncTaskHTML(t) {
   const target = [t.peer_name || t.peer_id || '', t.share_name || '']
     .filter(Boolean).join(' · ');
   const actions = '<div class="fs-task-actions">'
-    + `<button type="button" class="btn btn-sm" data-fs-sync-run="${esc(id)}"${roAttr()}>立即同步</button>`
+    + (t.enabled === false ? ''
+       : `<button type="button" class="btn btn-sm" data-fs-sync-run="${esc(id)}"${roAttr()}>立即同步</button>`)
     + `<button type="button" class="btn btn-sm" data-fs-sync-toggle="${esc(id)}"`
     + ` data-enable="${t.enabled === false ? '1' : '0'}"${roAttr()}>${t.enabled === false ? '继续' : '暂停'}</button>`
     + `<button type="button" class="btn btn-sm danger" data-fs-sync-remove="${esc(id)}"`

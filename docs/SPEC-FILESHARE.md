@@ -134,7 +134,7 @@
 | `/api/fileshare/mount` | POST | `letter`，创建盘符映射 |
 | `/api/fileshare/unmount` | POST | 删除盘符映射 |
 | `/api/fileshare/limit` | GET / POST | 读取单文件上限；POST 经 UAC 提权写入并重启 WebClient，随后重挂盘符 |
-| `/api/fileshare/sync` | GET / POST | 读取同步任务与进度；POST 做 `add/update/remove/run`（`run` 异步触发） |
+| `/api/fileshare/sync` | GET / POST | 读取同步任务与进度；POST 做 `add/update/remove/run`（`run` 异步触发；已暂停的任务返回 400，不产生传输） |
 | `/api/fileshare/snapshot` | GET / POST | GET 列快照；POST `create/remove/plan/restore`（restore 需带确认后的 paths） |
 | `/api/fileshare/conflicts` | GET | 扫描本机共享与同步目录，列出 `*.conflict-*` 副本与当前文件元数据 |
 | `/api/fileshare/conflict` | GET | 单个冲突副本详情：大小/时间/类型与文本 unified diff（二进制或超限给说明） |
@@ -221,7 +221,8 @@
 - 下载：本地 `.mozu-part` 续传，完成后原子替换并按远端 mtime 落盘。
 - 任务状态机：`idle / scanning / transferring / waiting / retrying / paused / error`。
 - 对端离线、`client_factory` 连接失败、`E_CONN` 都归为 `waiting`：不写 error，退避 5/30/120/600 s
-  （任务级 `next_try`），上线自动继续；`run_now` 绕过退避。
+  （任务级 `next_try`），上线自动继续；`run_now` 绕过退避，但对已暂停（`enabled=false`）的任务返回
+  400「任务已暂停，请先继续同步」，不会产生传输。
 - 单文件失败 → `retrying`（`attempts` 累加，最多 5 次后 `error`，但保留进度与分片，下一轮仍会入队）。
 - 本地文件被占用等单文件错误只跳过该文件，任务末尾汇总提示，不中断其它文件。
 
