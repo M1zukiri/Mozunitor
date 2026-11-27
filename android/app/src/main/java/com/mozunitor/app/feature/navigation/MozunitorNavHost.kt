@@ -9,6 +9,7 @@ import androidx.navigation.navArgument
 import com.mozunitor.app.AppContainer
 import com.mozunitor.app.feature.login.LoginScreen
 import com.mozunitor.app.feature.links.LinksScreen
+import com.mozunitor.app.feature.ops.OpsScreen
 import com.mozunitor.app.feature.overview.OverviewScreen
 import com.mozunitor.app.feature.panels.PanelsScreen
 import com.mozunitor.app.feature.settings.SettingsScreen
@@ -22,6 +23,8 @@ private object Routes {
     const val OVERVIEW_PATTERN = "$OVERVIEW/{panelId}"
     const val LINKS = "links"
     const val LINKS_PATTERN = "$LINKS/{panelId}"
+    const val OPS = "ops"
+    const val OPS_PATTERN = "$OPS/{panelId}/{serviceId}"
 }
 
 @Composable
@@ -81,6 +84,30 @@ fun MozunitorNavHost(container: AppContainer) {
                 onSessionExpired = {
                     navController.navigate("${Routes.LOGIN}/$panelId") {
                         popUpTo(Routes.LINKS_PATTERN) { inclusive = true }
+                    }
+                },
+                onOpenOps = { serviceId ->
+                    navController.navigate("${Routes.OPS}/$panelId/$serviceId")
+                },
+            )
+        }
+        composable(
+            route = Routes.OPS_PATTERN,
+            arguments = listOf(
+                navArgument("panelId") { type = NavType.StringType },
+                navArgument("serviceId") { type = NavType.StringType },
+            ),
+        ) { entry ->
+            val panelId = entry.arguments?.getString("panelId").orEmpty()
+            val serviceId = entry.arguments?.getString("serviceId").orEmpty()
+            OpsScreen(
+                container = container,
+                panelId = panelId,
+                serviceId = serviceId,
+                onBack = { navController.popBackStack() },
+                onSessionExpired = {
+                    navController.navigate("${Routes.LOGIN}/$panelId") {
+                        popUpTo(Routes.OPS_PATTERN) { inclusive = true }
                     }
                 },
             )

@@ -1,6 +1,6 @@
 # Android 服务入口
 
-总览页右上角的「服务入口」进入服务列表：从 `GET /api/state` 的 `ops` 读取 `kind == "link"` 的入口，按分组与服务展示。面板同主机的 HTTPS 页面在应用内 WebView 打开；证书指纹只对面板本身（scheme、host、端口全等）的请求放行。其余地址默认拦截，可在每个面板上单独放开到系统浏览器。
+总览页右上角的「服务入口」进入服务列表：从 `GET /api/state` 的 `ops` 读取 `kind == "link"` 的入口，按分组与服务展示。面板同主机的 HTTPS 页面在应用内 WebView 打开；证书指纹只对面板本身（scheme、host、端口全等）的请求放行。其余地址默认拦截，可在每个面板上单独放开到系统浏览器。每张服务卡片的「操作」进入该服务的操作与历史页。
 
 ## 路由
 
@@ -67,7 +67,7 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId}
 
 ## 渲染
 
-- 列表按 `groups[]` 顺序渲染；空分组与没有任何入口的服务不占位。
+- 列表按 `groups[]` 顺序渲染；空分组不占位，没有入口的服务仍显示并标注「无外部入口」，「操作」入口不受 link op 限制。
 - 服务卡显示服务名，以及每个入口的文案、实际地址（等宽小字、单行省略）和徽标：`应用内` / `浏览器` / `已拦截`。徽标随「允许外部打开」即时更新。
 - 首次加载显示整页进度；已有内容时刷新只在标题栏显示进度，旧内容保留。
 - 面板配置尚未从 DataStore 读出时显示「正在读取面板…」；面板被删除显示「面板不存在或已被删除」。
@@ -89,7 +89,7 @@ panels → login/{panelId} → overview/{panelId} → links/{panelId}
 - `SslPinTest`：指纹匹配、带 `SHA256:` 与冒号的归一化匹配、指纹不一致、空证书、非法指纹、换证书；`decide` 覆盖无 SSL 错误直接放行、错误地址端口不同取消、地址缺失取消。
 - `PanelOriginTest`：认证 host 与页面地址同时匹配才回填、同主机转发端口不回填、host 不带端口、异主机、IPv6 方括号、`@`/多余冒号/非法端口拒绝、导航只要求 HTTPS + 同 host、页面地址 scheme/host/端口全等、空值与非法值。
 - `UrlSchemeTest`：放行 http/https；拒绝 javascript、file、intent、data、ftp、ws 与内嵌凭据。
-- `LinkEntriesTest`：link op 解析与改写、`access` 回退、非法 scheme 过滤、重复地址去重、空分组与文案回退。
+- `LinkEntriesTest`：link op 解析与改写、`access` 回退、非法 scheme 过滤、重复地址去重、无入口服务仍占位、空分组与文案回退。
 
 模拟器验收使用 D3 隔离实例：
 
