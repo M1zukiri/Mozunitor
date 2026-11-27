@@ -142,7 +142,10 @@ fun LoginScreen(
                     checked = ui.rememberPassword,
                     onCheckedChange = viewModel::setRememberPassword,
                 )
-                Text("记住口令（加密存储）", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    if (viewModel.credentialsPersistent) "记住口令（加密存储）" else "记住口令（仅本次运行）",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
 
             ui.error?.let {

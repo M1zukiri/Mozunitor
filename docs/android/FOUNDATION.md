@@ -42,10 +42,11 @@ feature/
 
 `PanelUrl.parse` 只接受 http(s)：
 
-- 不带 scheme 的输入补 `https://`，端口与路径前缀保留。
+- 不带 scheme 的输入补 `https://`，端口保留。
+- 服务端接口按根路径精确匹配，带路径前缀的地址直接拒绝（例如 `https://host/mozu`）。
 - 内嵌凭据、查询参数与片段一律拒绝。
 - 默认端口不写进 `origin`，IPv6 主机加方括号。
-- `apiUrl(path)` 把接口路径拼在面板路径前缀之后，例如 `https://host/mozu` + `/api/state` → `https://host/mozu/api/state`。
+- `apiUrl(path)` 固定在根路径拼接，例如 `/api/state` → `https://host/api/state`。
 
 ## 会话与 CSRF
 
@@ -68,7 +69,7 @@ feature/
 
 之后的每个请求都走 `PinnedTrustManager`：只接受叶子证书 SHA-256 等于固定指纹且证书在有效期内的链。指纹不一致时握手失败，客户端记录不匹配状态并映射为 `PinMismatch`，UI 提示重新确认指纹。
 
-登录成功后客户端会请求 `GET /api/security` 复核服务端上报的 `tls_fingerprint`；不一致时立即清会话并阻断。只读账号访问该接口得到 403，此时以首连捕获的指纹为准。
+登录成功后客户端请求 `GET /api/security`，从响应体的 `network.tls_fingerprint` 读取服务端上报的指纹并复核；字段缺失按服务端错误处理，不一致时立即清会话并阻断。只读账号访问该接口得到 403，此时以首连捕获的指纹为准。其它核对失败（超时、5xx）不会静默放行，登录页显示「无法核对服务端证书指纹」。
 
 主机名与证书不一致时允许继续，但面板列表与登录页会标注「主机名不匹配」，且该放行只对已固定指纹的面板生效。
 
@@ -80,7 +81,7 @@ feature/
 | --- | --- |
 | 401 | `Unauthorized` |
 | 403 且响应体含 CSRF | `Csrf` |
-| 其它 403 | `Forbidden` |
+| 其它 403 | `Forbidden(detail)`，保留服务端原因 |
 | 409 | `RestartLocked` |
 | 证书指纹不匹配 | `PinMismatch` |
 | 超时、连接失败、其它 TLS 失败 | `Network` |

@@ -42,6 +42,9 @@ class LoginViewModel(
 
     val panelName: String get() = panel.name
 
+    /** Keystore 是否可用，决定「记住口令」的实际含义。 */
+    val credentialsPersistent: Boolean get() = credentials.isPersistent
+
     fun setUsername(value: String) = _ui.update { it.copy(username = value, error = null) }
 
     fun setPassword(value: String) = _ui.update { it.copy(password = value, error = null) }
@@ -78,9 +81,16 @@ class LoginViewModel(
                 ApiError.Unauthorized -> _ui.update {
                     it.copy(loading = false, error = "登录状态无效，请重试")
                 }
-                // 只读账号无权读取 /api/security，此时以首连捕获的指纹为准。
-                is ApiError.Forbidden, ApiError.Csrf -> finishLogin(state.rememberPassword)
-                else -> finishLogin(state.rememberPassword)
+                // 只读账号的 403 已在 verifyServerPin 里按首连指纹放行并返回 null。
+                else -> {
+                    client.clearSession()
+                    _ui.update {
+                        it.copy(
+                            loading = false,
+                            error = "无法核对服务端证书指纹：${pinError.describe()}。请重试。",
+                        )
+                    }
+                }
             }
         }
     }

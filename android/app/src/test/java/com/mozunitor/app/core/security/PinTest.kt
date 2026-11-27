@@ -50,6 +50,22 @@ class PinTest {
     }
 
     @Test
+    fun `下一次校验重置不匹配标记`() {
+        val other = HeldCertificate.Builder()
+            .addSubjectAlternativeName("other.example")
+            .build()
+        val manager = PinnedTrustManager(TlsFingerprint.of(other.certificate))
+
+        assertThrows(CertificateException::class.java) {
+            manager.checkServerTrusted(arrayOf(held.certificate), "RSA")
+        }
+        assertTrue(manager.mismatchDetected)
+
+        manager.checkServerTrusted(arrayOf(other.certificate), "RSA")
+        assertFalse(manager.mismatchDetected)
+    }
+
+    @Test
     fun `空证书链被拒绝`() {
         val manager = PinnedTrustManager(TlsFingerprint.of(held.certificate))
         assertThrows(CertificateException::class.java) {

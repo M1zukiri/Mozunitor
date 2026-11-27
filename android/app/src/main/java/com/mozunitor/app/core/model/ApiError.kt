@@ -3,7 +3,9 @@ package com.mozunitor.app.core.model
 sealed interface ApiError {
     data object Unauthorized : ApiError
     data object Csrf : ApiError
-    data object Forbidden : ApiError
+
+    /** 403 但响应体不含 CSRF；[detail] 保留服务端给出的原因。 */
+    data class Forbidden(val detail: String? = null) : ApiError
     data object RestartLocked : ApiError
 
     /** 叶子证书 SHA-256 与固定值不一致，连接已阻断。 */
@@ -16,7 +18,7 @@ sealed interface ApiError {
 fun ApiError.describe(): String = when (this) {
     ApiError.Unauthorized -> "用户名或口令错误"
     ApiError.Csrf -> "CSRF 令牌失效，请重新登录"
-    ApiError.Forbidden -> "权限不足"
+    is ApiError.Forbidden -> detail?.takeIf { it.isNotBlank() }?.let { "权限不足：$it" } ?: "权限不足"
     ApiError.RestartLocked -> "服务正忙（重启锁未释放），请稍后重试"
     ApiError.PinMismatch -> "服务器证书指纹不匹配，连接已阻断"
     is ApiError.Network -> detail ?: "网络不可用"

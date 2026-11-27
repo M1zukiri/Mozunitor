@@ -14,7 +14,11 @@ object ApiErrorMapper {
     /** 服务端把 CSRF 失败与权限不足都返回 403，只能靠响应体里的 `CSRF` 区分。 */
     fun fromStatus(code: Int, body: String?): ApiError = when (code) {
         401 -> ApiError.Unauthorized
-        403 -> if (body?.contains("CSRF", ignoreCase = true) == true) ApiError.Csrf else ApiError.Forbidden
+        403 -> if (body?.contains("CSRF", ignoreCase = true) == true) {
+            ApiError.Csrf
+        } else {
+            ApiError.Forbidden(body?.trim()?.take(200)?.takeIf { it.isNotEmpty() })
+        }
         409 -> ApiError.RestartLocked
         else -> ApiError.Server(code, body?.takeIf { it.isNotBlank() }?.take(200))
     }

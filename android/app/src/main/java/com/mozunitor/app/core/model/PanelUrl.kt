@@ -3,14 +3,14 @@ package com.mozunitor.app.core.model
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
- * 面板基础地址。只接受 http/https；缺省 scheme 时补 https://。
- * 端口与路径前缀保留，供反向代理场景使用。
+ * 面板基础地址，只保留 scheme、host、port。
+ *
+ * 服务端 API 路由按根路径精确匹配，带路径前缀会 404，因此解析阶段直接拒绝。
  */
 data class PanelUrl(
     val scheme: String,
     val host: String,
     val port: Int,
-    val path: String,
 ) {
     val origin: String
         get() {
@@ -20,13 +20,12 @@ data class PanelUrl(
             return "$scheme://$hostPart$portPart"
         }
 
-    val baseUrl: String get() = origin + path
+    val baseUrl: String get() = origin
 
     val isSecure: Boolean get() = scheme == "https"
 
-    /** 在路径前缀之后拼接 API 路径，例如 https://host/mozu + /api/session/login。 */
     fun apiUrl(relativePath: String): String =
-        origin + path.trimEnd('/') + "/" + relativePath.trimStart('/')
+        origin + "/" + relativePath.trimStart('/')
 
     companion object {
         private val SCHEME_PREFIX = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*)://")
@@ -58,15 +57,11 @@ data class PanelUrl(
             if (url.query != null || url.fragment != null) {
                 return Result.failure(IllegalArgumentException("地址不能包含查询参数或片段"))
             }
+            if (url.encodedPath.isNotEmpty() && url.encodedPath != "/") {
+                return Result.failure(IllegalArgumentException("面板地址不能带路径前缀，服务端接口固定在根路径"))
+            }
 
-            return Result.success(
-                PanelUrl(
-                    scheme = url.scheme,
-                    host = url.host,
-                    port = url.port,
-                    path = url.encodedPath.trimEnd('/'),
-                ),
-            )
+            return Result.success(PanelUrl(url.scheme, url.host, url.port))
         }
     }
 }

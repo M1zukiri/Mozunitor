@@ -1,6 +1,7 @@
 package com.mozunitor.app.core.network
 
 import com.mozunitor.app.core.model.ApiError
+import com.mozunitor.app.core.model.describe
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -19,8 +20,15 @@ class ApiErrorMapperTest {
     @Test
     fun `403 按响应体区分 CSRF 与权限不足`() {
         assertEquals(ApiError.Csrf, ApiErrorMapper.fromStatus(403, "缺少或错误的 CSRF token"))
-        assertEquals(ApiError.Forbidden, ApiErrorMapper.fromStatus(403, "权限不足"))
-        assertEquals(ApiError.Forbidden, ApiErrorMapper.fromStatus(403, null))
+        assertEquals(ApiError.Forbidden("权限不足"), ApiErrorMapper.fromStatus(403, "权限不足"))
+        assertEquals(ApiError.Forbidden(null), ApiErrorMapper.fromStatus(403, null))
+    }
+
+    @Test
+    fun `403 保留服务端原因并去掉首尾空白`() {
+        val error = ApiErrorMapper.fromStatus(403, "  仅管理员可访问  ") as ApiError.Forbidden
+        assertEquals("仅管理员可访问", error.detail)
+        assertEquals("权限不足：仅管理员可访问", error.describe())
     }
 
     @Test

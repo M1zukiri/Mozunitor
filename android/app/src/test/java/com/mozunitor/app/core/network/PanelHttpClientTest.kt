@@ -56,7 +56,9 @@ class PanelHttpClientTest {
         .addHeader("Set-Cookie", "mozu_session=abc; Path=/; HttpOnly; SameSite=Strict")
         .setBody(
             """{"ok":true,"scope":"admin","csrf":"csrf-1",""" +
-                """"node":{"id":"n1","name":"M1"},"account":"m1","version":"1.3.13"}""",
+                """"node":{"id":"n1","name":"M1"},""" +
+                """"account":{"exists":true,"created":1730000000.5,"rotated":0.0,"username_len":3},""" +
+                """"version":"1.3.13"}""",
         )
 
     @Test
@@ -124,7 +126,7 @@ class PanelHttpClientTest {
         server.enqueue(loginSuccess())
         server.enqueue(
             MockResponse().setResponseCode(200)
-                .setBody("""{"tls_fingerprint":"$fingerprint"}"""),
+                .setBody("""{"network":{"tls_fingerprint":"$fingerprint"},"version":"1.3.13"}"""),
         )
         val client = PanelHttpClient(panel(), json)
         client.login("m1", "pw-good")
@@ -138,13 +140,28 @@ class PanelHttpClientTest {
         server.enqueue(loginSuccess())
         server.enqueue(
             MockResponse().setResponseCode(200)
-                .setBody("""{"tls_fingerprint":"${"ab".repeat(32)}"}"""),
+                .setBody("""{"network":{"tls_fingerprint":"${"ab".repeat(32)}"}}"""),
         )
         val client = PanelHttpClient(panel(), json)
         client.login("m1", "pw-good")
 
         assertEquals(ApiError.PinMismatch, client.verifyServerPin())
         assertEquals(SessionState.Error(ApiError.PinMismatch), client.session.value)
+    }
+
+    @Test
+    fun `安全接口缺少指纹时按服务端错误处理`() = runBlocking {
+        server.enqueue(loginSuccess())
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"network":{"enabled":true},"version":"1.3.13"}"""),
+        )
+        val client = PanelHttpClient(panel(), json)
+        client.login("m1", "pw-good")
+
+        val error = client.verifyServerPin()
+        assertTrue(error is ApiError.Server)
+        assertTrue(client.session.value is SessionState.Error)
     }
 
     @Test

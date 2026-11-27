@@ -3,6 +3,7 @@ package com.mozunitor.app.core.network
 import com.mozunitor.app.core.auth.LoginRequest
 import com.mozunitor.app.core.auth.LoginResponse
 import com.mozunitor.app.core.auth.SessionInfo
+import com.mozunitor.app.core.auth.reportedTlsFingerprint
 import com.mozunitor.app.core.model.ApiError
 import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.model.PanelUrl
@@ -18,8 +19,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -126,17 +125,21 @@ class PanelHttpClient(
                     }
                     !outcome.isSuccessful -> outcome.error()
                     else -> {
-                        val reported = runCatching {
-                            json.parseToJsonElement(outcome.body ?: "{}")
-                                .jsonObject["tls_fingerprint"]?.jsonPrimitive?.content
-                        }.getOrNull()
+                        val reported = reportedTlsFingerprint(json, outcome.body ?: "")
                         val normalized = reported?.let(TlsFingerprint::normalize)
-                        if (normalized == null || !TlsFingerprint.matches(panel.certSha256, normalized)) {
-                            clearSession()
-                            _session.value = SessionState.Error(ApiError.PinMismatch)
-                            ApiError.PinMismatch
-                        } else {
-                            null
+                        when {
+                            normalized == null -> {
+                                clearSession()
+                                val error = ApiError.Server(outcome.code, "安全接口未返回证书指纹")
+                                _session.value = SessionState.Error(error)
+                                error
+                            }
+                            !TlsFingerprint.matches(panel.certSha256, normalized) -> {
+                                clearSession()
+                                _session.value = SessionState.Error(ApiError.PinMismatch)
+                                ApiError.PinMismatch
+                            }
+                            else -> null
                         }
                     }
                 }

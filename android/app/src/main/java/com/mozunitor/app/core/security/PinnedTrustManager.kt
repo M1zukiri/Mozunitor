@@ -22,6 +22,7 @@ class PinnedTrustManager(private val pin: String) : X509TrustManager {
     }
 
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+        mismatchDetected = false
         if (chain.isNullOrEmpty()) {
             throw CertificateException("服务器未提供证书链")
         }
