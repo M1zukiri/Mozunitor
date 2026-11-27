@@ -1,0 +1,293 @@
+package com.mozunitor.app.core.device
+
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.security.MessageDigest
+import java.util.Base64
+
+class LocalOpExecutorTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private fun executor(): LocalOpExecutor =
+        LocalOpExecutor(tmp.root, "dev_test000001", "测试节点")
+
+    private fun params(
+        path: String,
+        share: String = LocalOpExecutor.DEFAULT_SHARE_ID,
+        block: JsonObjectBuilder.() -> Unit = {},
+    ): JsonObject = buildJsonObject {
+        put("share", share)
+        put("path", path)
+        block()
+    }
+
+    private fun writeParams(path: String, offset: Long, total: Long, data: ByteArray): JsonObject =
+        buildJsonObject {
+            put("share", LocalOpExecutor.DEFAULT_SHARE_ID)
+            put("path", path)
+            put("offset", offset)
+            put("total", total)
+            put("data", Base64.getEncoder().encodeToString(data))
+        }
+
+    private fun failCode(reply: LocalOpExecutor.OpReply): String =
+        reply.payload["code"]!!.jsonPrimitive.content
+
+    private fun assertFailure(reply: LocalOpExecutor.OpReply, expected: String) {
+        assertEquals(false, reply.payload["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(expected, failCode(reply))
+        assertTrue(reply.payload["error"]!!.jsonPrimitive.content.isNotBlank())
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    @Test
+    fun `拒绝越界与不安全路径`() = runBlocking {
+        val executor = executor()
+        val bad = listOf(
+            "..",
+            "../x",
+            "a/../b",
+            "a\\b",
+            "C:\\temp\\x",
+            "C:/temp/x",
+            "/etc/passwd",
+            "\\\\server\\share",
+            "nul\u0000byte",
+        )
+        for (path in bad) {
+            val reply = executor.execute("list", params(path))
+            assertFalse("path=$path 不应成功", reply.payload["ok"]!!.jsonPrimitive.boolean)
+            assertEquals("path=$path 的拒绝码", "E_TRAVERSAL", failCode(reply))
+        }
+    }
+
+    @Test
+    fun `空路径就是共享根`() = runBlocking {
+        val reply = executor().execute("list", params(""))
+        assertEquals(true, reply.payload["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(0, reply.payload["entries"]!!.jsonArray.size)
+    }
+
+    @Test
+    fun `share 不匹配被拒绝`() = runBlocking {
+        val reply = executor().execute("list", params("", share = "ffff"))
+        assertFailure(reply, "E_TRAVERSAL")
+        assertTrue(reply.payload["error"]!!.jsonPrimitive.content.contains("共享"))
+    }
+
+    @Test
+    fun `hello 与 shares 形状`() = runBlocking {
+        val executor = executor()
+        val hello = executor.execute("hello", buildJsonObject { })
+        assertEquals(true, hello.payload["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(1, hello.payload["proto"]!!.jsonPrimitive.int)
+        assertEquals(1, hello.payload["fileshare"]!!.jsonPrimitive.int)
+        assertEquals("dev_test000001", hello.payload["node"]!!.jsonObject["id"]!!.jsonPrimitive.content)
+
+        val shares = executor.execute("shares", buildJsonObject { })
+        val rows = shares.payload["shares"]!!.jsonArray
+        assertEquals(1, rows.size)
+        val row = rows[0].jsonObject
+        assertEquals(LocalOpExecutor.DEFAULT_SHARE_ID, row["id"]!!.jsonPrimitive.content)
+        assertEquals("write", row["access"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `1 MiB 写入读取与 sha256 一致`() = runBlocking {
+        val executor = executor()
+        val bytes = ByteArray(1 shl 20) { (it * 13 + 7).toByte() }
+        val written = executor.execute("write", writeParams("big.bin", 0L,bytes.size.toLong(), bytes))
+        assertEquals(true, written.payload["done"]!!.jsonPrimitive.boolean)
+        assertEquals(bytes.size.toLong(), written.payload["offset"]!!.jsonPrimitive.long)
+
+        val read = executor.execute(
+            "read",
+            buildJsonObject {
+                put("share", LocalOpExecutor.DEFAULT_SHARE_ID)
+                put("path", "big.bin")
+                put("offset", 0)
+                put("len", 1 shl 20)
+            },
+        )
+        assertArrayEquals(bytes, read.data)
+        assertEquals(bytes.size, read.payload["size"]!!.jsonPrimitive.int)
+        assertEquals(bytes.size, read.payload["body"]!!.jsonPrimitive.int)
+        assertEquals(true, read.payload["eof"]!!.jsonPrimitive.boolean)
+
+        val hash = executor.execute("hash", params("big.bin"))
+        assertEquals(sha256Hex(bytes), hash.payload["sha256"]!!.jsonPrimitive.content)
+        assertEquals(bytes.size.toLong(), hash.payload["size"]!!.jsonPrimitive.long)
+    }
+
+    @Test
+    fun `分片写入在最后一帧完成`() = runBlocking {
+        val executor = executor()
+        val total = 600 * 1024
+        val first = ByteArray(512 * 1024) { (it % 251).toByte() }
+        val second = ByteArray(total - first.size) { (it % 199).toByte() }
+
+        val firstReply = executor.execute("write", writeParams("chunk.bin", 0L,total.toLong(), first))
+        assertEquals(false, firstReply.payload["done"]!!.jsonPrimitive.boolean)
+        assertEquals(512 * 1024L, firstReply.payload["offset"]!!.jsonPrimitive.long)
+
+        val secondReply = executor.execute(
+            "write",
+            writeParams("chunk.bin", first.size.toLong(), total.toLong(), second),
+        )
+        assertEquals(true, secondReply.payload["done"]!!.jsonPrimitive.boolean)
+
+        val read = executor.execute(
+            "read",
+            buildJsonObject {
+                put("share", LocalOpExecutor.DEFAULT_SHARE_ID)
+                put("path", "chunk.bin")
+                put("offset", 0)
+                put("len", total)
+            },
+        )
+        assertArrayEquals(first + second, read.data)
+        assertFalse(File(tmp.root, "chunk.bin.mozu-part").exists())
+    }
+
+    @Test
+    fun `mkdir list stat move delete 流程`() = runBlocking {
+        val executor = executor()
+        assertEquals(true, executor.execute("mkdir", params("docs")).payload["ok"]!!.jsonPrimitive.boolean)
+        executor.execute("write", writeParams("docs/a.txt", 0L, 3L, "abc".toByteArray()))
+
+        val list = executor.execute("list", params("docs"))
+        val entries = list.payload["entries"]!!.jsonArray
+        assertEquals(1, entries.size)
+        val row = entries[0].jsonObject
+        assertEquals("a.txt", row["name"]!!.jsonPrimitive.content)
+        assertEquals(false, row["dir"]!!.jsonPrimitive.boolean)
+        assertEquals(3L, row["size"]!!.jsonPrimitive.long)
+
+        val stat = executor.execute("stat", params("docs/a.txt"))
+        val entry = stat.payload["entry"]!!.jsonObject
+        assertEquals("a.txt", entry["name"]!!.jsonPrimitive.content)
+        assertEquals(3L, entry["size"]!!.jsonPrimitive.long)
+
+        val dirStat = executor.execute("stat", params("docs"))
+        val dirEntry = dirStat.payload["entry"]!!.jsonObject
+        assertEquals(true, dirEntry["dir"]!!.jsonPrimitive.boolean)
+        assertEquals(0L, dirEntry["size"]!!.jsonPrimitive.long)
+
+        val moved = executor.execute(
+            "move",
+            buildJsonObject {
+                put("share", LocalOpExecutor.DEFAULT_SHARE_ID)
+                put("path", "docs/a.txt")
+                put("to", "docs/b.txt")
+            },
+        )
+        assertEquals(true, moved.payload["ok"]!!.jsonPrimitive.boolean)
+        assertFailure(executor.execute("stat", params("docs/a.txt")), "E_NOTFOUND")
+        assertEquals("b.txt", executor.execute("stat", params("docs/b.txt")).payload["entry"]!!.jsonObject["name"]!!.jsonPrimitive.content)
+
+        assertEquals(true, executor.execute("delete", params("docs/b.txt")).payload["ok"]!!.jsonPrimitive.boolean)
+        assertFailure(executor.execute("delete", params("docs/b.txt")), "E_NOTFOUND")
+
+        executor.execute("mkdir", params("docs/sub"))
+        assertFailure(executor.execute("delete", params("docs")), "E_IO")
+        assertEquals(true, executor.execute("delete", params("docs/sub")).payload["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(true, executor.execute("delete", params("docs")).payload["ok"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun `manifest 跳过 sync 且按路径排序`() = runBlocking {
+        val executor = executor()
+        File(tmp.root, "sub").mkdirs()
+        File(tmp.root, "a.txt").writeText("a")
+        File(tmp.root, "sub/x.txt").writeText("xx")
+        File(tmp.root, ".sync").mkdirs()
+        File(tmp.root, ".sync/state.json").writeText("{}")
+        File(tmp.root, "sub/.sync").mkdirs()
+        File(tmp.root, "sub/.sync/y").writeText("y")
+
+        val reply = executor.execute("manifest", params(""))
+        val entries = reply.payload["entries"]!!.jsonArray
+        val paths = entries.map { it.jsonObject["path"]!!.jsonPrimitive.content }
+        assertEquals(listOf("a.txt", "sub/x.txt"), paths)
+        assertEquals(false, reply.payload["truncated"]!!.jsonPrimitive.boolean)
+
+        val capped = executor.execute("manifest", params("") { put("limit", 1) })
+        assertEquals(1, capped.payload["entries"]!!.jsonArray.size)
+        assertEquals(true, capped.payload["truncated"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun `错误路径与参数返回 mozf1 错误码`() = runBlocking {
+        val executor = executor()
+        executor.execute("mkdir", params("docs"))
+
+        assertFailure(executor.execute("list", params("ghost")), "E_NOTFOUND")
+        assertFailure(executor.execute("stat", params("ghost")), "E_NOTFOUND")
+        assertFailure(executor.execute("read", params("docs")), "E_NOTFOUND")
+        assertFailure(executor.execute("hash", params("docs")), "E_NOTFOUND")
+        assertFailure(executor.execute("write", writeParams("ghost/a.bin", 0L, 1L, ByteArray(1))), "E_NOTFOUND")
+        assertFailure(
+            executor.execute(
+                "write",
+                buildJsonObject {
+                    put("share", LocalOpExecutor.DEFAULT_SHARE_ID)
+                    put("path", "huge.bin")
+                    put("offset", 0)
+                    put("total", 2)
+                    put("data", Base64.getEncoder().encodeToString(ByteArray(3)))
+                },
+            ),
+            "E_LIMIT",
+        )
+        assertFailure(executor.execute("move", params("ghost")), "E_NOTFOUND")
+        assertFailure(executor.execute("part", buildJsonObject { }), "E_OP")
+    }
+
+    @Test
+    fun `未知方法返回 E_OP`() = runBlocking {
+        val reply = executor().execute("manifest_sig", params(""))
+        assertFailure(reply, "E_OP")
+    }
+
+    @Test
+    fun `read 的 len 缺省按 1 MiB 处理`() = runBlocking {
+        val executor = executor()
+        val bytes = ByteArray(10) { it.toByte() }
+        executor.execute("write", writeParams("small.bin", 0L,bytes.size.toLong(), bytes))
+        val read = executor.execute(
+            "read",
+            buildJsonObject {
+                put("share", LocalOpExecutor.DEFAULT_SHARE_ID)
+                put("path", "small.bin")
+                put("offset", 0)
+            },
+        )
+        assertArrayEquals(bytes, read.data)
+        assertEquals(nextOffset(bytes.size), read.payload["body"]!!.jsonPrimitive.int)
+    }
+
+    private fun nextOffset(size: Int): Int = size
+}

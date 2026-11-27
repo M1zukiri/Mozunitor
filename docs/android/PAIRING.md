@@ -1,0 +1,134 @@
+# Android 设备配对与本地文件桥
+
+手机作为文件提供方：在面板里配对一次，拿一枚绑定设备的 `mozd_` 令牌；之后手机主动长轮询 `/api/device/channel`，领取桌面下发的 mozf1 op，在应用私有目录里执行并分片回报。手机不监听端口，也不接受入站连接。
+
+## 配对前提
+
+- 面板已固定 TLS 指纹（`PanelConfig.certSha256`）。配对复用固定连接，不再做一次 TOFU；没有指纹的面板直接拒绝配对。
+- 发起配对需要 admin scope；只读账号在登录步骤被拒绝。
+- 面板地址走 `PanelUrl` 的根路径规则。`pair/start` 与 `devices/revoke` 要求 admin 会话、CSRF 与 `Content-Type: application/json`；`pair/complete` 在服务端声明为 `listener=network`，从本地管理面调用会返回 403，手机必须走网络入口。完成配对靠一次性配对码，不需要会话。
+
+## 三步配对
+
+| 步骤 | 请求 | 使用的响应字段 |
+| --- | --- | --- |
+| 登录 | `POST /api/session/login`，`{"username","password"}` | `csrf`、`scope` |
+| 发起 | `POST /api/pair/start`，`{}` | `code`、`pair.fingerprint` |
+| 完成 | `POST /api/pair/complete`，`{"code","name","fingerprint"}` | `device.id`、`device.name`、`token` |
+
+`PairingClient` 持有独立的 `MemoryCookieJar` 与 CSRF 引用，不复用登录页的会话；配对结束后这份会话即丢弃。
+
+- 登录后要求 `ok`、`csrf` 非空、`scope == "admin"`。口令错误返回 401，界面显示「登录失败：…」。
+- `pair/start` 返回的 `pair.fingerprint` 先规范化，再与本地固定指纹比对。缺失或不一致都按 `PinMismatch` 中止，配对码不落地；界面显示「发起配对失败：服务器证书指纹不匹配，连接已阻断」。
+- 配对码由服务端一次性签发，过期或重复使用返回 403（「配对码不正确或已过期」）；请求过频返回 429。两者都带步骤前缀显示。
+- `pair/complete` 的 `fingerprint` 填本地固定值，服务端据此记录设备。响应必须 `ok`、`token` 以 `mozd_` 开头、`device.id` 以 `dev_` 开头，否则按服务端错误处理。
+- 设备名去空白，空值回落到「Android 设备」。
+- 成功后先把 `DeviceCredentials` 写入令牌存储，再启动通道；界面提示「配对成功，设备令牌已加密保存」。
+
+口令来源：输入框优先；留空时读取面板已保存的口令（与登录页共用 `CredentialStore`）。勾选「记住口令」且本次输入了口令时才写回，避免把读取到的旧口令重复保存。口令不进入 `DeviceCredentials`，也不写日志。
+
+## 设备令牌
+
+- 形态 `mozd_…`，与 `dev_…` 设备 id 绑定；只放在 `Authorization: Bearer` 请求头。
+- `DeviceTokenStore` 使用 `EncryptedSharedPreferences`（文件名 `mozunitor_device_tokens`）与 `MasterKey`（AES256_GCM），键为 `device:<panelId>:<deviceId>`，值为序列化后的 `DeviceCredentials`（面板 id/名称、地址、固定指纹、设备 id/名称、令牌、创建时间）。
+- Keystore 不可用时退化为进程内存储，`isPersistent == false`；界面显示「本机 Keystore 不可用，令牌只能保存在内存中，重启后需要重新配对」。
+- 界面只显示令牌前 4 位（`tokenPreview`，即 `mozd…`），完整令牌不进入界面、日志、错误消息或通道状态。
+- 「忘记」只删除本机记录并停止对应通道。服务端令牌仍然有效，需要在面板侧通过 `POST /api/devices/revoke`（`{"id": "dev_…"}`，设备列表见 `GET /api/devices`）吊销；吊销后通道收到 401/403 转入「令牌失效」，重新配对才能恢复。
+
+## 通道客户端
+
+`DeviceBridge` 持有一条长轮询任务：
+
+- 用固定指纹重建 `OkHttpClient`（无 Cookie），读超时 40 秒，覆盖服务端 25 秒 hold。
+- 每条连接生成一个 `ch-` 加 16 位十六进制的通道 id；重连换新 id。
+- 共享根是应用私有目录 `filesDir/bridge`，启动时创建；创建失败直接置为 FAILED，不启动任务。
+- `start` 先停旧任务；旧任务晚到的状态通过 `channelClient === client` 判断后丢弃。`stop` 只取消协程，客户端在 `finally` 里用 `NonCancellable` 发一次 `{"close": true}`。
+
+请求形态与 `docs/android/CHANNEL.md` 一致：
+
+| 形态 | 请求体 | 响应 |
+| --- | --- | --- |
+| 领取 | `{"channel","wait":25,"device_id"}` | `{"op":{…}}` 或 `{}` |
+| 回报 | `{"result":{…}}` | `{"ok":true}` |
+| 关闭 | `{"close":true,"channel"}` | `{"ok":true}` |
+
+- 单次请求体上限 2 MiB；`wait` 夹在 0–25 秒。
+- 结果数据按 512 KiB 切片，首片带 `payload`，各片 `total` 相同，末片 `final: true`；单条结果累计不超过 32 MiB，`payload` 不超过 512 KiB。
+- 无数据的成功结果只发一帧 `total: 0`、`final: true`。
+- 失败结果发一帧 `ok: false` + `error:{code,message}`，不带 `data`，`total: 0`、`final: true`。
+
+状态机在界面上的阶段：空闲、启动中、等待任务、执行任务、重试中、令牌失效、已停止。状态里只累计轮询次数、执行次数、最近方法与耗时；`lastError` 截断到 200 字符显示。
+
+### 退避与终止
+
+| 情况 | 处理 |
+| --- | --- |
+| 网络异常 | 换通道，退避从 1 秒翻倍到 30 秒 |
+| 429 | 按 `Retry-After` 等待，夹在 1–30 秒 |
+| 409 `E_RECONNECT` | 换通道，200 毫秒后重试 |
+| 409 `E_NOOP` | 500 毫秒后继续领取 |
+| 200 但响应形状非法 | 500 毫秒后重试 |
+| 其它 4xx/5xx | 按指数退避重试 |
+| 401/403 | 停止循环，阶段置为「令牌失效」 |
+| 回报网络异常 | 最多重试 2 次（200/400 毫秒），仍失败则丢弃该 op 的剩余分片 |
+| 回报 400/409/413 | 丢弃剩余分片，不重发同一片 |
+| 回报 401/403 | 停止循环 |
+
+## 本地 op 白名单
+
+只实现 brief 要求的子集；`part`、`manifest_sig`、`manifest_page` 等未列出的方法返回 `E_OP`。
+
+| 方法 | 参数 | 成功结果 |
+| --- | --- | --- |
+| `hello` | 无 | `proto`、`fileshare`、`node:{id,name}` |
+| `shares` | 无 | `shares:[{id,name,access,error}]` |
+| `list` / `list_dir` | `share`、`path` | `entries:[{name,dir,size,mtime_ns}]` |
+| `stat` | `share`、`path` | `entry:{name,dir,size,mtime_ns}` |
+| `read` | `share`、`path`、`offset`、`len` | `payload:{body,size,eof}` + `data` |
+| `write` | `share`、`path`、`offset`、`total`、`data` | `offset`、`done` |
+| `mkdir` | `share`、`path` | 空对象 |
+| `move` | `share`、`path`、`to` | 空对象 |
+| `delete` | `share`、`path` | 空对象 |
+| `hash` / `sha256` | `share`、`path` | `sha256`、`size` |
+| `manifest` | `share`、`path`、可选 `limit` | `entries:[{path,dir,size,mtime_ns}]`、`truncated` |
+
+只广告一个共享：id `a10001`、名称「本机文件」、`access: write`、`error: null`。`share` 不等于该 id 时按 `E_TRAVERSAL` 拒绝。
+
+- 列表最多 5000 条，目录在前、按小写名排序，跳过符号链接。
+- `read` 的 `len` 缺省与上限都是 1 MiB（`MAX_CHUNK`），`offset` 夹到文件末尾，返回实际读到的字节。
+- `write` 的块解码后不超过 1 MiB。数据先写 `<目标>.mozu-part`，`offset == 0` 时截断重来；`total > 0` 且 `offset + size >= total`，或 `offset == 0 && total == 0 && data` 为空时，用 `REPLACE_EXISTING` 原子替换目标。目标目录不存在报 `E_NOTFOUND`。
+- `mkdir` 幂等；同名文件的存在报 `E_IO`。
+- `move` 覆盖已存在的目标，目标目录必须存在。
+- `delete` 只删单层，目录非空时报 `E_IO`。
+- `hash` 流式读取 SHA-256，不在内存里整文件加载。
+- `manifest` 递归收集文件，跳过 `.sync` 目录与符号链接，路径用 `/` 分隔；默认上限 20000 条，达到上限时置 `truncated: true`。
+
+### 路径校验
+
+`SharePaths.resolve` 在拼接前拒绝：
+
+| 输入 | 结果 |
+| --- | --- |
+| 含 NUL | `E_TRAVERSAL` |
+| 含 `\` | `E_TRAVERSAL` |
+| 以 `/` 开头 | `E_TRAVERSAL` |
+| 盘符前缀（`X:`） | `E_TRAVERSAL` |
+| 含 `.` 或 `..` 段（含 `a/../b`） | `E_TRAVERSAL` |
+| 规范路径落在共享根之外 | `E_TRAVERSAL` |
+
+空路径表示共享根。校验用 `canonicalFile` 复核，越界直接报错，不静默裁剪成根内路径。
+
+## 失败语义
+
+op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, error}`，通道把它作为 `ok:false` 的结果帧发回，桌面按 mozf1 错误码处理。
+
+| 代码 | 场景 |
+| --- | --- |
+| `E_TRAVERSAL` | 恶意路径、越界路径、`share` 不匹配 |
+| `E_SHAPE` | 参数类型不对、`data` 不是合法 base64 |
+| `E_NOTFOUND` | 路径或目标目录不存在 |
+| `E_LIMIT` | 读写长度、清单条数超限 |
+| `E_IO` | 权限、磁盘、删除非空目录等 IO 失败 |
+| `E_OP` | 不在白名单内的 op |
+
+通道级失败：401/403 需要重新配对；429 只退避；`E_RECONNECT`/`E_NOOP` 属于协议内重试。分片被 400/413 拒绝后不能重发同一片——该 op 的结果已无法按 offset 装配，客户端丢弃剩余分片，桌面侧按超时处理。
