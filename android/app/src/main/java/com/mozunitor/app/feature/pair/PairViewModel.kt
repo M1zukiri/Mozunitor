@@ -47,6 +47,9 @@ class PairViewModel(
     private val _devices = MutableStateFlow<List<DeviceCredentials>>(emptyList())
     val devices: StateFlow<List<DeviceCredentials>> = _devices.asStateFlow()
 
+    /** 桥层记录的被拒凭据，配对页重建后仍能看到失效卡片。 */
+    val invalidDevices: StateFlow<List<DeviceCredentials>> = bridge.rejected
+
     private val _persistent = MutableStateFlow(true)
     val persistent: StateFlow<Boolean> = _persistent.asStateFlow()
 
@@ -121,6 +124,7 @@ class PairViewModel(
             when (result) {
                 is PairingResult.Success -> {
                     withContext(Dispatchers.IO) { store.save(result.credentials) }
+                    bridge.clearRejected(result.credentials.panelId, result.credentials.deviceId)
                     _devices.value = withContext(Dispatchers.IO) { store.list() }
                     _persistent.value = withContext(Dispatchers.IO) { store.isPersistent }
                     bridge.start(result.credentials)
@@ -159,6 +163,7 @@ class PairViewModel(
     fun forget(credentials: DeviceCredentials) {
         viewModelScope.launch {
             if (bridge.active.value?.deviceId == credentials.deviceId) bridge.stop()
+            bridge.clearRejected(credentials.panelId, credentials.deviceId)
             withContext(Dispatchers.IO) {
                 store.remove(credentials.panelId, credentials.deviceId)
             }
@@ -200,4 +205,34 @@ internal fun shouldStopChannel(
     devices: List<DeviceCredentials>,
 ): Boolean = active != null && devices.none {
     it.panelId == active.panelId && it.deviceId == active.deviceId
+}
+
+internal fun sameDevice(a: DeviceCredentials, b: DeviceCredentials): Boolean =
+    a.panelId == b.panelId && a.deviceId == b.deviceId
+
+internal data class DeviceRowState(
+    val credentials: DeviceCredentials,
+    val running: Boolean,
+    val tokenInvalid: Boolean,
+) {
+    val canStart: Boolean get() = !running && !tokenInvalid
+    val canStop: Boolean get() = running
+}
+
+internal fun deviceRows(
+    devices: List<DeviceCredentials>,
+    invalidDevices: List<DeviceCredentials>,
+    active: DeviceCredentials?,
+): List<DeviceRowState> {
+    val rows = devices.map { device ->
+        DeviceRowState(
+            credentials = device,
+            running = active != null && sameDevice(active, device),
+            tokenInvalid = false,
+        )
+    }
+    val invalid = invalidDevices
+        .filter { item -> devices.none { sameDevice(it, item) } }
+        .map { DeviceRowState(credentials = it, running = false, tokenInvalid = true) }
+    return rows + invalid
 }

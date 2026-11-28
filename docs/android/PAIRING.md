@@ -29,7 +29,7 @@
 - 形态 `mozd_…`，与 `dev_…` 设备 id 绑定；只放在 `Authorization: Bearer` 请求头。
 - `DeviceTokenStore` 使用 `EncryptedSharedPreferences`（文件名 `mozunitor_device_tokens`）与 `MasterKey`（AES256_GCM），键为 `device:<panelId>:<deviceId>`，值为序列化后的 `DeviceCredentials`（面板 id/名称、地址、固定指纹、设备 id/名称、令牌、创建时间）。
 - Keystore 不可用、读取或写入抛异常时退化为进程内存储（`isPersistent == false`），之后仍可从内存保存与读取；界面显示「本机 Keystore 不可用，令牌只能保存在内存中，重启后需要重新配对」。
-- 令牌失效会实时反映到配对页：`DeviceTokenStore.version` 在保存、移除或降级后自增，配对页订阅它并重读列表，去掉已失效的设备、停掉仍在用它的通道。
+- 令牌失效会实时反映到配对页：`DeviceTokenStore.version` 在保存、移除或降级后自增，配对页订阅它并重读列表，停掉仍在用它的通道。通道因 401/403 终止时，`DeviceBridge` 在 IO 线程删除该设备的本地令牌（同一通道只删一次），并把被拒凭据记入进程内的 `rejected` 事件；配对页据此保留一张「设备令牌已失效，请重新配对」的卡片、只留「忘记」，重新配对或点击「忘记」后清除。该事件在令牌删除后仍保留，配对页之后才打开也能显示。网络错误、429、409 重连与证书错误不删令牌。
 - 界面只显示令牌前 4 位（`tokenPreview`，即 `mozd…`），完整令牌不进入界面、日志、错误消息或通道状态。
 - 「忘记」只删除本机记录并停止对应通道。服务端令牌仍然有效，需要在面板侧通过 `POST /api/devices/revoke`（`{"id": "dev_…"}`，设备列表见 `GET /api/devices`）吊销；吊销后通道收到 401/403 转入「已阻断」（`FAILED`），重新配对才能恢复。
 
@@ -138,7 +138,7 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 | `E_IO` | 权限、磁盘、删除非空目录等 IO 失败 |
 | `E_OP` | 不在白名单内的 op |
 
-通道级失败：401/403 需要重新配对；429 只退避；`E_RECONNECT`/`E_NOOP` 属于协议内重试。分片被 400/413 拒绝后不能重发同一片——该 op 的结果已无法按 offset 装配，客户端丢弃剩余分片，桌面侧按超时处理。
+通道级失败：401/403 需要重新配对（本地令牌由 `DeviceBridge` 自动删除）；429 只退避；`E_RECONNECT`/`E_NOOP` 属于协议内重试。分片被 400/413 拒绝后不能重发同一片——该 op 的结果已无法按 offset 装配，客户端丢弃剩余分片，桌面侧按超时处理。
 
 ## 生产分派
 

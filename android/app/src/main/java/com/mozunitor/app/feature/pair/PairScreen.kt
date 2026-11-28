@@ -64,6 +64,7 @@ fun PairScreen(
     )
     val panels by viewModel.panels.collectAsStateWithLifecycle()
     val devices by viewModel.devices.collectAsStateWithLifecycle()
+    val invalidDevices by viewModel.invalidDevices.collectAsStateWithLifecycle()
     val persistent by viewModel.persistent.collectAsStateWithLifecycle()
     val ui by viewModel.ui.collectAsStateWithLifecycle()
     val channel by viewModel.channel.collectAsStateWithLifecycle()
@@ -102,8 +103,7 @@ fun PairScreen(
             ) {
                 item {
                     DevicesCard(
-                        devices = devices,
-                        active = active,
+                        rows = deviceRows(devices, invalidDevices, active),
                         onStart = viewModel::startChannel,
                         onStop = viewModel::stopChannel,
                         onForget = viewModel::forget,
@@ -141,8 +141,7 @@ fun PairScreen(
 
 @Composable
 private fun DevicesCard(
-    devices: List<DeviceCredentials>,
-    active: DeviceCredentials?,
+    rows: List<DeviceRowState>,
     onStart: (DeviceCredentials) -> Unit,
     onStop: () -> Unit,
     onForget: (DeviceCredentials) -> Unit,
@@ -156,20 +155,19 @@ private fun DevicesCard(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("已配对设备", style = MaterialTheme.typography.titleMedium)
-            if (devices.isEmpty()) {
+            if (rows.isEmpty()) {
                 Text(
                     "还没有设备。配对成功后令牌会加密保存在本机，并立即开始接收任务。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                devices.forEach { device ->
+                rows.forEach { row ->
                     DeviceRow(
-                        device = device,
-                        running = active?.deviceId == device.deviceId,
-                        onStart = { onStart(device) },
+                        row = row,
+                        onStart = { onStart(row.credentials) },
                         onStop = onStop,
-                        onForget = { onForget(device) },
+                        onForget = { onForget(row.credentials) },
                     )
                 }
             }
@@ -179,12 +177,12 @@ private fun DevicesCard(
 
 @Composable
 private fun DeviceRow(
-    device: DeviceCredentials,
-    running: Boolean,
+    row: DeviceRowState,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onForget: () -> Unit,
 ) {
+    val device = row.credentials
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -200,29 +198,44 @@ private fun DeviceRow(
                 )
             }
             Text(
-                if (running) "运行中" else "已停止",
+                when {
+                    row.tokenInvalid -> "令牌失效"
+                    row.running -> "运行中"
+                    else -> "已停止"
+                },
                 style = MaterialTheme.typography.labelMedium,
-                color = if (running) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
+                color = when {
+                    row.tokenInvalid -> MaterialTheme.colorScheme.error
+                    row.running -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
             )
         }
         Text(
-            "令牌 ${device.tokenPreview} · ${formatTime(device.createdAt)}",
+            if (row.tokenInvalid) {
+                "本地令牌已移除 · ${formatTime(device.createdAt)}"
+            } else {
+                "令牌 ${device.tokenPreview} · ${formatTime(device.createdAt)}"
+            },
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (row.tokenInvalid) {
+            Text(
+                "设备令牌已失效，请重新配对",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
         ) {
             TextButton(onClick = onForget) { Text("忘记") }
-            if (running) {
+            if (row.canStop) {
                 TextButton(onClick = onStop) { Text("停止") }
-            } else {
+            } else if (row.canStart) {
                 TextButton(onClick = onStart) { Text("启动通道") }
             }
         }

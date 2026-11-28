@@ -102,6 +102,7 @@ class DeviceChannelClientTest {
         assertTrue("429 后应等待约 1 秒再领取，实测 ${gap}ms", gap >= 800)
         assertEquals("/api/device/channel", second!!.path)
         assertTrue(statuses.any { it.phase == ChannelPhase.RETRYING })
+        assertTrue(statuses.none { it.tokenRejected })
     }
 
     @Test
@@ -131,8 +132,46 @@ class DeviceChannelClientTest {
 
         assertTrue(statuses.any { it.phase == ChannelPhase.RETRYING })
         assertTrue(server.requestCount >= 2)
+        assertTrue(statuses.none { it.tokenRejected })
         val channels = statuses.map { it.channel }.filter { it.isNotBlank() }.distinct()
         assertTrue("断开后应换新通道，实际 $channels", channels.size >= 2)
+    }
+
+    @Test
+    fun `401 终止轮询并标记令牌失效`() = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(401).setBody("""{"error":"设备令牌已失效"}"""),
+        )
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+
+        val statuses = collect(client(), 1_000)
+
+        val failed = statuses.lastOrNull { it.phase == ChannelPhase.FAILED }
+        assertNotNull(failed)
+        assertTrue(failed!!.tokenRejected)
+        assertEquals("设备令牌已失效", failed.lastError)
+        assertTrue(statuses.none { it.phase == ChannelPhase.STOPPED })
+    }
+
+    @Test
+    fun `回报 401 终止轮询并标记令牌失效`() = runBlocking {
+        val dispatched = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (dispatched.incrementAndGet() == 1) {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"op":{"id":"0123456789abcdef","method":"hello","params":{}}}""")
+                } else {
+                    MockResponse().setResponseCode(401).setBody("""{"error":"设备令牌已失效"}""")
+                }
+        }
+
+        val statuses = collect(client(), 2_000)
+
+        val failed = statuses.lastOrNull { it.phase == ChannelPhase.FAILED }
+        assertNotNull(failed)
+        assertTrue(failed!!.tokenRejected)
     }
 
     @Test
