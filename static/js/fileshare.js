@@ -21,6 +21,10 @@ let SHARE_EDIT_ID = null; // 非空 = 共享表单处于编辑态
 let SNAP = null;        // 快照面板：{id,name,snapshots,loaded,error}
 let CONF = { rows: [], roots: [], error: '', loading: false,
              detail: null, detailError: '', selected: '' };  // 冲突副本面板
+let PAIR = null;        // 最近一次配对码 {code,url,fingerprint,expires_at}；只留在页面内存
+let PAIR_ERROR = '';    // 生成配对码失败原因（后端 error 原文）
+let DEVICES = null;     // /api/devices 的设备清单；null = 还没读到
+let DEV_ERROR = '';     // 设备清单读取失败原因
 let POLL = null;
 let TICK = null;        // 同步「下次重试」倒计时（1 秒）
 let BOUND = false;
@@ -900,6 +904,23 @@ function skeletonHTML() {
     + '<div class="fs-col-head"><h3>同步任务</h3><span class="count" id="fs-sync-count"></span></div>'
     + '<div class="fs-sync-list" id="fs-sync-list"></div>'
     + '<div id="fs-sync-form" hidden></div>'
+    + '</section>'
+    + '<section class="fs-pair" id="fs-pair">'
+    + '<div class="fs-col-head"><h3>配对设备</h3>'
+    + `<button type="button" class="btn btn-sm" id="fs-pair-start"${roAttr()}${isReadOnly() ? ' hidden' : ''}>生成配对码</button></div>`
+    + (isReadOnly()
+      ? '<p class="hint fs-pair-hint">只读会话：生成配对码与吊销设备需要管理员权限。</p>'
+      : '<p class="hint fs-pair-hint">配对码只用一次，过期后重新生成；手机连上同一网络入口后输入。</p>')
+    + '<div class="fs-pair-code-row" id="fs-pair-code-row" hidden>'
+    + '<span class="fs-pair-code" id="fs-pair-code"></span>'
+    + '<span class="fs-pair-left" id="fs-pair-left"></span></div>'
+    + '<div class="fs-pair-meta" id="fs-pair-meta" hidden>'
+    + '<span>面板地址 <code id="fs-pair-url"></code></span>'
+    + '<span>证书指纹 <code id="fs-pair-fp"></code></span></div>'
+    + '<p class="fs-msg" id="fs-pair-msg" role="status"></p>'
+    + '<div class="fs-col-head"><h3>已配对设备</h3><span class="count" id="fs-dev-count"></span></div>'
+    + '<div class="fs-list" id="fs-devices"></div>'
+    + '<p class="fs-msg" id="fs-dev-msg" role="status"></p>'
     + '</section>';
 }
 
@@ -931,6 +952,169 @@ function setFormMsg(text, tone) {
   if (!el) return;
   el.textContent = text || '';
   el.dataset.tone = tone || '';
+}
+
+/* ---------------------------------------------------------------- 配对设备 */
+
+/* 与 mozunitor/tls.py 的 format_fingerprint 同形：大写十六进制，每两字符一个冒号。 */
+function fpPretty(fp) {
+  const hex = String(fp || '').replace(/[^0-9a-f]/gi, '').toUpperCase();
+  return hex ? hex.match(/.{1,2}/g).join(':') : '';
+}
+
+/* epoch 秒 → 本地时间；设备记录只有 created，轮换时间按可选字段显示。 */
+function pairTime(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n * 1000);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false });
+}
+
+/* 剩余秒数：expires_at 是后端给的 epoch 秒。 */
+function pairLeft() {
+  if (!PAIR || !PAIR.expires_at) return 0;
+  return PAIR.expires_at - Date.now() / 1000;
+}
+
+function devicesHTML() {
+  if (isReadOnly()) return '<div class="empty">只读会话：设备清单需要管理员权限</div>';
+  if (DEVICES === null) return DEV_ERROR ? '' : '<div class="empty">载入中…</div>';
+  const live = DEVICES.filter((d) => d && !d.revoked);
+  if (!live.length) return '<div class="empty">还没有配对设备：在手机上用配对码连接</div>';
+  return live.map((d) => {
+    const id = String(d.id || '');
+    const created = pairTime(d.created);
+    const rotated = pairTime(d.rotated);
+    const when = [created && `创建 ${created}`, rotated && `轮换 ${rotated}`]
+      .filter(Boolean).join(' · ');
+    return '<div class="fs-device">'
+      + '<div class="fs-device-head">'
+      + `<span class="fs-device-name" title="${esc(d.name || '')}">${esc(d.name || '设备')}</span>`
+      + `<span class="fs-device-meta" title="${esc(id)}">${esc(id.slice(0, 8))}${when ? ` · ${esc(when)}` : ''}</span>`
+      + `<button type="button" class="btn btn-sm" data-fs-revoke="${esc(id)}"`
+      + ` data-name="${esc(d.name || id)}"${roAttr()}>吊销</button>`
+      + '</div></div>';
+  }).join('');
+}
+
+function paintDevices() {
+  const list = $('#fs-devices');
+  if (list) list.innerHTML = devicesHTML();
+  const count = $('#fs-dev-count');
+  if (count) {
+    const live = (DEVICES || []).filter((d) => d && !d.revoked);
+    count.textContent = DEVICES === null ? '' : String(live.length);
+  }
+  const msg = $('#fs-dev-msg');
+  if (msg) {
+    msg.textContent = DEV_ERROR ? `读取失败：${DEV_ERROR}` : '';
+    msg.dataset.tone = DEV_ERROR ? 'bad' : '';
+  }
+}
+
+function paintPair() {
+  const row = $('#fs-pair-code-row');
+  const meta = $('#fs-pair-meta');
+  const has = !!(PAIR && PAIR.code);
+  if (row) row.hidden = !has;
+  if (meta) meta.hidden = !has;
+  if (has) {
+    const code = $('#fs-pair-code');
+    if (code) code.textContent = PAIR.code;
+    const url = $('#fs-pair-url');
+    if (url) url.textContent = PAIR.url || '—';
+    const fp = $('#fs-pair-fp');
+    if (fp) fp.textContent = fpPretty(PAIR.fingerprint) || '—';
+  }
+  tickPairLeft();
+  const msg = $('#fs-pair-msg');
+  if (msg) {
+    msg.textContent = PAIR_ERROR;
+    msg.dataset.tone = PAIR_ERROR ? 'bad' : '';
+  }
+}
+
+/* 倒计时只改文本，不重绘整段，避免 5 秒轮询打断用户选中配对码。 */
+function tickPairLeft() {
+  const el = $('#fs-pair-left');
+  if (!el) return;
+  if (!PAIR || !PAIR.code) {
+    el.textContent = '';
+    el.dataset.expired = '0';
+    return;
+  }
+  const left = pairLeft();
+  el.textContent = left > 0 ? `剩余 ${fmtCountdown(Math.ceil(left))}` : '已过期';
+  el.dataset.expired = left > 0 ? '0' : '1';
+}
+
+async function loadDevices() {
+  if (!fileshareOpen()) return;
+  if (isReadOnly()) {
+    DEVICES = null;
+    DEV_ERROR = '';
+    paintDevices();
+    return;
+  }
+  try {
+    const r = await authFetch('/api/devices', { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+    DEVICES = Array.isArray(d.devices) ? d.devices : [];
+    DEV_ERROR = '';
+  } catch (e) {
+    DEV_ERROR = String((e && e.message) || e);
+  }
+  paintDevices();
+}
+
+async function startPair(btn) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  PAIR_ERROR = '';
+  if (btn) btn.disabled = true;
+  paintPair();
+  try {
+    const d = await postJSON('/api/pair/start', {});
+    const pair = d.pair || {};
+    const at = Number(pair.expires_at) || 0;
+    PAIR = {
+      code: String(d.code || pair.code || ''),
+      url: String(pair.url || ''),
+      fingerprint: String(pair.fingerprint || ''),
+      expires_at: at > 0 ? at : Date.now() / 1000 + (Number(d.expires_in) || 0),
+    };
+  } catch (e) {
+    PAIR_ERROR = String((e && e.message) || e);
+  } finally {
+    if (btn) btn.disabled = isReadOnly();
+  }
+  paintPair();
+}
+
+async function revokeDevice(id, name, btn) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  const ok = await askConfirm({
+    title: `吊销设备「${name}」？`,
+    message: '吊销后这台设备立即失去令牌，需要重新配对才能再次连接。',
+    code: 'DEVICE_REVOKE',
+    badge: '设备',
+    detail: id,
+    ok: '吊销',
+    danger: true,
+  });
+  if (!ok) return;
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postJSON('/api/devices/revoke', { id });
+    if (Array.isArray(d.devices)) DEVICES = d.devices;
+    DEV_ERROR = '';
+    toast('设备已吊销', 'ok');
+    paintDevices();
+  } catch (e) {
+    DEV_ERROR = String((e && e.message) || e);
+    paintDevices();
+    if (btn) btn.disabled = false;
+  }
 }
 
 /* ---------------------------------------------------------------- 数据 */
@@ -1170,9 +1354,12 @@ export function openFileshare() {
   el.classList.remove('hidden');
   stopPoll();
   paint();
+  paintPair();
+  paintDevices();
   refresh();
-  POLL = setInterval(refresh, POLL_MS);
-  TICK = setInterval(tickNextTry, 1000);
+  loadDevices();
+  POLL = setInterval(() => { refresh(); loadDevices(); }, POLL_MS);
+  TICK = setInterval(() => { tickNextTry(); tickPairLeft(); }, 1000);
   tickNextTry();
   const close = $('#fileshare-close');
   if (close) close.focus();
@@ -1244,6 +1431,12 @@ function onClick(e) {
   const snapRestore = e.target.closest('[data-fs-snap-restore]');
   if (snapRestore) {
     return restoreSnapshot(snapRestore.dataset.fsSnapRestore, snapRestore);
+  }
+  if (e.target.closest('#fs-pair-start')) return startPair(e.target.closest('#fs-pair-start'));
+  const deviceRevoke = e.target.closest('[data-fs-revoke]');
+  if (deviceRevoke) {
+    return revokeDevice(deviceRevoke.dataset.fsRevoke, deviceRevoke.dataset.name,
+                        deviceRevoke);
   }
   const rm = e.target.closest('[data-fs-remove]');
   if (rm) return removeShare(rm.dataset.fsRemove, rm.dataset.fsName, rm);
