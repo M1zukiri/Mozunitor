@@ -1,13 +1,13 @@
 # Android 迁移状态
 
-更新时间：2026-11-28 22:30 +08:00
+更新时间：2026-11-28 22:57 +08:00
 
 - 契约：D1–D6 已批准（`decisions.tsv` 第一行）。
-- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `3e6dc64`
-  （代码 `c4a20ad` + pr-109 合并 + 文档）。
-- 状态：**8 个单元 PR 与 2 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110），
+- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `6568c46`
+  （代码 `c4a20ad` + pr-109/110/111 + release 构建配置）。
+- 状态：**8 个单元 PR 与 3 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111），
   合并后 Python 六脚本与 Android 构建均 exit 0；真机（Redmi 23054RA19C / Android 15）功能验收通过，
-  设备通道双向写入已实测。
+  设备通道双向写入已实测；release 包已构建并验签，真机安装待放行。
 
 ## 已合并
 
@@ -24,6 +24,18 @@
 | pr-108 | `c4a20ad` | 手机端同步 UI：任务列表、暂停/继续/立即同步、冲突页、401 清令牌跳配对、client 缓存、generation 丢弃迟到响应 | 260 tests；Gate live 全过（暂停 1.397 s、401 令牌 4→3） |
 | pr-109 | `3e6dc64` | `DeviceTokenStore` 版本流 + 配对页订阅重读、失效通道自动停 | 264 tests；真机吊销后配对页实时消失 |
 | pr-110 | `19dedad` | 桌面「配对设备」区块：生成配对码、倒计时、设备清单、吊销 | `node --check` 0；`ui_fileshare_check` 73 PASS；Playwright 44/44 |
+| pr-111 | `95587e6` | 通道 401/403 时删本地令牌；`DeviceBridge.rejected` 事件驱动配对页失效卡片（进程内），`clearRejected` 精确清除 | 274 tests；Diff 两轮（首轮 1 High + 2 Medium 已修）；真机 live 待装 release 包 |
+
+## release 包（2026-11-28）
+
+- 签名：新建 keystore `~/.android/mozunitor-release.keystore`（alias `mozunitor`，RSA 4096，10950 天），
+  证书 SHA-256 `36d02c34b2a0ae6d89e8df9afe41e243e122e42cb1581c7680112ed103aa7fbe`；
+  凭据 `~/.android/mozunitor-release.properties`，仓库内 `android/keystore.properties`（gitignore）。
+- 构建：`Y:\android\gradlew.bat :app:assembleRelease -PabiSplit=true`（不开 `-PabiSplit` 时出 universal 包）。
+  R8 + 资源压缩全开；`proguard-rules.pro` 保留 kotlinx.serialization，Tink/OkHttp 可选依赖 dontwarn。
+- 产物：`app-arm64-v8a-release.apk`，1,847,918 B，debug 包 13.5 MB → release 1.8 MB。
+- 真机安装：`adb install` 被 MIUI 拦（`INSTALL_FAILED_USER_RESTRICTED`），已把 APK 推到
+  `/sdcard/Download/mozunitor-release.apk`；开「USB 安装」后重试或手动安装。
 
 ## 真机验收（2026-11-28，Redmi 23054RA19C / Android 15 / API 35 / arm64-v8a）
 
@@ -34,6 +46,8 @@
 - 设备通道实测：桌面建任务（peer 为新配对设备、share `a10001`）→ 3 文件 1,048,638 B 写入手机
   `files/bridge`（`run-as ls` 确认 `a1mb.bin`、`note.txt`、`sub/inner.txt`）。
 - 吊销：桌面 `POST /api/devices/revoke` 后手机通道转「已停止」，配对页在令牌被移除时实时刷新（pr-109）。
+  pr-111 起，通道收到 401/403 会自动删除本地令牌并显示「令牌失效，请重新配对」卡片；
+  该路径在真机上尚未复验（等 release 包装上）。
 - **Keystore 限制**：该机 keystore2 报 `SECURE_HW_COMMUNICATION_FAILED` /
   `MiteeKeymint_ipc: Keystore trusted application is not connected`，`CredentialStore` 与
   `DeviceTokenStore` 都降级为内存存储 → 面板口令与设备令牌重启后需重输 / 重配。根因在设备系统，

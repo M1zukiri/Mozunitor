@@ -3,7 +3,7 @@
 ## 基线
 
 - 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
-  当前顶提交 `3e6dc64`。
+  当前顶提交 `6568c46`。
 - 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
 - 决策流：`decisions.tsv`（repo 根，不提交）。
 - 每个 PR 独立 worktree：`..\Mozunitor-pr<编号>`，分支 `pr/<编号>`，owner + 两个 verifier。
@@ -31,6 +31,7 @@
 | 108 | `..\Mozunitor-pr108` | `Z:` | `owner-pr108` | 已合并（`c4a20ad`） |
 | 109 | `..\Mozunitor-pr109` | `Q:` | `owner-pr109` | 已合并（`3e6dc64`） |
 | 110 | 主仓库 `static/**` | — | `owner-pr110` | 已合并（`19dedad`） |
+| 111 | `..\Mozunitor-pr111` | — | `owner-pr111` | 已合并（`95587e6`） |
 
 ## 环境
 
@@ -71,6 +72,12 @@
 - 验证门：`tools/android_selftest.ps1`（自动 `subst` 空闲盘符、跑 `:app:testDebugUnitTest :app:assembleDebug`、
   打印 APK 大小与 SHA256）。本机只有 PowerShell 5.1，用
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\android_selftest.ps1 -Worktree <dir>`。
+- release 包：`Y:\android\gradlew.bat :app:assembleRelease -PabiSplit=true`（不传 `-PabiSplit` 出 universal 包；
+  签名读 `android/keystore.properties`，缺文件时 release 未签名）。R8 首次会报
+  `Missing class com.google.errorprone.annotations.CanIgnoreReturnValue`，已在 `proguard-rules.pro` 加 `-dontwarn`。
+- 坑：MIUI 拦 `adb install`（`INSTALL_FAILED_USER_RESTRICTED`）：`verifier_verify_adb_installs`、
+  `package_verifier_enable`、`install_non_market_apps`、`miui_optimization` 全改过无效，`pm install` 同样失败；
+  需开开发者选项「USB 安装」或把 APK 推到 `/sdcard/Download` 手动装。
 - 坑：该机 `keystore2` 报 `SECURE_HW_COMMUNICATION_FAILED` / `MiteeKeymint_ipc: Keystore trusted application is not connected`，
   `EncryptedSharedPreferences` 建不起来 → `CredentialStore` 与 `DeviceTokenStore` 都降级为内存，重启后需重输口令、重配设备。
   代码行为（明确提示 + 内存回落）正确，根因在设备系统。
