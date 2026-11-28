@@ -1,5 +1,7 @@
 package com.mozunitor.app.feature.settings
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -50,10 +52,19 @@ fun SettingsScreen(
     onOpenSync: () -> Unit,
 ) {
     val viewModel: SettingsViewModel = viewModel(
-        factory = SettingsViewModel.factory(container.panels, container.sessions, container.credentials),
+        factory = SettingsViewModel.factory(
+            container.panels,
+            container.sessions,
+            container.credentials,
+            container.shareRoots,
+            container.deviceBridge,
+        ),
     )
     val panels by viewModel.panels.collectAsStateWithLifecycle()
     val ui by viewModel.ui.collectAsStateWithLifecycle()
+    val directoryPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri -> if (uri != null) viewModel.selectShareRoot(uri) }
 
     Scaffold(
         topBar = {
@@ -80,6 +91,33 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(onClick = onOpenSync) {
                         Text(stringResource(R.string.sync_entry))
+                    }
+                }
+            }
+
+            item {
+                SettingsCard(title = "接收目录") {
+                    Bullet("当前：${ui.shareRootName}")
+                    Bullet("设备桥把接收到的文件写到这个目录；默认使用应用内部存储。")
+                    ui.shareRootError?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { directoryPicker.launch(null) }) {
+                            Text("选择目录")
+                        }
+                        OutlinedButton(
+                            onClick = viewModel::resetShareRoot,
+                            enabled = !ui.shareRootIsDefault,
+                        ) {
+                            Text("恢复默认")
+                        }
                     }
                 }
             }

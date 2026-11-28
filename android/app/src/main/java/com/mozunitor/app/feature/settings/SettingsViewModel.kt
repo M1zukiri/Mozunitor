@@ -1,14 +1,20 @@
 package com.mozunitor.app.feature.settings
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.mozunitor.app.core.auth.CredentialStore
+import com.mozunitor.app.core.device.DeviceBridge
+import com.mozunitor.app.core.device.ShareRootState
+import com.mozunitor.app.core.device.ShareRootStore
 import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.panel.PanelRepository
 import com.mozunitor.app.core.panel.PanelSessionRegistry
 import com.mozunitor.app.core.security.TlsFingerprint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -16,18 +22,24 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SettingsUiState(
     val pinDialogPanelId: String? = null,
     val pinInput: String = "",
     val pinError: String? = null,
     val message: String? = null,
+    val shareRootName: String = ShareRootState.DEFAULT_DISPLAY_NAME,
+    val shareRootIsDefault: Boolean = true,
+    val shareRootError: String? = null,
 )
 
 class SettingsViewModel(
     private val repository: PanelRepository,
     private val sessions: PanelSessionRegistry,
     private val credentials: CredentialStore,
+    private val shareRoots: ShareRootStore,
+    private val deviceBridge: DeviceBridge,
 ) : ViewModel() {
 
     val panels: StateFlow<List<PanelConfig>> = repository.panels
@@ -37,6 +49,24 @@ class SettingsViewModel(
 
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            val state = withContext(Dispatchers.IO) { shareRoots.state() }
+            _ui.update {
+                it.copy(
+                    shareRootName = state.displayName,
+                    shareRootIsDefault = state.isDefault,
+                    shareRootError = when {
+                        state.invalid -> "目录权限已失效，已回落默认接收目录"
+                        state.unavailable -> "所选目录暂时不可用，本次回落到应用内部存储"
+                        else -> null
+                    },
+                )
+            }
+            if (state.invalid || state.unavailable) deviceBridge.restart()
+        }
+    }
 
     fun openPinDialog(panelId: String) = _ui.update {
         it.copy(pinDialogPanelId = panelId, pinInput = "", pinError = null)
@@ -68,6 +98,50 @@ class SettingsViewModel(
         }
     }
 
+    fun selectShareRoot(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val state = withContext(Dispatchers.IO) { shareRoots.select(uri) }
+                _ui.update {
+                    it.copy(
+                        shareRootName = state.displayName,
+                        shareRootIsDefault = false,
+                        shareRootError = null,
+                        message = "接收目录已切换；若通道在运行会重启它",
+                    )
+                }
+                deviceBridge.restart()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SecurityException) {
+                _ui.update { it.copy(shareRootError = "无法获得目录读写权限，请重新选择") }
+            } catch (e: Exception) {
+                _ui.update { it.copy(shareRootError = "选择目录失败：${e.message ?: "未知错误"}") }
+            }
+        }
+    }
+
+    fun resetShareRoot() {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { shareRoots.reset() }
+                _ui.update {
+                    it.copy(
+                        shareRootName = ShareRootState.DEFAULT_DISPLAY_NAME,
+                        shareRootIsDefault = true,
+                        shareRootError = null,
+                        message = "已恢复默认接收目录；若通道在运行会重启它",
+                    )
+                }
+                deviceBridge.restart()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.update { it.copy(shareRootError = "恢复默认目录失败：${e.message ?: "未知错误"}") }
+            }
+        }
+    }
+
     fun clearSessions() {
         sessions.clearAll()
         _ui.update { it.copy(message = "已清除所有内存会话") }
@@ -80,8 +154,10 @@ class SettingsViewModel(
             repository: PanelRepository,
             sessions: PanelSessionRegistry,
             credentials: CredentialStore,
+            shareRoots: ShareRootStore,
+            deviceBridge: DeviceBridge,
         ) = viewModelFactory {
-            initializer { SettingsViewModel(repository, sessions, credentials) }
+            initializer { SettingsViewModel(repository, sessions, credentials, shareRoots, deviceBridge) }
         }
     }
 }

@@ -13,6 +13,7 @@ core/
   auth/       Protocol（登录请求/响应）、CredentialStore
   security/   TlsFingerprint、PinnedTrustManager、FingerprintProbeTrustManager、SecureClientFactory
   panel/      PanelRepository（DataStore）、PanelSessionRegistry、PanelProbe
+  device/     DeviceBridge、DeviceChannelClient、LocalOpExecutor、ShareBackend 与 File/SAF 实现、ShareRootStore
   ui/theme/   Compose 主题
 feature/
   login/      登录页与 LoginViewModel
@@ -97,6 +98,8 @@ feature/
 | 面板列表、活动面板 | Preferences DataStore（`mozunitor_panels`） |
 | 面板地址、用户名、证书指纹 | 同上 |
 | 面板口令 | EncryptedSharedPreferences（AES256_SIV / AES256_GCM） |
+| 设备配对令牌 | EncryptedSharedPreferences（`mozunitor_device_tokens`），Keystore 不可用时退化为内存 |
+| 接收目录 | Preferences DataStore（`mozunitor_share_root`）存 SAF 树 URI 与显示名；持久化 URI 授权由系统保存 |
 | 会话 Cookie、CSRF | 仅内存 |
 
 Keystore 不可用时 `CredentialStore` 退化为内存存储，设置页显示「本次运行有效」，重新启动后需要重新输入口令。
@@ -116,6 +119,6 @@ cd android
 
 工程路径含非 ASCII 字符时，AGP 需要 `android.overridePathCheck=true`（已写入 `gradle.properties`）；此外 Gradle 8.13 的测试 worker 在这类路径下会以 `ClassNotFoundException` 加载失败，可先用 `subst X: <工程根>` 映射一个纯 ASCII 盘符，再从 `X:\android` 执行同一命令。
 
-产物在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖面板地址解析、CSRF 头注入、Cookie 隔离、指纹规范化与固定、错误映射、`PanelState` 状态解析、读请求错误分流与总览刷新，基于 MockWebServer 与自签证书的登录、注销、指纹不匹配阻断，以及服务操作页的状态/权限/表单/历史解析与停止/重启/409/401 分支。
+产物在 `app/build/outputs/apk/debug/app-debug.apk`。单元测试覆盖面板地址解析、CSRF 头注入、Cookie 隔离、指纹规范化与固定、错误映射、`PanelState` 状态解析、读请求错误分流与总览刷新，基于 MockWebServer 与自签证书的登录、注销、指纹不匹配阻断，以及服务操作页的状态/权限/表单/历史解析与停止/重启/409/401 分支；设备桥覆盖路径拒绝、按 offset 读写与暂存提交、清单分页与 384 KiB 预算、SAF 路径分段与子树校验。
 
 模拟器与真机验收（冷启动、登录往返、双面板不串会话）不在自动化范围内。
