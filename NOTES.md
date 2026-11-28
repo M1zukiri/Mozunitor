@@ -764,9 +764,13 @@
 - 部署：本机 `Mozunitor-prod` 换 1.3.14（28786276 字节，SHA256 `9AB663034507E00102AD5DE3EDF1FFF071CA94920EBEF942851049B1255156E3`），
   旧包改名 `Mozunitor-1.3.13.exe` 留作回滚点，`VERSION.txt` 写 1.3.14；经 IPC `quit` 停实例后
   `start-mozunitor.cmd --background` 拉起。手工清掉 5 个残留的 `ssh -L` 中继进程（11434/11435/8000/19387/18090）
-  与 1 个卡住的 `ssh peer` 采集进程，端口全部释放。
+  与 1 个卡住的 `ssh peer` 采集进程，端口全部释放。M1K `***REMOVED***` 换同一个包（同 SHA256，
+  旧包改名 `Mozunitor-1.3.13.exe`），`services.json` 删 `relay`（4 个 listener 21434/21435/28000/29387）与
+  `intervals.sample_remote_ms`，备份留 `services.json.bak-20261128-2347`；经 IPC `quit` 停实例后
+  `schtasks /run /tn Mozunitor` 拉起，四个 listener 端口随即释放，`/api/setup/status` 报 `Mozunitor/1.3.14`。
 - 连带：`AGENTS.md` §4 里的 `tools\ui_fileshare_selftest.py` 从来不存在（真实脚本是 `ui_fileshare_check.py`），
   本次改掉；`monitor_server.py` 里 `STATE.pids_of("local", port, host)` 的三参调用（签名早已是两参，
   `py_compile` 查不出来）一并修；9 个自检脚本夹具里的 `sample_remote_ms` 一并删。
-- 遗留：M1K 仍是 1.3.13，它自己的 28000/29387 服务仍不可用——按设计改由 M1K 自己的面板监控，
-  本机不再代看。`peers` 证书指纹与 `mesh.discovery` 未受影响。
+- 遗留：M1K 上 `llm-console`（38120）、`dsh`（3081）、`clash`（7897）与 rag（8000）在换包前就没有进程，
+  换包后仍 `down`——是 M1K 本机服务没启动，按设计由它自己的面板监控与拉起，本机不再代看。
+  `peers` 证书指纹 `9D2F4203…5104AC9` 与 mesh 隧道 `panel → 8091` 不受影响。
