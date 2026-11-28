@@ -795,6 +795,24 @@
   `fileshare_snapshot_selftest`、`device_channel_selftest` 全部 exit 0；`fileshare_sync_selftest`
   **97 PASS / 0 FAIL**（新增 4b 排除、4c 墓碑两例）；`ui_fileshare_check` **73 PASS / 0 FAIL**。
 - 版本与文档：`mozunitor/__init__.py`、`monitor_server.py` 的 `SERVER_VERSION`、三个 selftest 横幅
-  升到 1.3.15；`docs/SPEC-FILESHARE.md` §2/§7、`README.md`、`AGENTS.md` 同轮更新。未打包、未部署。
+  升到 1.3.15；`docs/SPEC-FILESHARE.md` §2/§7、`README.md`、`AGENTS.md` 同轮更新。随后在本机与
+  M1K 部署 1.3.15，见下条。
 - 坑：墓碑缓存 20 s 内看不到新归档，首轮 4c 因此失败；调试用真实 `FileshareClient.delete` 走
   「删除→归档→失效」全链路，别在测试里直接 `snapshot.archive_copy` 绕过回调。
+
+## 2026-11-29 · 1.3.15 打包与双机部署
+
+- 打包：`python tools\make_icon.py --ico temp\mozunitor.ico`、`python tools\make_version_file.py
+  temp\mozunitor_version.txt`、PyInstaller 6.22.3 的 `--onefile --windowed` 命令；`dist\Mozunitor.exe`
+  28,794,769 字节，SHA256 `DD71358073CA135588B4DD8D96CBFB00D0B937A7CE006E1582C62CE494F1D72F`。
+- 本机：IPC `quit` 停旧实例，旧包留 `Mozunitor-1.3.14.exe`，换包后 `VERSION.txt` 写 1.3.15，
+  用 WMI 起 `start-mozunitor.cmd`，`/api/setup/status` 报 `Mozunitor/1.3.15`。
+- M1K：scp 到 `***REMOVED***\Mozunitor-1.3.15.tmp`，IPC `quit`，旧包留 `Mozunitor-1.3.14.exe`，
+  换包后 `schtasks /run /tn Mozunitor`；同 SHA256，`/api/setup/status` 报 1.3.15。
+- 同步：任务 `f490bb` 从重启前的 `waiting 设备离线` 恢复，跑完转 idle；推送 21,513 个文件 /
+  10.18 GB、删除 89,681 个本地文件、4 个冲突；本机 `Sync` 58,506 / 21.0 GB，M1K `***REMOVED***`
+  59,144 / 21 GB；本地归档保留 89,681 个 / 35.7 GB（30 天）。第二轮 stats 不变，无循环推回。
+- M1K 的共享根是 `***REMOVED***`，不是 `D:\Sync`；其 5a0b42 的 2026-11-29 归档只有 384 个，
+  本次删除方向几乎全是「远端已删 → 删本地」。
+- 文档：本文件上条「未打包、未部署」已更正；部署目录 `个人\Mozunitor\AGENTS.md`、`NOTES.md`
+  同轮更新。
