@@ -3,7 +3,7 @@
 ## 基线
 
 - 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
-  当前顶提交 `37fbb01`。
+  当前顶提交 `3a6e76a`。
 - 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
 - 决策流：`decisions.tsv`（repo 根，不提交）。
 - 每个 PR 独立 worktree：`..\Mozunitor-pr<编号>`，分支 `pr/<编号>`，owner + 两个 verifier。
@@ -34,6 +34,7 @@
 | 111 | `..\Mozunitor-pr111` | — | `owner-pr111` | 已合并（`95587e6`） |
 | 112 | `..\Mozunitor-pr112` | `R:` | `owner-pr112` | 已合并（`0485573`） |
 | 113 | `..\Mozunitor-pr113` | `S:` | `owner-pr113` | 已合并（`37fbb01`） |
+| 114 | `..\Mozunitor-pr114` | `R:` | `owner-pr114` | 已合并（`3a6e76a`）；diff 两轮 + gate 模拟器补充取证，真机待补 |
 
 ## 环境
 
@@ -116,3 +117,9 @@
 - pr-113 perf 口径：契约「1 MiB ≤1.5 s」按单次 read op；任务级端到端 1 MiB 1.89 s、8 MiB 8.76 s（`adb pull` 8 MiB 2.46 s）。
 - 设备 id 漂移：该机 Keystore 不可用，进程重启后需重配、得到新 `dev_*`，旧任务停在 `waiting`（非缺陷）。
 - 后台长轮询耗电未测（mid）。
+- pr-114：切根后桌面 base 不重置会静默删本地文件（模拟器实测 4→3 文件；设备端切根只清自己的墓碑/快照，
+  桌面无对应信号；建议 `manifest` 带共享根标识、变化时该轮只建基线不做删除）。
+- pr-114：删除后 30 s 内 `run` 是静默 no-op（清单缓存 TTL 30 s，`stats` 不变、无 error/`waiting_reason`）。
+- pr-114：`limit=0` 实现当缺省 2000，契约写 1..5000 越界 `E_LIMIT`，需择一改一侧。
+- pr-114：真机端到端一轮未跑（`adb connect <phone>:<port>` 全程 `10061`），等手机重开无线调试。
+- pr-114：`TombstoneStore.page()` 整读整解无缓存（20 万条 365 ms、`record` 706 ms）；首轮只写快照、不追认历史删除。

@@ -1,14 +1,15 @@
 # Android 迁移状态
 
-更新时间：2026-11-29 01:00 +08:00
+更新时间：2026-11-29 03:25 +08:00
 
 - 契约：D1–D6 已批准（`decisions.tsv` 第一行）。
-- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `37fbb01`
-  （代码 `c4a20ad` + pr-109/110/111 + release 构建配置 + pr-112/113）。
-- 状态：**8 个单元 PR 与 6 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111/112/113），
-  合并后 Python 六脚本与 Android 构建均 exit 0；release 包（R8 + arm64-v8a，1.8 MB，含 SAF）
+- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `3a6e76a`
+  （代码 `c4a20ad` + pr-109/110/111 + release 构建配置 + pr-112/113 + pr-114 墓碑）。
+- 状态：**8 个单元 PR 与 7 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111/112/113/114），
+  合并后 Python 两条 selftest 与 Android 构建均 exit 0；release 包（R8 + arm64-v8a，1.8 MB，含 SAF）
   已装上真机（Redmi 23054RA19C / Android 15）完成两轮功能验收：面板、登录、总览、服务入口、WebView、
   停止/重启/历史、配对、设备通道、吊销后令牌失效卡片、SAF 接收目录双向同步，全部通过。
+  pr-114（桌面端 1.3.15 删除记忆同步到安卓端）已合并，端到端证据来自模拟器与 selftest，真机一轮未跑（见缺口）。
 
 ## 已合并
 
@@ -28,6 +29,34 @@
 | pr-111 | `95587e6` | 通道 401/403 时删本地令牌；`DeviceBridge.rejected` 事件驱动配对页失效卡片（进程内），`clearRejected` 精确清除 | 274 tests；Diff 两轮（首轮 1 High + 2 Medium 已修）；真机 live 待装 release 包 |
 | pr-112 | `0485573` | 设备桥悬浮按钮按路由避让：`EntryVisibility.allows`（`panels`/`settings`/`sync`/`overview/*`）+ `PairEntryHost(showEntry)` | 278 tests；Gate 逐页计数 panels=1/login=0/overview=1/links=0/WebView=0/ops=0；WebView 底部按钮可点 |
 | pr-113 | `37fbb01` + `40cf073` | SAF 可选接收目录：`ShareBackend`/`FileShareBackend`/`SafShareBackend`/`ShareRootStore`，设置页「接收目录」，切根 restart 桥 | 297 tests；真机 read 7 文件 3,145,931 B 与 write 14 B 哈希一致；32 MiB pull 42.76 s（私有根 54.62 s） |
+| pr-114 | `3a6e76a` | 删除记忆（桌面端 1.3.15 对齐）：`TombstoneStore`（分页/快照/误判保护/reset）、`tombstones` op、`delete` 记墓碑、`remote_path` 拼键查墓碑 | 323 tests；`fileshare_sync_selftest` 99 PASS、`device_sync_selftest` 50 PASS；模拟器端到端见下节 |
+
+## pr-114 删除记忆（2026-11-29 03:00–03:20，模拟器 + selftest）
+
+- 契约：手机端 `tombstones` op 返回**共享根相对**路径；清单消失记墓碑时带 `directory` 前缀，与 `delete` 记录同一域；
+  误判保护「消失条数 > max(20, 上轮总数/2)」命中时墓碑与快照都**不动**（宁可漏记，不让桌面删本地文件）。
+- 桌面侧同轮修了一处键错位：`mozunitor/fileshare/sync.py:935` 原来 `tombstones.get(rel)`，与手机端的共享根相对键对不上，
+  所有 `remote_path` 非空的任务墓碑永不命中——本机历史任务恰好全是子目录，等于功能没生效。现改为
+  `tombstones.get(_join(remote_path, rel))`。**桌面端 1.3.15 自身也有这个错位（对桌面↔桌面/WebDAV 子目录任务同样失效），本次一并对齐。**
+- 合并后复跑：`fileshare_sync_selftest` 99 PASS / 0 FAIL、`device_sync_selftest` 全通过，均 exit 0；
+  `Y:\android` `--rerun-tasks` BUILD SUCCESSFUL 2m20s、APK 13,542,641 B `45ABB6A7…AC287F`（与 worktree 产物逐字节一致）。
+- 模拟器（`mozu36b`，Android 16）端到端：`remote_path=gate114` 双向任务推 3 文件 → 设备 `rm beta.bin` →
+  墓碑落盘 `gate114/beta.bin` → 再 run `deletes:1`、本地消失、`bytes_out` 不变（**没推回**）；设备新增 `new.txt` 能拉回；
+  `force-stop` 重启后 `tombstones.json` 逐字节不变、行为不变（落盘而非内存）；切根到 SAF 后旧根墓碑不生效（旧删路径被重新推上去，符合预期）。
+- 真机一轮**未执行**：`adb connect <phone>:<port>` 全程 `10061 actively refused`（mDNS 仍广告旧端口），
+  等手机重开无线调试后补跑。
+
+## 缺口与后续（pr-114 新增）
+
+- **切根后桌面 base 不重置会静默删本地文件（High，非 pr-114 引入，被切根验收暴露）**：切到新根跑一轮时远端没有
+  `new.txt` 而 base 仍记着它 → `sync.py:946-948` 走 `prev` + `_meta_same` → `delete_local`，本地 4→3 文件。
+  设备端切根只清自己的墓碑/快照，桌面收不到对应信号。建议：`manifest` 响应带共享根标识（设备端 `epoch` 已有），
+  桌面检测变化后把该轮降级为「只建基线、不做删除」。本轮未修，另开单元。
+- 删除后 30 s 内 `run` 是静默 no-op：`LocalOpExecutor.kt:344-362` 的清单缓存 TTL 30 s，`stats` 与上轮相同、无 error 无
+  `waiting_reason`，验收时容易误判「墓碑没生效」。可考虑 `run_now` 时失效缓存或缩短 TTL。
+- `limit=0` 实现里当缺省（2000），而契约写 1..5000 越界 `E_LIMIT`；单测按实现断言 → 契约与实现需择一并改一侧。
+- 墓碑 op 的 `cursor` 已钳到 `Int.MAX_VALUE`；`TombstoneStore.page()` 整读整解无缓存（20 万条约 365 ms，`record` 约 706 ms）。
+- 首轮只写快照、不追认历史删除；SAF provider 报 `size=0` 时墓碑大小不符会退回「推送+冲突」；单页只按条数不按字节预算。
 
 ## release 包（2026-11-28）
 
@@ -112,7 +141,8 @@
 | --- | --- | --- | --- |
 | `..\Mozunitor-pr101..pr108` | pr/101..pr/108 | — | 已合并并清理（2026-11-27） |
 | `..\Mozunitor-pr109`、`..\Mozunitor-pr111` | pr/109、pr/111 | — | 已合并并清理（2026-11-28 23:20） |
-| `..\Mozunitor-pr112`、`..\Mozunitor-pr113` | pr/112、pr/113 | `R:`、`S:` | 已合并（`0485573`、`37fbb01`），清理中 |
+| `..\Mozunitor-pr112`、`..\Mozunitor-pr113` | pr/112、pr/113 | — | 已合并（`0485573`、`37fbb01`）并清理（2026-11-29 01:0x） |
+| `..\Mozunitor-pr114` | pr/114 | `R:` | 已合并（`3a6e76a`），待清理 |
 | 主仓库 | feat/1.2-mesh | `Y:` | — |
 
 `M:`/`O:`/`P:` 是网络驱动器，不能拿来 `subst`；可用盘符从 `R`、`S` 起挑。
@@ -139,10 +169,16 @@
   `10.0.2.2` 不在 `allowed_hosts`。
 - 已覆盖：指纹核对、登录、总览、服务入口、停止/重启/历史、`set-label` 动态表单、配对、同步任务
   暂停/继续/立即同步、冲突卡、401 清令牌。
-- 已知坑：实例必须比最近一次 Python 合并更新，否则 `/api/device/sync` 会回 404（旧代码）。
+- 已知坑：实例必须比最近一次 Python 合并更新，否则 `/api/device/sync` 会回 404（旧代码）；
+  验 pr-114 时主线实例自报 1.3.13、无墓碑逻辑，必须用 `temp\d3\run-114.cmd`
+  （代码源 `Mozunitor-pr114`，config/state 仍指主仓库 `temp\d3`）重启，`/api/setup/status` 应报 `Mozunitor/1.3.15`。
+- 写 cmd 脚本不要把含中文的绝对路径硬编码进文件（UTF-8 写盘被 cmd 按 GBK 解码 → `cd` 失败、进程静默不启动）；
+  用 `%~dp0` 推导，脚本存 ASCII。
 
 ## 卡点
 
-- 无。release 包（含 pr-112/113）已装上真机并完成两轮功能验收（见「真机验收」「pr-113 release 复验」）。
+- 真机端到端（pr-114 删除记忆）待补：`adb connect <phone>:<port>` 在 2026-11-29 03:18 仍
+  `10061 actively refused`（mDNS 仍在广告旧端口）。手机重开无线调试后按「pr-114」小节的做法补跑一轮。
+- 其余已验收部分无卡点。release 包（含 pr-112/113）已装上真机并完成两轮功能验收（见「真机验收」「pr-113 release 复验」）。
 - 遗留提醒：MIUI 装 release 包要用 `adb push` 到 `/data/local/tmp` 再 `pm install -r -i com.miui.packageinstaller`；
   debug → release 切换必须先 `adb uninstall`；发版构建用 `--rerun-tasks` 并用 `apkanalyzer` 抽查类。
