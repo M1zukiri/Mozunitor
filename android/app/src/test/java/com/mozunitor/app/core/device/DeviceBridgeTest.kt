@@ -268,6 +268,29 @@ class DeviceBridgeTest {
     }
 
     @Test
+    fun `未配对时 restart 之后 start 清空删除记忆`() = runBlocking {
+        enqueueEmpty(20)
+        val tombstones = TombstoneStore(tmp.newFolder(".sync"))
+        tombstones.record("old.txt", 1_800_000_000L, 1)
+        val bridge = DeviceBridge(
+            provideShareBackend = { FileShareBackend(tmp.root) },
+            store = null,
+            tombstones = tombstones,
+        )
+
+        bridge.restart()
+        assertEquals(1, tombstones.page(0.0, 0, 10).total)
+
+        bridge.start(credentials())
+        val deadline = System.currentTimeMillis() + 5_000
+        while (System.currentTimeMillis() < deadline && tombstones.page(0.0, 0, 10).total != 0) {
+            delay(50)
+        }
+        assertEquals(0, tombstones.page(0.0, 0, 10).total)
+        bridge.stop()
+    }
+
+    @Test
     fun `restart 后旧通道 401 不删除重新配对的新令牌`() = runBlocking {
         val tokenStore = store()
         val old = credentials()

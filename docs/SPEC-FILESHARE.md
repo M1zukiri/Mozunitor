@@ -256,6 +256,14 @@
 - 手机不跑 WebDAV：桌面把「这台设备的同步任务要做的事」包装成 op，经 `POST /api/device/channel`
   长轮询交给手机执行（25 s hold，返回 `network`/`write`/`json` 语义），手机执行完在同一请求里回报。
   op 集与 `mozf1` 协议见本文 §2.1；手机侧白名单外的 op 一律 `E_OP`。
+- 删除记忆：手机执行 `tombstones`（请求 `share`/`since`/`cursor`/`limit`，响应
+  `{entries:[{path,at,size}], next, total}`，按路径小写排序、`next=0` 结束），把本机删除过的文件
+  与「清单快照里消失的文件」交给桌面；桌面只对「远端没有、本地有、base 无记录」的路径按
+  `at`/`size` 判定跟删或推送，子目录任务按 `remote_path` 拼接后取墓碑。没有记忆时回空页而不是 `E_OP`——后者会让桌面把设备缓存为不支持。
+  墓碑存应用私有目录，保留 30 天、上限 20 万条，切根清空；快照按清单请求的目录分开记录，
+  墓碑路径恒为共享根相对（子目录清单消失的条目带目录前缀），与 `delete` 记下的路径同一域；
+  同一目录里消失条数超过 `max(20, 上轮总数 / 2)` 时判为后端不可读，
+  本轮不写墓碑、不更新快照。
 - 桌面侧 `DeviceFileshareClient` 与 `FileshareClient` 方法集相同，`SyncEngine` 的算法不改：
   只是把文件操作换成一个经通道往返的客户端（`mozunitor/fileshare/device_channel.py`）。
 - 通道传输的是分片而非整文件：单次结果 512 KiB 分片，通道请求体上限 **2 MiB**，其余 POST 端点仍是

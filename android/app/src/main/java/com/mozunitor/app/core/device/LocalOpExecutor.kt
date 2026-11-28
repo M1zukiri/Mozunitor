@@ -55,6 +55,7 @@ class LocalOpExecutor(
     private val nodeName: String,
     private val shareId: String = DEFAULT_SHARE_ID,
     private val shareName: String = DEFAULT_SHARE_NAME,
+    private val tombstones: TombstoneStore? = null,
 ) {
 
     /** 兼容应用私有目录的调用点与既有测试。 */
@@ -62,7 +63,8 @@ class LocalOpExecutor(
         root: File,
         nodeId: String,
         nodeName: String,
-    ) : this(FileShareBackend(root), nodeId, nodeName)
+        tombstones: TombstoneStore? = null,
+    ) : this(FileShareBackend(root), nodeId, nodeName, tombstones = tombstones)
 
     init {
         backend.ensureRoot()
@@ -86,6 +88,7 @@ class LocalOpExecutor(
             "manifest_sig" -> manifestSig(params)
             "manifest_page" -> manifestPage(params)
             "part" -> part(params)
+            "tombstones" -> tombstones(params)
             else -> fail("E_OP", "未知操作")
         }
     } catch (e: CancellationException) {
@@ -231,11 +234,14 @@ class LocalOpExecutor(
         return ok()
     }
 
-    private fun delete(params: JsonObject): OpReply {
+    private suspend fun delete(params: JsonObject): OpReply {
         val path = params.path()
         if (path.isEmpty()) return fail("E_TRAVERSAL", "不能删除共享根")
         if (!backend.exists(path)) return fail("E_NOTFOUND", "路径不存在")
+        val file = backend.isFile(path)
+        val size = if (file) backend.size(path) ?: 0L else 0L
         if (!backend.delete(path)) return fail("E_IO", "删除失败（目录可能非空）")
+        if (file) tombstones?.record(path, System.currentTimeMillis() / 1000, size)
         touch()
         return ok()
     }
@@ -248,7 +254,7 @@ class LocalOpExecutor(
         }
     }
 
-    private fun manifest(params: JsonObject): OpReply {
+    private suspend fun manifest(params: JsonObject): OpReply {
         val directory = params.path()
         if (!backend.isDirectory(directory)) return fail("E_NOTFOUND", "目录不存在")
         val rawLimit = params.long("limit")
@@ -263,7 +269,7 @@ class LocalOpExecutor(
         }
     }
 
-    private fun manifestSig(params: JsonObject): OpReply {
+    private suspend fun manifestSig(params: JsonObject): OpReply {
         val directory = params.path()
         if (!backend.isDirectory(directory)) return fail("E_NOTFOUND", "目录不存在")
         val rows = manifestRows(directory)
@@ -273,7 +279,7 @@ class LocalOpExecutor(
         }
     }
 
-    private fun manifestPage(params: JsonObject): OpReply {
+    private suspend fun manifestPage(params: JsonObject): OpReply {
         val directory = params.path()
         if (!backend.isDirectory(directory)) return fail("E_NOTFOUND", "目录不存在")
         val rawLimit = params.long("limit")
@@ -307,7 +313,35 @@ class LocalOpExecutor(
         }
     }
 
-    private fun manifestRows(directory: String): List<ManifestRow> {
+    private suspend fun tombstones(params: JsonObject): OpReply {
+        params.requireShare()
+        val since = params["since"]?.let { (it as? JsonPrimitive)?.content?.toDoubleOrNull() } ?: 0.0
+        val rawLimit = params.long("limit")
+        val limit = if (rawLimit == 0L) TombstoneStore.DEFAULT_LIMIT.toLong() else rawLimit
+        if (limit !in 1..TombstoneStore.PAGE_MAX.toLong()) return fail("E_LIMIT", "删除记忆条数超限")
+        val cursor = params.long("cursor").coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+        val page = tombstones?.page(since, cursor, limit.toInt()) ?: TombstonePage(emptyList(), 0, 0)
+        return ok {
+            put(
+                "entries",
+                buildJsonArray {
+                    page.entries.forEach { row ->
+                        add(
+                            buildJsonObject {
+                                put("path", row.path)
+                                put("at", row.at)
+                                put("size", row.size)
+                            },
+                        )
+                    }
+                },
+            )
+            put("next", page.next.toLong())
+            put("total", page.total.toLong())
+        }
+    }
+
+    private suspend fun manifestRows(directory: String): List<ManifestRow> {
         val now = System.currentTimeMillis()
         val cached = manifestCache
         if (cached != null &&
@@ -320,6 +354,10 @@ class LocalOpExecutor(
 
         val rows = backend.walk(directory).sortedBy { it.path }
         manifestCache = ManifestCache(directory, epoch, now, rows)
+        tombstones?.observeManifest(
+            directory,
+            rows.filterNot { it.dir }.associate { it.path to it.size },
+        )
         return rows
     }
 

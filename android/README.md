@@ -46,13 +46,18 @@ app/src/main/java/com/mozunitor/app/
 - 配对：桌面 `POST /api/pair/start` 取码 → 手机 `POST /api/pair/complete` 换 `mozd_` 令牌。
   令牌只存 Keystore 加密的 SharedPreferences，日志与 UI 不出现完整令牌。
 - 通道：`POST /api/device/channel` 长轮询（25 s hold），桌面经通道下发 `manifest_sig` /
-  `manifest_page` / part 读写，手机执行并回报。
+  `manifest_page` / part 读写与 `tombstones` 删除记忆，手机执行并回报。
+- 删除记忆：`TombstoneStore` 把本机删除过的文件记进应用私有目录 `filesDir/bridge-state/`
+  （`tombstones.json` + `snapshot.json`），`delete` 删文件前记一条，清单重算时把快照里消失的
+  文件补记为墓碑（快照按清单目录分开记；墓碑路径恒为共享根相对，子目录清单的条目带目录前缀）；
+  消失条数超过 `max(20, 上轮总数 / 2)` 判为后端临时不可读，本轮不写墓碑也不更新
+  快照。切根清空，保留 30 天、上限 20 万条；没有删除记忆时 `tombstones` 回空页而不是 `E_OP`。
 - 设备 API（只在 network 入口可用）：`GET|POST /api/device/sync`、`GET /api/device/conflicts`，
   鉴权 `Authorization: Bearer mozd_...`。契约见 [`docs/android/DEVICE_API.md`](../docs/android/DEVICE_API.md)。
 
 ## 测试
 
-- 单测：`***REMOVED***\gradlew.bat :app:testDebugUnitTest`（当前 260 tests / 32 suites）。
+- 单测：`R:\android\gradlew.bat :app:testDebugUnitTest --rerun-tasks`（当前 323 tests / 38 suites）。
 - 真机/模拟器验收：独占 `emulator-5554`；装包会互相覆盖，不要 `pm clear` 别人的面板配置。
 - 服务端在隔离实例上跑（`MOZU_CONFIG` / `MOZU_STATE_DIR` 指向 `temp/`），HTTPS 走
   `adb reverse tcp:18543 tcp:18543` 后连 `https://127.0.0.1:18543`——`10.0.2.2` 不在

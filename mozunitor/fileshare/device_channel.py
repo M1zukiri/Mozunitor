@@ -41,6 +41,7 @@ MAX_CHANNEL_ID = 64
 CHANNEL_METHODS = frozenset({
     "hello", "shares", "list", "stat", "read", "write", "mkdir", "move",
     "delete", "hash", "manifest", "manifest_sig", "manifest_page", "part",
+    "tombstones",
 })
 
 _OP_ID_RE = re.compile(r"^[0-9a-f]{8,64}$")
@@ -575,8 +576,18 @@ class DeviceFileshareClient:
 
     def tombstones(self, share: str, since: float = 0, cursor: int = 0,
                    limit: int = 2000) -> dict:
-        # 手机端还没有归档索引接口；E_OP 让同步引擎降级为「没有删除记忆」。
-        raise FileshareError("E_OP", "手机端共享暂不支持删除记忆")
+        payload, _ = self._call(
+            "tombstones",
+            {"share": share, "since": float(since),
+             "cursor": int(cursor), "limit": int(limit)},
+            check_ok=False,
+        )
+        if payload.get("ok") is False:
+            code = str(payload.get("code") or "")
+            if code in ("E_OP", "E_UNSUPPORTED"):
+                raise FileshareError(code, str(payload.get("error") or "手机端不支持删除记忆"))
+        rows = [row for row in (payload.get("entries") or []) if isinstance(row, dict)]
+        return {"entries": rows, "next": int(payload.get("next") or 0)}
 
     def part(self, share: str, path: str) -> int:
         payload, _ = self._call("part", {"share": share, "path": path})

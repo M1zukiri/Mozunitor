@@ -932,7 +932,8 @@ class SyncEngine:
                         plan.append(self._conflict(rel, left, right))
             elif left is not None:
                 if prev is None:
-                    tomb = (tombstones or {}).get(rel)
+                    tomb = (tombstones or {}).get(
+                        _join(str(task.get("remote_path") or ""), rel))
                     if (tomb is not None
                             and int(left["mtime_ns"]) // 1_000_000_000
                             <= int(tomb["at"])

@@ -503,6 +503,28 @@ def main() -> int:
               and task_row(task_id)["stats"]["conflicts"] >= 1)
         archive_copy_on["on"] = False
 
+        # ---------------------------------------------------------- 4d 子目录任务拼接墓碑键
+        plan_root = tmp / "plan_local"
+        plan_root.mkdir()
+        (plan_root / "a.txt").write_text("子目录删除记忆", encoding="utf-8")
+        plan_size = len((plan_root / "a.txt").read_bytes())
+        plan_mtime = time.time() - 60
+        os.utime(plan_root / "a.txt", ns=(int(plan_mtime * 1e9), int(plan_mtime * 1e9)))
+        plan_task = {"id": "plan-sub", "share_id": share_id,
+                     "remote_path": "sub", "local_path": str(plan_root),
+                     "mode": "two-way"}
+        plan_local = {"a.txt": {"path": "a.txt", "size": plan_size,
+                                "mtime_ns": int(plan_mtime * 1e9), "hash": ""}}
+        plan = engine._plan(plan_task, None, plan_root, plan_local, {}, {}, True,
+                            {"sub/a.txt": {"at": int(time.time()), "size": plan_size}})
+        check("4d 子目录任务按 remote_path 拼接墓碑键命中 delete_local",
+              len(plan) == 1 and plan[0].get("op") == "delete_local"
+              and plan[0].get("rel") == "a.txt", str(plan))
+        plan_loose = engine._plan(plan_task, None, plan_root, plan_local, {}, {}, True,
+                                  {"a.txt": {"at": int(time.time()), "size": plan_size}})
+        check("4d 子目录任务不再用本地相对路径取墓碑",
+              len(plan_loose) == 1 and plan_loose[0].get("op") == "push", str(plan_loose))
+
         # ---------------------------------------------------------- 5 只拉取
         pull_local = tmp / "local_pull"
         pull_local.mkdir()
