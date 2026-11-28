@@ -3,7 +3,7 @@
 ## 基线
 
 - 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
-  当前顶提交 `6568c46`。
+  当前顶提交 `bfa3fb7`。
 - 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
 - 决策流：`decisions.tsv`（repo 根，不提交）。
 - 每个 PR 独立 worktree：`..\Mozunitor-pr<编号>`，分支 `pr/<编号>`，owner + 两个 verifier。
@@ -77,12 +77,20 @@
   `Missing class com.google.errorprone.annotations.CanIgnoreReturnValue`，已在 `proguard-rules.pro` 加 `-dontwarn`。
 - 坑：MIUI 拦 `adb install`（`INSTALL_FAILED_USER_RESTRICTED`）：`verifier_verify_adb_installs`、
   `package_verifier_enable`、`install_non_market_apps`、`miui_optimization` 全改过无效，`pm install` 同样失败；
-  需开开发者选项「USB 安装」或把 APK 推到 `/sdcard/Download` 手动装。
+  真正的开关是开发者选项里的「USB 安装」——打开后仍需在手机上点一次安装确认，`adb install -r` 才会 Success。
+- release 装机结果：debug → release 签名不同，先 `adb uninstall com.mozunitor.app` 再装；
+  装后 `versionName 0.1.0`、`primaryCpuAbi=arm64-v8a`、`am start -W` 424 ms。
+- 坑：release 包 `android:debuggable=false`，`run-as` 不可用，验证手机侧文件只能靠桌面任务 stats
+  与手机「设备桥」页的「轮询 N 次 · 已执行 N 个任务」计数。
 - 坑：该机 `keystore2` 报 `SECURE_HW_COMMUNICATION_FAILED` / `MiteeKeymint_ipc: Keystore trusted application is not connected`，
   `EncryptedSharedPreferences` 建不起来 → `CredentialStore` 与 `DeviceTokenStore` 都降级为内存，重启后需重输口令、重配设备。
   代码行为（明确提示 + 内存回落）正确，根因在设备系统。
 - 坑：MIUI 下 `run-as` 写 app 私有目录与 `adb push` 后 `cp` 都被拒，无法从 host 在共享根造文件；
-  设备通道 write 方向可实测，read 方向只能靠 selftest 的 `[live]` 用例。
+  debug 包只能验 write 方向，release 包连 `run-as` 都没有。
+- 截图：`adb exec-out screencap` 在 PowerShell 里重定向会被编码破坏，改用
+  `adb shell screencap -p /sdcard/x.png` + `adb pull`。
+- Compose 表单自动化：`input text` 后键盘会压在按钮上，先 `input keyevent 61`（TAB）把焦点移出输入框，
+  键盘收起后再按 `uiautomator dump` 的 bounds 点按钮。
 - 坑：`logcat` 被第三方 app（抖音等）刷屏，按 `--pid=<app pid>` 过滤；`$pid` 是 PowerShell 只读自动变量，别用作变量名。
 
 ## 已知 gap（不阻塞合并，需记录）

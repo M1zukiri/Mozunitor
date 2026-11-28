@@ -1,13 +1,14 @@
 # Android 迁移状态
 
-更新时间：2026-11-28 22:57 +08:00
+更新时间：2026-11-28 23:15 +08:00
 
 - 契约：D1–D6 已批准（`decisions.tsv` 第一行）。
-- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `6568c46`
+- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `bfa3fb7`
   （代码 `c4a20ad` + pr-109/110/111 + release 构建配置）。
 - 状态：**8 个单元 PR 与 3 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111），
-  合并后 Python 六脚本与 Android 构建均 exit 0；真机（Redmi 23054RA19C / Android 15）功能验收通过，
-  设备通道双向写入已实测；release 包已构建并验签，真机安装待放行。
+  合并后 Python 六脚本与 Android 构建均 exit 0；release 包（R8 + arm64-v8a，1.8 MB）已装上真机
+  （Redmi 23054RA19C / Android 15）并完成一轮完整功能验收：面板、登录、总览、服务入口、WebView、
+  停止/重启/历史、配对、设备通道 25 个 op、吊销后令牌失效卡片，全部通过。
 
 ## 已合并
 
@@ -33,9 +34,11 @@
   凭据 `~/.android/mozunitor-release.properties`，仓库内 `android/keystore.properties`（gitignore）。
 - 构建：`Y:\android\gradlew.bat :app:assembleRelease -PabiSplit=true`（不开 `-PabiSplit` 时出 universal 包）。
   R8 + 资源压缩全开；`proguard-rules.pro` 保留 kotlinx.serialization，Tink/OkHttp 可选依赖 dontwarn。
-- 产物：`app-arm64-v8a-release.apk`，1,847,918 B，debug 包 13.5 MB → release 1.8 MB。
-- 真机安装：`adb install` 被 MIUI 拦（`INSTALL_FAILED_USER_RESTRICTED`），已把 APK 推到
-  `/sdcard/Download/mozunitor-release.apk`；开「USB 安装」后重试或手动安装。
+- 产物：`app-arm64-v8a-release.apk`，1,847,918 B，SHA256 `ACA4719C209E097D599B749EF3B77CD3B8AFA424CE19075A5BFE59E97A8D09C2`；
+  debug 包 13.5 MB → release 1.8 MB。
+- 真机安装：debug 包需先卸载（签名不同，`INSTALL_FAILED_UPDATE_INCOMPATIBLE`）；MIUI 下
+  `adb install` 报 `INSTALL_FAILED_USER_RESTRICTED`，开「USB 安装」并在手机上点安装确认后
+  `adb install -r` 成功。装后 `versionName 0.1.0`、`primaryCpuAbi=arm64-v8a`，冷启动 `am start -W` 424 ms。
 
 ## 真机验收（2026-11-28，Redmi 23054RA19C / Android 15 / API 35 / arm64-v8a）
 
@@ -46,12 +49,19 @@
 - 设备通道实测：桌面建任务（peer 为新配对设备、share `a10001`）→ 3 文件 1,048,638 B 写入手机
   `files/bridge`（`run-as ls` 确认 `a1mb.bin`、`note.txt`、`sub/inner.txt`）。
 - 吊销：桌面 `POST /api/devices/revoke` 后手机通道转「已停止」，配对页在令牌被移除时实时刷新（pr-109）。
-  pr-111 起，通道收到 401/403 会自动删除本地令牌并显示「令牌失效，请重新配对」卡片；
-  该路径在真机上尚未复验（等 release 包装上）。
+- **release 包复验（同上机型，装 `app-arm64-v8a-release.apk`）**：冷启动 424 ms；加面板 → 指纹核对一致 →
+  登录 `<admin>` → 总览 `0/6 在线 · 6 异常`（demo 探针端口无人监听）→ 服务入口（demo1 应用内、
+  demo-web「已拦截」）→ 应用内 WebView 渲染 D3 登录页 → HTTP 拦截 Snackbar（前台仍是本应用）→
+  开开关后 Via 打开 → 操作页重启 0.6 s、停止 6.1 s、历史两条。配对码 `YC4EGJUN` 配对成功；
+  桌面建任务后同步 `files=3 / bytes_out=1048610`，手机通道「轮询 26 次 · 已执行 25 个任务」。
+- **pr-111 实测**：桌面吊销该设备 → 手机下一次轮询后通道「已阻断 / 需要登录」，配对卡片变
+  `令牌失效（红）· 本地令牌已移除 · 设备令牌已失效，请重新配对`，只剩「忘记」按钮。
+- **桌面配对 UI（pr-110）实测**：`http://127.0.0.1:18100` → 文件共享 → 「配对设备」区块生成
+  `T6AJC849`（倒计时 04:58）、显示面板地址与证书指纹、「已配对设备」列出 5 台未吊销设备并带「吊销」。
 - **Keystore 限制**：该机 keystore2 报 `SECURE_HW_COMMUNICATION_FAILED` /
   `MiteeKeymint_ipc: Keystore trusted application is not connected`，`CredentialStore` 与
   `DeviceTokenStore` 都降级为内存存储 → 面板口令与设备令牌重启后需重输 / 重配。根因在设备系统，
-  app 的降级提示与内存回落行为正确。
+  app 的降级提示与内存回落行为正确（`W DeviceTokenStore: Keystore 不可用，设备令牌仅保留在内存`）。
 
 ## 合并后验证（`c4a20ad`）
 
@@ -61,26 +71,27 @@
 
 ## 缺口与后续
 
-- 冷启动：真机 `am start -W` 1274 ms（达标）；模拟器 3.3–5.2 s 是 debug + SwiftShader 开销。
+- 冷启动：真机 release `am start -W` 424 ms、debug 1274 ms（均达标）；模拟器 3.3–5.2 s 是 debug + SwiftShader 开销。
 - 100 MiB 的 app 内进度未验（D3 无 WebDAV 共享）；引擎侧 D4 已实测 26.9 s。
-- 通道 401/403 后 `DeviceBridge` 只停通道、不清本地令牌：配对页显示「已停止」但仍留旧令牌，
-  用户需手动「忘记」。pr-109 覆盖的是「令牌被移除」路径；401 自动清令牌留后续单元。
-- 真机 read 方向（手机 → 桌面）未实测：MIUI 限制 `run-as`/`adb push` 写入 app 私有目录，
-  无法在共享根造文件；write 方向已实测。selftest 的 `[live]` 双向用例覆盖算法。
+- 真机 read 方向（手机 → 桌面）未实测：debug 包下 MIUI 拒 `run-as`/`adb push` 写 app 私有目录，
+  release 包 `android:debuggable=false` 后 `run-as` 直接不可用；write 方向已实测，
+  selftest 的 `[live]` 双向用例覆盖算法。
 - SAF 共享根未做（缺 `documentfile` 依赖），共享根固定 `filesDir/bridge`。
 - `TlsFingerprint.matches()` 大小写敏感；`AuditLog` 不随 `MOZU_STATE_DIR` 走。
 - 106b 已知限制（409 非原子、删除竞态 400、同目录重复冲突、冲突名带旧设备名）见 `DEVICE_API.md`。
 - 该真机 Keystore 不可用（见上节），令牌持久化在本机不可验证；换机或系统修复后复测。
+- 服务入口页的「设备桥」悬浮按钮会压在 WebView 右下角，遮挡网页底部内容（mid，待调整位置）。
 
 ## worktree 与构建盘
 
 | 目录 | 分支 | 盘符 | 状态 |
 | --- | --- | --- | --- |
 | `..\Mozunitor-pr101..pr108` | pr/101..pr/108 | — | 已合并并清理（2026-11-27） |
-| `..\Mozunitor-pr109` | pr/109 | `Q:` | 已合并（`3e6dc64`），待清理 |
+| `..\Mozunitor-pr109` | pr/109 | `Q:` | 已合并（`3e6dc64`），干净无改动 |
+| `..\Mozunitor-pr111` | pr/111 | — | 已合并（`95587e6`），干净无改动 |
 | 主仓库 | feat/1.2-mesh | `Y:` | — |
 
-合并后可清理 worktree 与 `subst` 盘（本次未清，留作回滚点）。
+两个残留 worktree 均无未提交改动，可 `git worktree remove` + `subst Q: /d` 清理。
 
 ## 环境
 
@@ -108,8 +119,6 @@
 
 ## 卡点
 
-- release 包真机安装被 MIUI 拦：`adb install` 报 `INSTALL_FAILED_USER_RESTRICTED`，
-  `verifier_verify_adb_installs`、`package_verifier_enable`、`install_non_market_apps`、
-  `miui_optimization` 全改过无效，`pm install`（/data/local/tmp）同样失败。
-  需在手机开发者选项开「USB 安装」后重试，或手动安装已推送到
-  `/sdcard/Download/mozunitor-release.apk` 的包。当前真机上 app 已被卸载（debug→release 签名冲突）。
+- 无。release 包已装上真机并完成一轮功能验收（见「真机验收」）。
+- 遗留提醒：手机 MIUI 的「USB 安装」开关是本次安装失败的唯一原因；重装或升级 release 包前确认已开，
+  且 debug → release 切换必须先 `adb uninstall`（签名不同）。
