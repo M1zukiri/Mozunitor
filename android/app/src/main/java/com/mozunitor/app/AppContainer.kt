@@ -4,11 +4,11 @@ import android.content.Context
 import com.mozunitor.app.core.auth.CredentialStore
 import com.mozunitor.app.core.device.DeviceBridge
 import com.mozunitor.app.core.device.DeviceTokenStore
+import com.mozunitor.app.core.device.ShareRootStore
 import com.mozunitor.app.core.panel.PanelProbe
 import com.mozunitor.app.core.panel.PanelRepository
 import com.mozunitor.app.core.panel.PanelSessionRegistry
 import kotlinx.serialization.json.Json
-import java.io.File
 
 /**
  * 手动依赖注入容器。每个进程只建一次，由 [MozunitorApplication] 持有。
@@ -37,12 +37,15 @@ class AppContainer(context: Context) {
     /** 设备令牌存储；内部加密存储延迟到第一次读取时创建，创建发生在 IO 线程。 */
     val deviceTokens: DeviceTokenStore = DeviceTokenStore(appContext, json)
 
+    /** 接收目录选择：默认应用私有目录，可由用户改成 SAF 文档树。 */
+    val shareRoots: ShareRootStore = ShareRootStore(appContext)
+
     /**
      * 进程级设备桥：Activity 与 ViewModel 只驱动 start/stop，不自己 new，
      * 否则配置变更会留下带令牌的旧长轮询任务。
      */
     val deviceBridge: DeviceBridge = DeviceBridge(
-        shareRoot = File(appContext.filesDir, DeviceBridge.SHARE_DIR),
+        provideShareBackend = { shareRoots.backend() },
         store = deviceTokens,
     )
 

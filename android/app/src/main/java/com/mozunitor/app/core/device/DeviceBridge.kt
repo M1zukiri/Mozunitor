@@ -3,18 +3,20 @@ package com.mozunitor.app.core.device
 import com.mozunitor.app.core.security.PinnedHostnameVerifier
 import com.mozunitor.app.core.security.PinnedTrustManager
 import com.mozunitor.app.core.security.SecureClientFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.CookieJar
-import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -24,11 +26,14 @@ import java.util.concurrent.TimeUnit
  * 进程内只应该有一个实例（由 [com.mozunitor.app.AppContainer] 持有）。通道客户端与
  * 协程作用域随一次 start 创建，stop 取消作用域并置空；重复 stop 是幂等的。
  *
+ * 共享根由 [provideShareBackend] 在每次 start 时解析：SAF 选择存在 DataStore 里，
+ * 切换目录后调用 [restart] 让新根生效。解析失败时通道进入 FAILED 并清空 active。
+ *
  * 通道因 401/403 终止时删除该设备的本地令牌；网络、429、409 与证书错误保留令牌。
  * 被拒凭据记入 [rejected]，删除令牌后仍保留，直到重新配对或 [clearRejected]。
  */
 class DeviceBridge(
-    private val shareRoot: File,
+    private val provideShareBackend: suspend () -> ShareBackend,
     private val store: DeviceTokenStore? = null,
 ) {
 
@@ -78,34 +83,41 @@ class DeviceBridge(
             .readTimeout(CHANNEL_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
 
-        val executor = try {
-            LocalOpExecutor(
-                root = shareRoot,
-                nodeId = credentials.deviceId,
-                nodeName = credentials.deviceName,
-            )
-        } catch (e: IOException) {
-            _status.value = ChannelStatus(phase = ChannelPhase.FAILED, lastError = "无法创建共享目录")
-            _active.value = null
-            return
-        }
-
-        val client = DeviceChannelClient(
-            baseUrl = credentials.baseUrl,
-            credentials = credentials,
-            executor = executor,
-            http = http,
-            trustManager = trustManager,
-        )
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var client: DeviceChannelClient? = null
         var tokenRejected = false
         scope = newScope
-        channelClient = client
         _active.value = credentials
+        _status.value = ChannelStatus(phase = ChannelPhase.STARTING)
         job = newScope.launch {
             try {
-                client.run { status ->
-                    if (channelClient === client) {
+                val executor = try {
+                    LocalOpExecutor(
+                        backend = provideShareBackend(),
+                        nodeId = credentials.deviceId,
+                        nodeName = credentials.deviceName,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: SecurityException) {
+                    if (currentCoroutineContext().isActive) failStart("目录权限已失效")
+                    return@launch
+                } catch (e: IOException) {
+                    if (currentCoroutineContext().isActive) failStart("无法创建共享目录")
+                    return@launch
+                }
+
+                val channel = DeviceChannelClient(
+                    baseUrl = credentials.baseUrl,
+                    credentials = credentials,
+                    executor = executor,
+                    http = http,
+                    trustManager = trustManager,
+                )
+                client = channel
+                channelClient = channel
+                channel.run { status ->
+                    if (channelClient === channel) {
                         if (status.phase == ChannelPhase.FAILED && status.tokenRejected) {
                             tokenRejected = true
                             _rejected.update { list ->
@@ -118,7 +130,8 @@ class DeviceBridge(
                     }
                 }
             } finally {
-                if (channelClient === client) {
+                val finished = client
+                if (finished != null && channelClient === finished) {
                     channelClient = null
                     _active.value = null
                     val stored = store
@@ -138,6 +151,14 @@ class DeviceBridge(
         }
     }
 
+    /** 共享根切换后重启当前通道；没有活动通道时是空操作。 */
+    @Synchronized
+    fun restart() {
+        val credentials = _active.value ?: return
+        stop()
+        start(credentials)
+    }
+
     /** 重新配对或「忘记」后清除该设备的失效卡片；其它设备不受影响。 */
     fun clearRejected(panelId: String, deviceId: String) {
         _rejected.update { list ->
@@ -153,6 +174,11 @@ class DeviceBridge(
         if (hadChannel || _status.value.phase != ChannelPhase.STOPPED) {
             _status.value = _status.value.copy(phase = ChannelPhase.STOPPED)
         }
+    }
+
+    private fun failStart(message: String) {
+        _status.value = ChannelStatus(phase = ChannelPhase.FAILED, lastError = message)
+        _active.value = null
     }
 
     private fun cancelLocked() {
