@@ -24,6 +24,7 @@ data class ChannelStatus(
     val lastPollMillis: Long = 0,
     val lastReportMillis: Long = 0,
     val lastError: String = "",
+    val tokenRejected: Boolean = false,
 )
 
 /**
@@ -56,6 +57,7 @@ class DeviceChannelClient(
     private var lastPollMillis = 0L
     private var lastReportMillis = 0L
     private var lastError = ""
+    private var tokenRejected = false
 
     suspend fun run(onStatus: (ChannelStatus) -> Unit) {
         var backoff = INITIAL_BACKOFF_MS
@@ -109,6 +111,7 @@ class DeviceChannelClient(
                         when {
                             parsed.status == 401 || parsed.status == 403 -> {
                                 lastError = parsed.message ?: "设备令牌已失效"
+                                tokenRejected = true
                                 phase = ChannelPhase.FAILED
                                 emit(onStatus, ChannelPhase.FAILED)
                                 return
@@ -192,6 +195,7 @@ class DeviceChannelClient(
                 if (outcome.code in 200..299) break
                 if (outcome.code == 401 || outcome.code == 403) {
                     lastError = outcome.body.take(200).ifBlank { "设备令牌已失效" }
+                    tokenRejected = true
                     return false
                 }
                 // 400/409/413：该 op 的这次回报被拒，丢弃剩余分片，不重发。
@@ -232,6 +236,7 @@ class DeviceChannelClient(
                 lastPollMillis = lastPollMillis,
                 lastReportMillis = lastReportMillis,
                 lastError = lastError,
+                tokenRejected = tokenRejected,
             ),
         )
     }

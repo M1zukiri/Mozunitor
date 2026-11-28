@@ -3,17 +3,23 @@ package com.mozunitor.app.core.device
 import com.mozunitor.app.core.security.TlsFingerprint
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.util.concurrent.atomic.AtomicInteger
 
 class DeviceBridgeTest {
 
@@ -60,6 +66,17 @@ class DeviceBridgeTest {
             delay(50)
         }
     }
+
+    private suspend fun awaitTrue(millis: Long = 3_000, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + millis
+        while (System.currentTimeMillis() < deadline && !condition()) {
+            delay(50)
+        }
+    }
+
+    private fun store(): DeviceTokenStore = DeviceTokenStore(
+        json = Json { ignoreUnknownKeys = true; encodeDefaults = true },
+    )
 
     @Test
     fun `stop 幂等并清空活动通道`() = runBlocking {
@@ -108,5 +125,101 @@ class DeviceBridgeTest {
         assertEquals(credentials.deviceId, bridge.active.value?.deviceId)
         bridge.stop()
         assertNull(bridge.active.value)
+    }
+
+    @Test
+    fun `通道 401 删除本地令牌且只删一次`() = runBlocking {
+        val tokenStore = store()
+        val credentials = credentials()
+        tokenStore.save(credentials)
+        val savedVersion = tokenStore.version.value
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(401).setBody("""{"error":"设备令牌已失效"}""")
+        }
+
+        val bridge = DeviceBridge(tmp.root, tokenStore)
+        bridge.start(credentials)
+
+        awaitTrue { tokenStore.list().isEmpty() }
+        assertTrue(tokenStore.list().isEmpty())
+        delay(400)
+        assertTrue("重复 401 不应再次删除", tokenStore.list().isEmpty())
+        assertEquals(savedVersion + 1, tokenStore.version.value)
+        assertNull(bridge.active.value)
+    }
+
+    @Test
+    fun `通道 403 删除本地令牌`() = runBlocking {
+        val tokenStore = store()
+        val credentials = credentials()
+        tokenStore.save(credentials)
+        val savedVersion = tokenStore.version.value
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(403).setBody("""{"error":"设备已被禁用"}""")
+        }
+
+        val bridge = DeviceBridge(tmp.root, tokenStore)
+        bridge.start(credentials)
+
+        awaitTrue { tokenStore.list().isEmpty() }
+        assertTrue(tokenStore.list().isEmpty())
+        assertEquals(savedVersion + 1, tokenStore.version.value)
+        assertNull(bridge.active.value)
+    }
+
+    @Test
+    fun `网络错误不删本地令牌`() = runBlocking {
+        val tokenStore = store()
+        val credentials = credentials()
+        tokenStore.save(credentials)
+        val savedVersion = tokenStore.version.value
+        val calls = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (calls.incrementAndGet() == 1) {
+                    MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)
+                } else {
+                    MockResponse().setResponseCode(200).setBody("{}")
+                }
+        }
+
+        val bridge = DeviceBridge(tmp.root, tokenStore)
+        bridge.start(credentials)
+        awaitPhase(bridge, ChannelPhase.RETRYING)
+        delay(300)
+
+        assertEquals(1, tokenStore.list().size)
+        assertEquals(savedVersion, tokenStore.version.value)
+        bridge.stop()
+    }
+
+    @Test
+    fun `429 不删本地令牌`() = runBlocking {
+        val tokenStore = store()
+        val credentials = credentials()
+        tokenStore.save(credentials)
+        val savedVersion = tokenStore.version.value
+        val calls = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (calls.incrementAndGet() == 1) {
+                    MockResponse()
+                        .setResponseCode(429)
+                        .addHeader("Retry-After", "5")
+                        .setBody("""{"error":"请求过于频繁"}""")
+                } else {
+                    MockResponse().setResponseCode(200).setBody("{}")
+                }
+        }
+
+        val bridge = DeviceBridge(tmp.root, tokenStore)
+        bridge.start(credentials)
+        awaitPhase(bridge, ChannelPhase.RETRYING)
+
+        assertEquals(1, tokenStore.list().size)
+        assertEquals(savedVersion, tokenStore.version.value)
+        bridge.stop()
     }
 }

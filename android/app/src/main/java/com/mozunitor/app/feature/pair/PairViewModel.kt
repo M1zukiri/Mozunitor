@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.mozunitor.app.AppContainer
+import com.mozunitor.app.core.device.ChannelPhase
 import com.mozunitor.app.core.device.ChannelStatus
 import com.mozunitor.app.core.device.DeviceBridge
 import com.mozunitor.app.core.device.DeviceCredentials
@@ -47,6 +48,9 @@ class PairViewModel(
     private val _devices = MutableStateFlow<List<DeviceCredentials>>(emptyList())
     val devices: StateFlow<List<DeviceCredentials>> = _devices.asStateFlow()
 
+    private val _invalidDevices = MutableStateFlow<List<DeviceCredentials>>(emptyList())
+    val invalidDevices: StateFlow<List<DeviceCredentials>> = _invalidDevices.asStateFlow()
+
     private val _persistent = MutableStateFlow(true)
     val persistent: StateFlow<Boolean> = _persistent.asStateFlow()
 
@@ -78,9 +82,15 @@ class PairViewModel(
             store.version.collect { version ->
                 if (version == handledVersion) return@collect
                 handledVersion = version
+                val previous = _devices.value
                 val loaded = reload()
                 _devices.value = loaded
                 if (shouldStopChannel(bridge.active.value, loaded)) bridge.stop()
+                val invalid = invalidatedDevices(previous, loaded, bridge.status.value)
+                _invalidDevices.update { current ->
+                    val stale = current.filterNot { old -> loaded.any { sameDevice(it, old) } }
+                    (stale + invalid).distinctBy { it.panelId to it.deviceId }
+                }
             }
         }
     }
@@ -159,6 +169,7 @@ class PairViewModel(
     fun forget(credentials: DeviceCredentials) {
         viewModelScope.launch {
             if (bridge.active.value?.deviceId == credentials.deviceId) bridge.stop()
+            _invalidDevices.update { list -> list.filterNot { sameDevice(it, credentials) } }
             withContext(Dispatchers.IO) {
                 store.remove(credentials.panelId, credentials.deviceId)
             }
@@ -200,4 +211,46 @@ internal fun shouldStopChannel(
     devices: List<DeviceCredentials>,
 ): Boolean = active != null && devices.none {
     it.panelId == active.panelId && it.deviceId == active.deviceId
+}
+
+internal fun sameDevice(a: DeviceCredentials, b: DeviceCredentials): Boolean =
+    a.panelId == b.panelId && a.deviceId == b.deviceId
+
+/**
+ * 通道因令牌被拒终止时，[previous] 中已不在 [loaded] 里的设备就是刚被删掉令牌的设备。
+ */
+internal fun invalidatedDevices(
+    previous: List<DeviceCredentials>,
+    loaded: List<DeviceCredentials>,
+    status: ChannelStatus,
+): List<DeviceCredentials> {
+    if (status.phase != ChannelPhase.FAILED || !status.tokenRejected) return emptyList()
+    return previous.filter { old -> loaded.none { sameDevice(it, old) } }
+}
+
+internal data class DeviceRowState(
+    val credentials: DeviceCredentials,
+    val running: Boolean,
+    val tokenInvalid: Boolean,
+) {
+    val canStart: Boolean get() = !running && !tokenInvalid
+    val canStop: Boolean get() = running
+}
+
+internal fun deviceRows(
+    devices: List<DeviceCredentials>,
+    invalidDevices: List<DeviceCredentials>,
+    active: DeviceCredentials?,
+): List<DeviceRowState> {
+    val rows = devices.map { device ->
+        DeviceRowState(
+            credentials = device,
+            running = active?.deviceId == device.deviceId,
+            tokenInvalid = false,
+        )
+    }
+    val invalid = invalidDevices
+        .filter { item -> devices.none { sameDevice(it, item) } }
+        .map { DeviceRowState(credentials = it, running = false, tokenInvalid = true) }
+    return rows + invalid
 }

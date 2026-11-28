@@ -22,6 +22,8 @@ import java.util.concurrent.TimeUnit
  *
  * 进程内只应该有一个实例（由 [com.mozunitor.app.AppContainer] 持有）。通道客户端与
  * 协程作用域随一次 start 创建，stop 取消作用域并置空；重复 stop 是幂等的。
+ *
+ * 通道因 401/403 终止时删除该设备的本地令牌；网络、429、409 与证书错误保留令牌。
  */
 class DeviceBridge(
     private val shareRoot: File,
@@ -89,18 +91,36 @@ class DeviceBridge(
             trustManager = trustManager,
         )
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var tokenRejected = false
         scope = newScope
         channelClient = client
         _active.value = credentials
         job = newScope.launch {
             try {
                 client.run { status ->
-                    if (channelClient === client) _status.value = status
+                    if (channelClient === client) {
+                        if (status.phase == ChannelPhase.FAILED && status.tokenRejected) {
+                            tokenRejected = true
+                        }
+                        _status.value = status
+                    }
                 }
             } finally {
                 if (channelClient === client) {
                     channelClient = null
                     _active.value = null
+                    val stored = store
+                    val current = if (tokenRejected && stored != null) {
+                        runCatching { stored.list() }.getOrNull()
+                            ?.firstOrNull {
+                                it.panelId == credentials.panelId && it.deviceId == credentials.deviceId
+                            }
+                    } else {
+                        null
+                    }
+                    if (current?.token == credentials.token) {
+                        stored?.remove(credentials.panelId, credentials.deviceId)
+                    }
                 }
             }
         }
