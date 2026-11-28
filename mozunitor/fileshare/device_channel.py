@@ -582,6 +582,10 @@ class DeviceFileshareClient:
              "cursor": int(cursor), "limit": int(limit)},
             check_ok=False,
         )
+        if payload.get("ok") is False:
+            code = str(payload.get("code") or "")
+            if code in ("E_OP", "E_UNSUPPORTED"):
+                raise FileshareError(code, str(payload.get("error") or "手机端不支持删除记忆"))
         rows = [row for row in (payload.get("entries") or []) if isinstance(row, dict)]
         return {"entries": rows, "next": int(payload.get("next") or 0)}
 

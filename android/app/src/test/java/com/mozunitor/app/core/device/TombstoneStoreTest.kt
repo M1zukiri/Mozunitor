@@ -123,10 +123,8 @@ class TombstoneStoreTest {
         assertEquals(listOf("fresh.txt"), page.entries.map { it.path })
 
         store.record("newer.txt", now, 1)
-        val text = File(directory, "tombstones.json").readText()
-        assertFalse(text.contains("stale.txt"))
-        assertTrue(text.contains("fresh.txt"))
-        assertTrue(text.contains("newer.txt"))
+        val reread = store(directory).page(0.0, 0, 2000)
+        assertEquals(listOf("fresh.txt", "newer.txt"), reread.entries.map { it.path })
     }
 
     @Test
@@ -149,28 +147,27 @@ class TombstoneStoreTest {
         val store = store(directory)
         store.record("newest.txt", now + 1, 1)
 
-        val page = store.page(0.0, 0, 2)
+        val page = store(directory).page(0.0, 0, 2)
         assertEquals(TombstoneStore.MAX_ROWS, page.total)
         assertEquals(listOf("f000002", "f000003"), page.entries.map { it.path })
-        assertFalse(File(directory, "tombstones.json").readText().contains("f000001\""))
     }
 
     @Test
     fun `清单消失记为墓碑并更新快照`() = runBlocking {
         val store = store()
         val first = (1..30).associate { "f$it.txt" to it.toLong() }
-        store.observeManifest(first)
+        store.observeManifest("", first)
         assertEquals(0, store.page(0.0, 0, 2000).total)
 
         val second = first - "f7.txt"
-        store.observeManifest(second)
+        store.observeManifest("", second)
         val page = store.page(0.0, 0, 2000)
         assertEquals(1, page.total)
         assertEquals("f7.txt", page.entries[0].path)
         assertEquals(now, page.entries[0].at)
         assertEquals(7L, page.entries[0].size)
 
-        store.observeManifest(second)
+        store.observeManifest("", second)
         assertEquals(1, store.page(0.0, 0, 2000).total)
     }
 
@@ -178,16 +175,16 @@ class TombstoneStoreTest {
     fun `消失超过一半时判为不可读且不动快照`() = runBlocking {
         val store = store()
         val full = (1..30).associate { "f$it.txt" to it.toLong() }
-        store.observeManifest(full)
+        store.observeManifest("", full)
 
         val truncated = (1..9).associate { "f$it.txt" to it.toLong() }
-        store.observeManifest(truncated)
+        store.observeManifest("", truncated)
         assertEquals(0, store.page(0.0, 0, 2000).total)
 
-        store.observeManifest(truncated)
+        store.observeManifest("", truncated)
         assertEquals(0, store.page(0.0, 0, 2000).total)
 
-        store.observeManifest(full)
+        store.observeManifest("", full)
         assertEquals(0, store.page(0.0, 0, 2000).total)
     }
 
@@ -195,8 +192,8 @@ class TombstoneStoreTest {
     fun `小规模消失仍然记录`() = runBlocking {
         val store = store()
         val full = (1..5).associate { "f$it.txt" to it.toLong() }
-        store.observeManifest(full)
-        store.observeManifest(full - "f3.txt")
+        store.observeManifest("", full)
+        store.observeManifest("", full - "f3.txt")
         val page = store.page(0.0, 0, 2000)
         assertEquals(listOf("f3.txt"), page.entries.map { it.path })
     }
@@ -204,14 +201,14 @@ class TombstoneStoreTest {
     @Test
     fun `重置清空墓碑与快照`() = runBlocking {
         val store = store()
-        store.observeManifest(mapOf("a.txt" to 1L))
+        store.observeManifest("", mapOf("a.txt" to 1L))
         store.record("b.txt", now, 1)
         assertEquals(1, store.page(0.0, 0, 2000).total)
 
         store.reset()
         assertEquals(0, store.page(0.0, 0, 2000).total)
 
-        store.observeManifest(mapOf("c.txt" to 1L))
+        store.observeManifest("", mapOf("c.txt" to 1L))
         assertEquals(0, store.page(0.0, 0, 2000).total)
     }
 
@@ -224,5 +221,45 @@ class TombstoneStoreTest {
         assertEquals(1, page.total)
         assertEquals(now, page.entries[0].at)
         assertEquals(9L, page.entries[0].size)
+    }
+
+    @Test
+    fun `子目录清单消失同样记为墓碑`() = runBlocking {
+        val store = store()
+        val first = mapOf("a.txt" to 1L, "b.txt" to 2L)
+        store.observeManifest("smoke", first)
+        assertEquals(0, store.page(0.0, 0, 2000).total)
+
+        store.observeManifest("smoke", first - "a.txt")
+        val page = store.page(0.0, 0, 2000)
+        assertEquals(1, page.total)
+        assertEquals("smoke/a.txt", page.entries[0].path)
+        assertEquals(1L, page.entries[0].size)
+    }
+
+    @Test
+    fun `不同目录的快照互不影响`() = runBlocking {
+        val directory = tmp.newFolder()
+        val store = store(directory)
+        store.observeManifest("", mapOf("a.txt" to 1L))
+        store.observeManifest("smoke", mapOf("b.txt" to 2L))
+
+        store.observeManifest("", emptyMap())
+        assertEquals(listOf("a.txt"), store.page(0.0, 0, 2000).entries.map { it.path })
+
+        store.observeManifest("smoke", emptyMap())
+        store.observeManifest("smoke", emptyMap())
+        val page = store(directory).page(0.0, 0, 2000)
+        assertEquals(listOf("a.txt", "smoke/b.txt"), page.entries.map { it.path })
+    }
+
+    @Test
+    fun `目录首次出现只写快照不写墓碑`() = runBlocking {
+        val directory = tmp.newFolder()
+        val store = store(directory)
+        store.observeManifest("smoke", mapOf("a.txt" to 3L))
+        assertEquals(0, store.page(0.0, 0, 2000).total)
+        store.observeManifest("smoke", mapOf("a.txt" to 3L))
+        assertEquals(0, store(directory).page(0.0, 0, 2000).total)
     }
 }

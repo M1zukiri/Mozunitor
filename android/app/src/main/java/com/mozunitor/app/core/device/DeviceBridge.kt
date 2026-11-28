@@ -53,6 +53,9 @@ class DeviceBridge(
     private var channelClient: DeviceChannelClient? = null
     private var restoreJob: Job? = null
 
+    /** 共享根已切换，等下一次通道启动时清空删除记忆。 */
+    private var pendingReset = false
+
     /** 进程启动时恢复上次的通道；没有令牌或 Keystore 不可用时什么都不做。 */
     fun restore() {
         val tokenStore = store ?: return
@@ -75,6 +78,8 @@ class DeviceBridge(
         ) {
             return
         }
+        val resetStore = resetTombstones || pendingReset
+        pendingReset = false
         cancelLocked()
 
         val trustManager = PinnedTrustManager(credentials.certSha256)
@@ -94,7 +99,7 @@ class DeviceBridge(
         _active.value = credentials
         _status.value = ChannelStatus(phase = ChannelPhase.STARTING)
         job = newScope.launch {
-            if (resetTombstones) tombstones?.reset()
+            if (resetStore) tombstones?.reset()
             try {
                 val executor = try {
                     LocalOpExecutor(
@@ -155,12 +160,13 @@ class DeviceBridge(
         }
     }
 
-    /** 共享根切换后重启当前通道；没有活动通道时是空操作。 */
+    /** 共享根切换后重启当前通道；没有活动通道时把清空留到下次启动。 */
     @Synchronized
     fun restart() {
+        pendingReset = true
         val credentials = _active.value ?: return
         stop()
-        startLocked(credentials, resetTombstones = true)
+        startLocked(credentials, resetTombstones = false)
     }
 
     /** 重新配对或「忘记」后清除该设备的失效卡片；其它设备不受影响。 */

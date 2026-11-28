@@ -319,7 +319,7 @@ class LocalOpExecutor(
         val rawLimit = params.long("limit")
         val limit = if (rawLimit == 0L) TombstoneStore.DEFAULT_LIMIT.toLong() else rawLimit
         if (limit !in 1..TombstoneStore.PAGE_MAX.toLong()) return fail("E_LIMIT", "删除记忆条数超限")
-        val cursor = params.long("cursor").coerceAtLeast(0).toInt()
+        val cursor = params.long("cursor").coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
         val page = tombstones?.page(since, cursor, limit.toInt()) ?: TombstonePage(emptyList(), 0, 0)
         return ok {
             put(
@@ -354,11 +354,10 @@ class LocalOpExecutor(
 
         val rows = backend.walk(directory).sortedBy { it.path }
         manifestCache = ManifestCache(directory, epoch, now, rows)
-        if (directory.isEmpty()) {
-            tombstones?.observeManifest(
-                rows.filterNot { it.dir }.associate { it.path to it.size },
-            )
-        }
+        tombstones?.observeManifest(
+            directory,
+            rows.filterNot { it.dir }.associate { it.path to it.size },
+        )
         return rows
     }
 
