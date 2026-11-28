@@ -1,14 +1,14 @@
 # Android 迁移状态
 
-更新时间：2026-11-28 23:15 +08:00
+更新时间：2026-11-29 01:00 +08:00
 
 - 契约：D1–D6 已批准（`decisions.tsv` 第一行）。
-- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `bfa3fb7`
-  （代码 `c4a20ad` + pr-109/110/111 + release 构建配置）。
-- 状态：**8 个单元 PR 与 3 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111），
-  合并后 Python 六脚本与 Android 构建均 exit 0；release 包（R8 + arm64-v8a，1.8 MB）已装上真机
-  （Redmi 23054RA19C / Android 15）并完成一轮完整功能验收：面板、登录、总览、服务入口、WebView、
-  停止/重启/历史、配对、设备通道 25 个 op、吊销后令牌失效卡片，全部通过。
+- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `37fbb01`
+  （代码 `c4a20ad` + pr-109/110/111 + release 构建配置 + pr-112/113）。
+- 状态：**8 个单元 PR 与 6 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111/112/113），
+  合并后 Python 六脚本与 Android 构建均 exit 0；release 包（R8 + arm64-v8a，1.8 MB，含 SAF）
+  已装上真机（Redmi 23054RA19C / Android 15）完成两轮功能验收：面板、登录、总览、服务入口、WebView、
+  停止/重启/历史、配对、设备通道、吊销后令牌失效卡片、SAF 接收目录双向同步，全部通过。
 
 ## 已合并
 
@@ -26,6 +26,8 @@
 | pr-109 | `3e6dc64` | `DeviceTokenStore` 版本流 + 配对页订阅重读、失效通道自动停 | 264 tests；真机吊销后配对页实时消失 |
 | pr-110 | `19dedad` | 桌面「配对设备」区块：生成配对码、倒计时、设备清单、吊销 | `node --check` 0；`ui_fileshare_check` 73 PASS；Playwright 44/44 |
 | pr-111 | `95587e6` | 通道 401/403 时删本地令牌；`DeviceBridge.rejected` 事件驱动配对页失效卡片（进程内），`clearRejected` 精确清除 | 274 tests；Diff 两轮（首轮 1 High + 2 Medium 已修）；真机 live 待装 release 包 |
+| pr-112 | `0485573` | 设备桥悬浮按钮按路由避让：`EntryVisibility.allows`（`panels`/`settings`/`sync`/`overview/*`）+ `PairEntryHost(showEntry)` | 278 tests；Gate 逐页计数 panels=1/login=0/overview=1/links=0/WebView=0/ops=0；WebView 底部按钮可点 |
+| pr-113 | `37fbb01` + `40cf073` | SAF 可选接收目录：`ShareBackend`/`FileShareBackend`/`SafShareBackend`/`ShareRootStore`，设置页「接收目录」，切根 restart 桥 | 297 tests；真机 read 7 文件 3,145,931 B 与 write 14 B 哈希一致；32 MiB pull 42.76 s（私有根 54.62 s） |
 
 ## release 包（2026-11-28）
 
@@ -34,11 +36,17 @@
   凭据 `~/.android/mozunitor-release.properties`，仓库内 `android/keystore.properties`（gitignore）。
 - 构建：`Y:\android\gradlew.bat :app:assembleRelease -PabiSplit=true`（不开 `-PabiSplit` 时出 universal 包）。
   R8 + 资源压缩全开；`proguard-rules.pro` 保留 kotlinx.serialization，Tink/OkHttp 可选依赖 dontwarn。
-- 产物：`app-arm64-v8a-release.apk`，1,847,918 B，SHA256 `ACA4719C209E097D599B749EF3B77CD3B8AFA424CE19075A5BFE59E97A8D09C2`；
+- 产物：`app-arm64-v8a-release.apk`，含 pr-113 时 1,864,487 B、SHA256
+  `623806487F38A4DC9FFF117D58676BCC0A0EF0E02D87973748E16C869F2281D8`（pr-112 时为 1,847,918 B）；
   debug 包 13.5 MB → release 1.8 MB。
-- 真机安装：debug 包需先卸载（签名不同，`INSTALL_FAILED_UPDATE_INCOMPATIBLE`）；MIUI 下
-  `adb install` 报 `INSTALL_FAILED_USER_RESTRICTED`，开「USB 安装」并在手机上点安装确认后
-  `adb install -r` 成功。装后 `versionName 0.1.0`、`primaryCpuAbi=arm64-v8a`，冷启动 `am start -W` 424 ms。
+- **构建必须 `--rerun-tasks`**：Gradle 增量在 `subst` 盘上曾产出缺类 dex（APK 内 `ShareRootStore` 只有引用、
+  无定义，启动即 `NoClassDefFoundError`）。发版前用 `apkanalyzer dex packages <apk>` 抽查新类是否 `C d`。
+- 真机安装：debug → release 切换必须先 `adb uninstall`（签名不同，`INSTALL_FAILED_UPDATE_INCOMPATIBLE`）。
+  MIUI 下 `adb install`（含 `-i com.miui.packageinstaller`）会报 `INSTALL_FAILED_USER_RESTRICTED`；
+  **有效路径**是 `adb push <apk> /data/local/tmp/x.apk` 后
+  `adb shell pm install -r -i com.miui.packageinstaller /data/local/tmp/x.apk`
+  （`/sdcard/Download` 路径 `pm install` 打不开，FUSE 权限）。装后 `versionName 0.1.0`、
+  `primaryCpuAbi=arm64-v8a`，冷启动 `am start -W` 322 ms（pr-113 包）/ 424 ms（pr-112 包）。
 
 ## 真机验收（2026-11-28，Redmi 23054RA19C / Android 15 / API 35 / arm64-v8a）
 
@@ -63,6 +71,20 @@
   `DeviceTokenStore` 都降级为内存存储 → 面板口令与设备令牌重启后需重输 / 重配。根因在设备系统，
   app 的降级提示与内存回落行为正确（`W DeviceTokenStore: Keystore 不可用，设备令牌仅保留在内存`）。
 
+## pr-113 release 复验（2026-11-29 00:44–00:55，同机型）
+
+- 包：`623806487F38…`（含 pr-112 + pr-113），`pm install -r -i com.miui.packageinstaller /data/local/tmp/rel.apk` 装成功。
+- 冷启动 `am start -W` **322 ms**；加面板 `D3` / `https://127.0.0.1:18543` / `<admin>`，指纹 `85:AD:B9:…:5C` 一致，登录进总览。
+- 配对：`POST /api/pair/start` 出码 `6G53Z6DR` → 手机输入 → 卡片「运行中 / 令牌 mozd… · 11-29 00:49」。
+- 设置页「接收目录」：`选择目录` → DocumentsUI 停在 `Download/mozu-share` → 「使用此文件夹」→ 系统「允许」→
+  「当前：mozu-share」；release 包下 SAF 选择、持久化授权均正常。
+- read：任务 `c6bee9`（pull，`remote_path:smoke`）→ `stats={files:7, bytes_in:3145931}`、`state:idle`、`last_ok` 有值；
+  7 个文件 SHA256 与手机侧 `sha256sum` 逐一一致（含 2 MiB `smoke-big.bin`、1 MiB `g2big.bin`、刚造的 18 B `root-check.txt`）。
+- write：任务 `06f36c`（both）推 14 B `rel-write.txt` → 手机 `mozu-share/rel/rel-write.txt` 哈希
+  `6dfdfe2a…9696d6` 与桌面一致。
+- debug 包同版复验（01:32 前后，`app-debug.apk` `DF1B485D…` 重建后）：read 7 文件 3,145,931 B、write 16 B
+  `merge-check.txt` 哈希一致，证明修复提交（AutoClose 流、判定表）在真机 SAF 路径上成立。
+
 ## 合并后验证（`c4a20ad`）
 
 - Python：`security_selftest`、`security_http_selftest`、`device_channel_selftest`、
@@ -71,27 +93,29 @@
 
 ## 缺口与后续
 
-- 冷启动：真机 release `am start -W` 424 ms、debug 1274 ms（均达标）；模拟器 3.3–5.2 s 是 debug + SwiftShader 开销。
+- 冷启动：真机 release `am start -W` 322 ms（pr-113 包）/ 424 ms、debug 1274 ms（均达标）；模拟器 3.3–5.2 s 是 debug + SwiftShader 开销。
 - 100 MiB 的 app 内进度未验（D3 无 WebDAV 共享）；引擎侧 D4 已实测 26.9 s。
-- 真机 read 方向（手机 → 桌面）未实测：debug 包下 MIUI 拒 `run-as`/`adb push` 写 app 私有目录，
-  release 包 `android:debuggable=false` 后 `run-as` 直接不可用；write 方向已实测，
-  selftest 的 `[live]` 双向用例覆盖算法。
-- SAF 共享根未做（缺 `documentfile` 依赖），共享根固定 `filesDir/bridge`。
+- 真机 read 方向已在 pr-113 补验（SAF `mozu-share`，7 文件哈希一致）；私有根 read 仍只有单测与 selftest 覆盖。
 - `TlsFingerprint.matches()` 大小写敏感；`AuditLog` 不随 `MOZU_STATE_DIR` 走。
 - 106b 已知限制（409 非原子、删除竞态 400、同目录重复冲突、冲突名带旧设备名）见 `DEVICE_API.md`。
 - 该真机 Keystore 不可用（见上节），令牌持久化在本机不可验证；换机或系统修复后复测。
-- 服务入口页的「设备桥」悬浮按钮会压在 WebView 右下角，遮挡网页底部内容（mid，待调整位置）。
+- pr-113 遗留：SAF `move` 成功路径与临时文件清理无 JVM 单测（需 Robolectric 或注入式 seam）；SAF 覆盖写非原子，
+  失败可能留 `.mozu-move-<随机>`；provider 授权被系统撤销后的真实回落只在代码层验过；切根会中断在途 op。
+- perf 口径：契约「1 MiB ≤1.5 s」按单次 read op 计（8 MiB 扣启动 ≈1.0–1.1 s/MiB）；任务级端到端含连接、
+  清单与落盘，1 MiB 实测 1.89 s、8 MiB 8.76 s（`adb pull` 基线 8 MiB 2.46 s）。
+- 设备 id 漂移：该机 Keystore 不可用 → 进程重启后需重配对，每次得到新 `dev_*`，旧任务留在 `waiting`；
+  非缺陷，验收时按最新设备 id 建任务。
 
 ## worktree 与构建盘
 
 | 目录 | 分支 | 盘符 | 状态 |
 | --- | --- | --- | --- |
 | `..\Mozunitor-pr101..pr108` | pr/101..pr/108 | — | 已合并并清理（2026-11-27） |
-| `..\Mozunitor-pr109` | pr/109 | `Q:` | 已合并（`3e6dc64`），干净无改动 |
-| `..\Mozunitor-pr111` | pr/111 | — | 已合并（`95587e6`），干净无改动 |
+| `..\Mozunitor-pr109`、`..\Mozunitor-pr111` | pr/109、pr/111 | — | 已合并并清理（2026-11-28 23:20） |
+| `..\Mozunitor-pr112`、`..\Mozunitor-pr113` | pr/112、pr/113 | `R:`、`S:` | 已合并（`0485573`、`37fbb01`），清理中 |
 | 主仓库 | feat/1.2-mesh | `Y:` | — |
 
-两个残留 worktree 均无未提交改动，可 `git worktree remove` + `subst Q: /d` 清理。
+`M:`/`O:`/`P:` 是网络驱动器，不能拿来 `subst`；可用盘符从 `R`、`S` 起挑。
 
 ## 环境
 
@@ -119,6 +143,6 @@
 
 ## 卡点
 
-- 无。release 包已装上真机并完成一轮功能验收（见「真机验收」）。
-- 遗留提醒：手机 MIUI 的「USB 安装」开关是本次安装失败的唯一原因；重装或升级 release 包前确认已开，
-  且 debug → release 切换必须先 `adb uninstall`（签名不同）。
+- 无。release 包（含 pr-112/113）已装上真机并完成两轮功能验收（见「真机验收」「pr-113 release 复验」）。
+- 遗留提醒：MIUI 装 release 包要用 `adb push` 到 `/data/local/tmp` 再 `pm install -r -i com.miui.packageinstaller`；
+  debug → release 切换必须先 `adb uninstall`；发版构建用 `--rerun-tasks` 并用 `apkanalyzer` 抽查类。

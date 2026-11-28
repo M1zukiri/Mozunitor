@@ -3,7 +3,7 @@
 ## 基线
 
 - 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
-  当前顶提交 `bfa3fb7`。
+  当前顶提交 `37fbb01`。
 - 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
 - 决策流：`decisions.tsv`（repo 根，不提交）。
 - 每个 PR 独立 worktree：`..\Mozunitor-pr<编号>`，分支 `pr/<编号>`，owner + 两个 verifier。
@@ -32,6 +32,8 @@
 | 109 | `..\Mozunitor-pr109` | `Q:` | `owner-pr109` | 已合并（`3e6dc64`） |
 | 110 | 主仓库 `static/**` | — | `owner-pr110` | 已合并（`19dedad`） |
 | 111 | `..\Mozunitor-pr111` | — | `owner-pr111` | 已合并（`95587e6`） |
+| 112 | `..\Mozunitor-pr112` | `R:` | `owner-pr112` | 已合并（`0485573`） |
+| 113 | `..\Mozunitor-pr113` | `S:` | `owner-pr113` | 已合并（`37fbb01`） |
 
 ## 环境
 
@@ -78,8 +80,15 @@
 - 坑：MIUI 拦 `adb install`（`INSTALL_FAILED_USER_RESTRICTED`）：`verifier_verify_adb_installs`、
   `package_verifier_enable`、`install_non_market_apps`、`miui_optimization` 全改过无效，`pm install` 同样失败；
   真正的开关是开发者选项里的「USB 安装」——打开后仍需在手机上点一次安装确认，`adb install -r` 才会 Success。
+- 坑（2026-11-29 定案）：release 包在 MIUI 上更稳的装法是
+  `adb push <apk> /data/local/tmp/x.apk` → `adb shell pm install -r -i com.miui.packageinstaller /data/local/tmp/x.apk`；
+  `pm install /sdcard/Download/x.apk` 会报 `Can't open file`（FUSE 权限）。
+- **坑（重要）：`subst` 盘上 Gradle 增量可能产出缺类 dex**。合并 pr-113 后的 debug 包装上即
+  `NoClassDefFoundError: com.mozunitor.app.core.device.ShareRootStore`（`AppContainer.kt:41`），
+  `apkanalyzer dex packages` 显示该类只有 `C r` 无 `C d`，本地 APK 与设备 APK 哈希一致 → 包本身就缺类；
+  构建只跑了 11/43 任务。修法与纪律：发版前一律 `--rerun-tasks`，并用 `apkanalyzer dex packages` 抽查新增类是 `C d`。
 - release 装机结果：debug → release 签名不同，先 `adb uninstall com.mozunitor.app` 再装；
-  装后 `versionName 0.1.0`、`primaryCpuAbi=arm64-v8a`、`am start -W` 424 ms。
+  装后 `versionName 0.1.0`、`primaryCpuAbi=arm64-v8a`、`am start -W` 322 ms（含 pr-113）／424 ms（pr-112）。
 - 坑：release 包 `android:debuggable=false`，`run-as` 不可用，验证手机侧文件只能靠桌面任务 stats
   与手机「设备桥」页的「轮询 N 次 · 已执行 N 个任务」计数。
 - 坑：该机 `keystore2` 报 `SECURE_HW_COMMUNICATION_FAILED` / `MiteeKeymint_ipc: Keystore trusted application is not connected`，
@@ -95,11 +104,15 @@
 
 ## 已知 gap（不阻塞合并，需记录）
 
-- pr-101 perf：debug 包在模拟器上冷启动 3.3–3.8 s，未达「< 3 s」目标；release/真机待判。
-- pr-107：SAF 共享根未做（缺 `documentfile` 依赖），共享根固定 `filesDir/bridge`。
-- 通道 401/403 后 `DeviceBridge` 只停通道、不清令牌：配对页显示「已停止」但仍留旧令牌，需手动「忘记」。
-- 真机 read 方向（手机 → 桌面）未实测（MIUI 存储限制）；write 方向已实测 1 MiB + 2 小文件。
+- pr-101 perf：debug 包在模拟器上冷启动 3.3–3.8 s，未达「< 3 s」目标；release/真机已达标（322 ms）。
+- 通道 401/403 后 `DeviceBridge` 只停通道、不清令牌：已由 pr-111 修（`_rejected` 记录 + 删令牌 + 卡片「令牌失效」）。
+- 真机 read 方向已由 pr-113 补验（SAF `mozu-share`，7 文件 3,145,931 B 哈希一致）；私有根 read 只有单测/selftest。
 - `TlsFingerprint.matches()` 大小写敏感（`TlsFingerprint.kt:30-31`）。
 - 106b：设备 API 的 409 判定非原子、任务删除竞态回 400、同目录多任务冲突重复、冲突文件名可能含旧设备名。
 - `_apply_conflict` 中途暂停时少计已推字节（统计口径）。
 - 测试写日志：`AuditLog` 固定写 `<ROOT>/logs/security.jsonl`，不随 `MOZU_STATE_DIR` 走。
+- pr-113：SAF `move` 成功路径与临时文件清理无 JVM 单测（需 Robolectric）；SAF 覆盖写非原子（失败留 `.mozu-move-<随机>`）；
+  切换接收目录会中断在途 op；provider mtime 精度（MIUI 秒级）未测。
+- pr-113 perf 口径：契约「1 MiB ≤1.5 s」按单次 read op；任务级端到端 1 MiB 1.89 s、8 MiB 8.76 s（`adb pull` 8 MiB 2.46 s）。
+- 设备 id 漂移：该机 Keystore 不可用，进程重启后需重配、得到新 `dev_*`，旧任务停在 `waiting`（非缺陷）。
+- 后台长轮询耗电未测（mid）。
