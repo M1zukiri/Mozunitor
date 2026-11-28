@@ -63,10 +63,12 @@ try {
     if ($code -ne 0) { Fail "gradlew 退出码 $code" }
 
     if (-not $SkipBuild) {
-        $apk = Join-Path $android 'app\build\outputs\apk\debug\app-debug.apk'
-        if (-not (Test-Path $apk)) { Fail "构建成功但找不到 APK：$apk" }
-        $size = (Get-Item $apk).Length
-        Write-Host "[INFO] APK：$apk（$size 字节，SHA256 $((Get-FileHash $apk -Algorithm SHA256).Hash)）"
+        $apkDir = Join-Path $android 'app\build\outputs\apk\debug'
+        $apk = Get-ChildItem $apkDir -Filter 'app*debug*.apk' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $apk) { Fail "构建成功但找不到 APK：$apkDir\app*debug*.apk" }
+        $size = $apk.Length
+        Write-Host "[INFO] APK：$($apk.FullName)（$size 字节，SHA256 $((Get-FileHash $apk.FullName -Algorithm SHA256).Hash)）"
     }
     Write-Host '[PASS] Android 单测与构建通过' -ForegroundColor Green
     exit 0

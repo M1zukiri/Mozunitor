@@ -50,12 +50,16 @@ android {
         }
     }
 
-    splits {
-        abi {
-            isEnable = true
-            reset()
-            include("arm64-v8a")
-            isUniversalApk = false
+    // 只有显式 -PabiSplit=true 才按 ABI 拆分；默认出 universal 包，
+    // 这样 debug 包仍能装 x86_64 模拟器。
+    if (providers.gradleProperty("abiSplit").orNull == "true") {
+        splits {
+            abi {
+                isEnable = true
+                reset()
+                include("arm64-v8a")
+                isUniversalApk = false
+            }
         }
     }
 
