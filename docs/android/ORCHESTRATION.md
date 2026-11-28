@@ -3,7 +3,7 @@
 ## 基线
 
 - 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
-  当前顶提交 `3a0f611`。
+  当前顶提交 `3e6dc64`。
 - 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
 - 决策流：`decisions.tsv`（repo 根，不提交）。
 - 每个 PR 独立 worktree：`..\Mozunitor-pr<编号>`，分支 `pr/<编号>`，owner + 两个 verifier。
@@ -27,8 +27,10 @@
 | 103 | `..\Mozunitor-pr103` | `V:` | `owner-pr103` | 已合并（`29c2faa`） |
 | 104 | `..\Mozunitor-pr104` | `W:` | `owner-pr104` | 已合并（`defeef6`） |
 | 106b | `..\Mozunitor-pr106b` | — | `owner-pr106b` | 已合并（`3a0f611`） |
-| 107 | `..\Mozunitor-pr107` | `U:` | `owner-pr107b` | 待合并（`f138126`，live 待验） |
-| 108 | `..\Mozunitor-pr108` | `Z:` | `owner-pr108` | 进行中 |
+| 107 | `..\Mozunitor-pr107` | `U:` | `owner-pr107b` | 已合并（`abde55e`） |
+| 108 | `..\Mozunitor-pr108` | `Z:` | `owner-pr108` | 已合并（`c4a20ad`） |
+| 109 | `..\Mozunitor-pr109` | `Q:` | `owner-pr109` | 已合并（`3e6dc64`） |
+| 110 | 主仓库 `static/**` | — | `owner-pr110` | 已合并（`19dedad`） |
 
 ## 环境
 
@@ -62,11 +64,26 @@
   静态网页 18096，admin 口令 `<test-pass>`。
   模拟器访问用 `adb reverse tcp:18543 tcp:18543` 后连 `https://127.0.0.1:18543`（`10.0.2.2` 不在 Host 允许集合里）。
 
+## 真机（2026-11-28 起）
+
+- 设备 `<phone>:<port>`（无线调试）：Redmi `23054RA19C`（pearl），Android 15 / API 35，arm64-v8a，
+  1080x2460。`adb install -r` 装包，面板地址用 `adb reverse tcp:18543 tcp:18543` 后写 `https://127.0.0.1:18543`。
+- 验证门：`tools/android_selftest.ps1`（自动 `subst` 空闲盘符、跑 `:app:testDebugUnitTest :app:assembleDebug`、
+  打印 APK 大小与 SHA256）。本机只有 PowerShell 5.1，用
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\android_selftest.ps1 -Worktree <dir>`。
+- 坑：该机 `keystore2` 报 `SECURE_HW_COMMUNICATION_FAILED` / `MiteeKeymint_ipc: Keystore trusted application is not connected`，
+  `EncryptedSharedPreferences` 建不起来 → `CredentialStore` 与 `DeviceTokenStore` 都降级为内存，重启后需重输口令、重配设备。
+  代码行为（明确提示 + 内存回落）正确，根因在设备系统。
+- 坑：MIUI 下 `run-as` 写 app 私有目录与 `adb push` 后 `cp` 都被拒，无法从 host 在共享根造文件；
+  设备通道 write 方向可实测，read 方向只能靠 selftest 的 `[live]` 用例。
+- 坑：`logcat` 被第三方 app（抖音等）刷屏，按 `--pid=<app pid>` 过滤；`$pid` 是 PowerShell 只读自动变量，别用作变量名。
+
 ## 已知 gap（不阻塞合并，需记录）
 
 - pr-101 perf：debug 包在模拟器上冷启动 3.3–3.8 s，未达「< 3 s」目标；release/真机待判。
-- pr-107：SAF 共享根未做（缺 `documentfile` 依赖），共享根固定 `filesDir/bridge`；桌面无配对码 UI。
-- 桌面无「生成配对码」入口：只能调 `POST /api/pair/start` 取码。
+- pr-107：SAF 共享根未做（缺 `documentfile` 依赖），共享根固定 `filesDir/bridge`。
+- 通道 401/403 后 `DeviceBridge` 只停通道、不清令牌：配对页显示「已停止」但仍留旧令牌，需手动「忘记」。
+- 真机 read 方向（手机 → 桌面）未实测（MIUI 存储限制）；write 方向已实测 1 MiB + 2 小文件。
 - `TlsFingerprint.matches()` 大小写敏感（`TlsFingerprint.kt:30-31`）。
 - 106b：设备 API 的 409 判定非原子、任务删除竞态回 400、同目录多任务冲突重复、冲突文件名可能含旧设备名。
 - `_apply_conflict` 中途暂停时少计已推字节（统计口径）。
