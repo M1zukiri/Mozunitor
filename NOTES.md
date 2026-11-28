@@ -774,3 +774,27 @@
 - 遗留：M1K 上 `llm-console`（38120）、`dsh`（3081）、`clash`（7897）与 rag（8000）在换包前就没有进程，
   换包后仍 `down`——是 M1K 本机服务没启动，按设计由它自己的面板监控与拉起，本机不再代看。
   `peers` 证书指纹 `9D2F4203…5104AC9` 与 mesh 隧道 `panel → 8091` 不受影响。
+
+## 2026-11-29 · 1.3.15：远端删除不再被同步推回（删除记忆 + 排除规则）
+
+- 现象：在远端清掉 `论文/temp` 等目录后，同步仍不断把本机副本推回远端。本机 `Sync` 目录
+  148,174 文件 / 60.8 GB，base 只有 68,784 条，`论文` 下 77,788 个文件从未同步成功过；
+  M1K `5a0b42` 归档里 11-28 有 45,884 条删除，但这些记录只在共享端，同步端看不到。
+- 根因：base 是唯一的「这文件以前存在过」记忆；`_plan` 对「本地有、远端无、base 无」一律
+  `push`，无法区分远端删除与本机新文件。远端删除落进共享归档，却没提供查询接口。
+- A 删除记忆：协议新增 `tombstones`（`share, since, cursor, limit`），读共享归档索引、
+  同路径取最近一次，20 s 缓存；`_archive_safe` 写完归档立即 `_invalidate_tombstones`。
+  同步端每轮 `since` 增量分页拉取，只对「远端不存在且 base 无记录」的路径使用：本地
+  mtime 不晚于删除时间且 size 相同 → 本地归档后删除，否则 push 并记一次 conflict。
+  手机端 `DeviceFileshareClient.tombstones` 直接抛 `E_OP`，引擎记 unsupported 后不再查。
+- B 排除规则：任务字段 `ignore`（`fnmatch` 通配、每行一条、上限 200 条），扫描与计划两处
+  生效，命中目录整棵剪枝；`/api/fileshare/sync` 的 add/update 接受 `ignore`，同步任务行加
+  「排除」按钮与编辑表单，新增任务表单也可直接填。
+- 验证：`security_selftest`、`security_http_selftest`、`mesh_selftest`、`mesh_discovery_selftest`、
+  `service_interface_selftest`、`app_shell_selftest`、`fileshare_selftest`、`fileshare_webdav_selftest`、
+  `fileshare_snapshot_selftest`、`device_channel_selftest` 全部 exit 0；`fileshare_sync_selftest`
+  **97 PASS / 0 FAIL**（新增 4b 排除、4c 墓碑两例）；`ui_fileshare_check` **73 PASS / 0 FAIL**。
+- 版本与文档：`mozunitor/__init__.py`、`monitor_server.py` 的 `SERVER_VERSION`、三个 selftest 横幅
+  升到 1.3.15；`docs/SPEC-FILESHARE.md` §2/§7、`README.md`、`AGENTS.md` 同轮更新。未打包、未部署。
+- 坑：墓碑缓存 20 s 内看不到新归档，首轮 4c 因此失败；调试用真实 `FileshareClient.delete` 走
+  「删除→归档→失效」全链路，别在测试里直接 `snapshot.archive_copy` 绕过回调。

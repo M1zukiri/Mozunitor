@@ -418,6 +418,7 @@ function syncTaskHTML(t) {
        : `<button type="button" class="btn btn-sm" data-fs-sync-run="${esc(id)}"${roAttr()}>立即同步</button>`)
     + `<button type="button" class="btn btn-sm" data-fs-sync-toggle="${esc(id)}"`
     + ` data-enable="${t.enabled === false ? '1' : '0'}"${roAttr()}>${t.enabled === false ? '继续' : '暂停'}</button>`
+    + `<button type="button" class="btn btn-sm" data-fs-sync-ignore="${esc(id)}"${roAttr()}>排除</button>`
     + `<button type="button" class="btn btn-sm danger" data-fs-sync-remove="${esc(id)}"`
     + ` data-name="${esc(t.name || id)}"${roAttr()}>删除</button>`
     + '</div>';
@@ -466,6 +467,9 @@ function syncFormHTML() {
           <option value="both">双向</option>
           <option value="pull">只拉取</option>
         </select></label>
+      <label class="fs-field"><span class="fs-field-label">排除规则（可选）</span>
+        <textarea id="fs-sync-ignore" rows="3" spellcheck="false"
+          placeholder="每行一条，如 论文/temp/**&#10;*.tmp"></textarea></label>
       <p class="fs-msg" id="fs-sync-msg" role="status"></p>
       <div class="fs-form-actions">
         <button type="button" class="btn btn-sm" id="fs-sync-cancel">取消</button>
@@ -509,6 +513,7 @@ async function saveSync(btn) {
   const name = String(($('#fs-sync-name') || {}).value || '').trim();
   const local = String(($('#fs-sync-path') || {}).value || '').trim();
   const mode = String(($('#fs-sync-mode') || {}).value || 'both');
+  const ignoreText = String(($('#fs-sync-ignore') || {}).value || '');
   if (!t.peer_id || !t.share_id) {
     return setSyncMsg('缺少目标设备或共享，请重新从远端共享目录发起', 'bad');
   }
@@ -522,7 +527,7 @@ async function saveSync(btn) {
       op: 'add', name, local_path: local, mode,
       peer_id: t.peer_id, peer_name: t.peer_name || '',
       share_id: t.share_id, share_name: t.share_name || '',
-      remote_path: '',
+      remote_path: '', ignore: ignoreText.split(/\r?\n/),
     });
     if (Array.isArray(d.tasks)) STATE = Object.assign({}, STATE, { sync: { tasks: d.tasks } });
     toast(`已创建同步任务 ${name}`, 'ok');
@@ -530,6 +535,47 @@ async function saveSync(btn) {
     await refresh();
   } catch (e) {
     setSyncMsg(`创建失败：${e}`, 'bad');
+    if (btn) btn.disabled = false;
+  }
+}
+
+function openIgnoreForm(t) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  const form = $('#fs-sync-form');
+  if (!form) return;
+  const id = String(t.id || '');
+  const patterns = Array.isArray(t.ignore) ? t.ignore : [];
+  form.innerHTML = `<div class="fs-sync-form-box">
+      <div class="fs-sync-target">排除规则：<strong>${esc(t.name || id)}</strong></div>
+      <label class="fs-field"><span class="fs-field-label">每行一条，支持通配符</span>
+        <textarea id="fs-sync-ignore" rows="5" spellcheck="false"
+          placeholder="论文/temp/**">${esc(patterns.join('\n'))}</textarea></label>
+      <p class="fs-msg" id="fs-sync-msg" role="status"></p>
+      <div class="fs-form-actions">
+        <button type="button" class="btn btn-sm" id="fs-sync-cancel">取消</button>
+        <button type="button" class="btn btn-sm btn-primary" id="fs-sync-ignore-save"
+          data-id="${esc(id)}"${roAttr()}>保存</button>
+      </div>
+    </div>`;
+  form.hidden = false;
+}
+
+async function saveIgnore(btn) {
+  if (isReadOnly()) return toast(RO_HINT, 'warn');
+  const id = btn && btn.dataset ? String(btn.dataset.id || '') : '';
+  const raw = String(($('#fs-sync-ignore') || {}).value || '');
+  if (btn) btn.disabled = true;
+  setSyncMsg('');
+  try {
+    const d = await postJSON('/api/fileshare/sync', {
+      op: 'update', id, ignore: raw.split(/\r?\n/),
+    });
+    if (Array.isArray(d.tasks)) STATE = Object.assign({}, STATE, { sync: { tasks: d.tasks } });
+    toast('排除规则已保存', 'ok');
+    closeSyncForm();
+    await refresh();
+  } catch (e) {
+    setSyncMsg(`保存失败：${e}`, 'bad');
     if (btn) btn.disabled = false;
   }
 }
@@ -1404,6 +1450,14 @@ function onClick(e) {
   if (e.target.closest('#fs-sync-cancel')) return closeSyncForm();
   const syncSave = e.target.closest('#fs-sync-save');
   if (syncSave) return saveSync(syncSave);
+  const ignoreSave = e.target.closest('#fs-sync-ignore-save');
+  if (ignoreSave) return saveIgnore(ignoreSave);
+  const ignoreOpen = e.target.closest('[data-fs-sync-ignore]');
+  if (ignoreOpen) {
+    const tid = ignoreOpen.dataset.fsSyncIgnore;
+    const task = syncTasks().find((row) => String(row.id) === tid);
+    return openIgnoreForm(task || { id: tid });
+  }
   if (e.target.closest('#fs-sync-browse')) return browseSync();
   const syncRun = e.target.closest('[data-fs-sync-run]');
   if (syncRun) return runSync(syncRun.dataset.fsSyncRun, syncRun);

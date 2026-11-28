@@ -11,6 +11,7 @@ import os
 import socket
 import threading
 import time
+from pathlib import Path
 
 from .shares import ShareError, ShareStore
 
@@ -28,6 +29,9 @@ MANIFEST_PAGE_DEFAULT = 2000
 MANIFEST_PAGE_MAX = 20000
 MANIFEST_OLD_LIMIT = 20000
 MANIFEST_CACHE_MAX = 4
+TOMBSTONE_PAGE_LIMIT = 2000
+TOMBSTONE_PAGE_MAX = 5000
+TOMBSTONE_TTL_S = 20.0
 
 
 class FileshareError(RuntimeError):
@@ -53,6 +57,40 @@ def _err(code: str, message: str) -> dict:
 _MANIFEST_LOCK = threading.Lock()
 _MANIFEST_CACHE: dict[tuple[str, str], dict] = {}
 _SHARE_EPOCH: dict[str, int] = {}
+_TOMB_LOCK = threading.Lock()
+_TOMB_CACHE: dict[tuple[str, str], dict] = {}
+
+
+def _tombstone_rows(state_dir, share_id: str) -> list[dict]:
+    """共享归档索引去重后的删除候选，按路径排序（分页稳定）。
+
+    归档同时含「覆盖前」与「删除前」的内容；这里不区分，由调用方只在
+    远端已不存在的路径上使用，覆盖记录因此不会误伤。
+    """
+    key = (str(state_dir), str(share_id))
+    now = time.time()
+    with _TOMB_LOCK:
+        record = _TOMB_CACHE.get(key)
+        if record is not None and now - float(record.get("at") or 0) < TOMBSTONE_TTL_S:
+            return record["rows"]
+    from .snapshot import archive_entries
+    best: dict[str, tuple[int, int]] = {}
+    for row in archive_entries(Path(state_dir), share_id):
+        path = str(row.get("path") or "").replace("\\", "/").strip("/")
+        at = int(row.get("at") or 0)
+        if not path or at <= 0:
+            continue
+        prev = best.get(path)
+        if prev is None or at > prev[0]:
+            best[path] = (at, int(row.get("size") or 0))
+    rows = [{"path": path, "at": at, "size": size}
+            for path, (at, size) in sorted(best.items(),
+                                           key=lambda item: item[0].lower())]
+    with _TOMB_LOCK:
+        if len(_TOMB_CACHE) > 8:
+            _TOMB_CACHE.clear()
+        _TOMB_CACHE[key] = {"at": now, "rows": rows}
+    return rows
 
 
 def _manifest_key(share_id: str, rel: str) -> tuple[str, str]:
@@ -153,14 +191,15 @@ def _manifest_record(share: dict, target: str, rel: str) -> dict:
 
 # ---------------------------------------------------------------- 服务端
 def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
-              archive=None) -> tuple[dict, bytes]:
+              archive=None, state_dir=None) -> tuple[dict, bytes]:
     op = str(req.get("op") or "")
     if op == "hello":
         return {"ok": True, "proto": PROTO, "fileshare": 1, "node": node}, b""
     if op == "shares":
         return {"ok": True, "shares": store.public_list()}, b""
     if op not in ("list", "stat", "read", "write", "mkdir", "move", "delete", "hash",
-                  "manifest", "manifest_sig", "manifest_page", "part"):
+                  "manifest", "manifest_sig", "manifest_page", "part",
+                  "tombstones"):
         raise FileshareError("E_OP", f"未知操作：{op}")
 
     share, target = store.resolve(str(req.get("share") or ""), str(req.get("path") or ""))
@@ -168,6 +207,26 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
     readonly = share["access"] != "write"
     if readonly and op in WRITE_OPS:
         raise FileshareError("E_READONLY", "该共享是只读的")
+
+    if op == "tombstones":
+        if state_dir is None:
+            raise FileshareError("E_OP", "该节点未启用删除记忆")
+        since = float(req.get("since") or 0)
+        rows = [row for row in _tombstone_rows(state_dir, str(share["id"]))
+                if int(row["at"]) >= since]
+        total = len(rows)
+        cursor = max(0, int(req.get("cursor") or 0))
+        if cursor > total:
+            cursor = total
+        limit = int(req.get("limit") or TOMBSTONE_PAGE_LIMIT)
+        if not (1 <= limit <= TOMBSTONE_PAGE_MAX):
+            raise FileshareError("E_LIMIT", "分页条数超限")
+        chunk = rows[cursor:cursor + limit]
+        nxt = cursor + len(chunk)
+        if nxt >= total:
+            nxt = 0
+        return {"ok": True, "entries": chunk, "next": int(nxt),
+                "total": int(total)}, b""
 
     if op == "part":
         part_path = target + PART_SUFFIX
@@ -348,7 +407,7 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
 
 
 def serve_connection(conn: socket.socket, *, store: ShareStore, peer_id: str,
-                     node: dict, audit=None, archive=None,
+                     node: dict, audit=None, archive=None, state_dir=None,
                      timeout: float = 300.0) -> None:
     """在一条已升级的隧道连接上跑协议，直到对端关闭或超时。"""
     conn.settimeout(timeout)
@@ -374,7 +433,8 @@ def serve_connection(conn: socket.socket, *, store: ShareStore, peer_id: str,
                 break
             req["_body"] = _read_exact(reader, size) if size else b""
             try:
-                reply, body = _dispatch(req, store, peer_id, node, archive)
+                reply, body = _dispatch(req, store, peer_id, node, archive,
+                                        state_dir)
             except ShareError as exc:
                 reply, body = _err("E_TRAVERSAL", str(exc)), b""
             except FileshareError as exc:
@@ -402,6 +462,15 @@ def serve_connection(conn: socket.socket, *, store: ShareStore, peer_id: str,
             pass
 
 
+def _invalidate_tombstones(share_id: str) -> None:
+    share_id = str(share_id or "")
+    if not share_id:
+        return
+    with _TOMB_LOCK:
+        for key in [item for item in _TOMB_CACHE if item[1] == share_id]:
+            _TOMB_CACHE.pop(key, None)
+
+
 def _archive_safe(callback, share: dict, rel: str) -> None:
     """覆盖/删除前通知共享级归档；归档失败不能影响协议主流程。"""
     if callback is None:
@@ -410,6 +479,7 @@ def _archive_safe(callback, share: dict, rel: str) -> None:
         callback(share, str(rel))
     except Exception:                              # noqa: BLE001 —— 归档尽力而为
         pass
+    _invalidate_tombstones(str(share.get("id") or ""))
 
 
 def _send(conn: socket.socket, reply: dict, body: bytes = b"") -> bool:
@@ -520,6 +590,15 @@ class FileshareClient:
             params["sig"] = str(sig)
         reply, _ = self._exchange("manifest_page", **params)
         return reply
+
+    def tombstones(self, share: str, since: float = 0, cursor: int = 0,
+                   limit: int = 2000) -> dict:
+        """共享端归档索引里的删除记录；旧对端没有该 op，抛 E_OP 由调用方降级。"""
+        reply, _ = self.request("tombstones", share=share, since=float(since),
+                                cursor=int(cursor), limit=int(limit))
+        return {"entries": [e for e in (reply.get("entries") or [])
+                            if isinstance(e, dict)],
+                "next": int(reply.get("next") or 0)}
 
     def part(self, share: str, path: str) -> int:
         """返回远端 ``.mozu-part`` 已写入的字节数，没有分片返回 0。"""

@@ -51,9 +51,10 @@
 | `manifest_sig` | `share, path` | `{ok, sig, count}`；服务端快照签名，30 s 缓存，写/删/移动即时失效 |
 | `manifest_page` | `share, path, sig?, cursor, limit` | `{ok, entries, sig, next}`；分页读取快照，`next=0` 结束，翻页期间变更返回 `reset` |
 | `part` | `share, path` | `{ok, offset}`；`<path>.mozu-part` 已有字节数，用于断点续传 |
+| `tombstones` | `share, since?, cursor?, limit?` | `{ok, entries:[{path, at, size}], next, total}`；共享归档索引去重后的删除记录，`next=0` 结束 |
 
 错误统一为 `{ok:false, code, error}`：`E_AUTH`、`E_NOSHARE`、`E_NOTFOUND`、`E_TRAVERSAL`、
-`E_READONLY`、`E_IO`、`E_LIMIT`。
+`E_READONLY`、`E_IO`、`E_LIMIT`、`E_OP`。
 
 - `path` 一律相对共享根、`/` 分隔的 UTF-8；服务端拒绝 `..`、盘符、反斜杠、空段与 NUL。
 - `read` 的 `len` 上限 1 MiB；`write` 超过 64 MiB 时分段，偏移由调用方维护。
@@ -180,7 +181,7 @@
   - 空状态：未创建账号、无共享、无在线设备分别给文案。
 - 「同步任务」区块在窗口底部：每行显示名称、本地目录（title 全路径）、`对端 · 共享`、模式徽标、
   运行中/空闲/错误与最近成功时间、`done/total 文件 · 字节 · 速率`（运行中带进度条），以及
-  「立即同步 / 暂停·继续 / 删除」；远端共享行有「同步…」入口，选本地目录与模式后创建任务。
+  「立即同步 / 暂停·继续 / 排除 / 删除」；远端共享行有「同步…」入口，选本地目录与模式后创建任务。
 - 添加流程：选择目录（原生对话框，回退文本输入并校验）→ 名称 → 权限 → 保存。
 - 刷新：窗口打开时 5 s 轮询 `/api/fileshare/state`，关闭即停；单次挂载/卸载后立即刷新。
 
@@ -189,12 +190,14 @@
 - 同步任务 = 本机目录 ↔ 一个远端共享目录；同一本机目录只能进一个任务。任务存
   `.state/fileshare/sync.json`，字段：id（6 位 hex）、name、local_path、peer_id/peer_name、
   share_id/share_name、remote_path（共享内相对子目录）、mode（`both` 双向 / `pull` 只拉取）、
+  ignore（按任务的排除规则，`fnmatch` 通配，每行一条）、
   enabled、created_at、last_run/last_ok、error、stats（files/bytes_in/bytes_out/conflicts/deletes）。
 - 引擎后台每 2 s 巡检：enabled、peer 在线、距上次运行 ≥ 间隔的任务执行；间隔按规模自适应（≤5000 文件 5 s、
   ≤5 万 30 s、更大 60 s）；同一任务用 claim 集合防并发。
 - 每个任务一份 base 快照 `.state/fileshare/sync/<id>.json`（`path → {hash, size, mtime_ns}`）。
 - 本地扫描递归跳过符号链接/重解析点、`*.mozu-part` 与 `.sync` 元数据目录（Resilio 等），只收元数据；远端先拉 `manifest_sig`（签名不变就复用内存清单），
-  变了才用 `manifest_page` 分页拉全（entries 相对 `remote_path`）。
+  变了才用 `manifest_page` 分页拉全（entries 相对 `remote_path`）。`ignore` 规则在扫描与计划两处生效，
+  命中目录整棵剪枝；命中路径不参与比较，base 里的旧记录保留，取消排除后继续按三方比较生效。
 - 首同步懒哈希：`prev` 为空且两侧 size+mtime 相同直接 adopt，不读内容；size 相同但 mtime 不同才本地/远端各算一次
   SHA-256；有 base 时只有变化侧才哈希。传输时顺流算 SHA-256 回写 base，不额外读一遍。
 - 三方比较：
@@ -202,10 +205,18 @@
   - 两侧都变且 hash 不同 → 新者保留原名，旧者存为 `原名.conflict-<节点名>-YYYYMMDD-HHMMSS.ext`；
   - 一侧删除、另一侧未变 → 删除传播；
   - 一侧删除、另一侧修改 → 保留修改并写回被删一侧，记一次 conflict；
-  - 新文件 → 按所在侧推送/拉取。
+  - 远端删除、本地有、base 无记录（从未同步成功）→ 查共享端删除记忆：本地 mtime 不晚于删除时间且
+    size 相同，按远端删除处理（本地归档后删除）；本地在那之后改过则推送并记一次 conflict；
+    没有删除记忆才当作新文件推送。
+- 删除记忆来自共享级归档索引（见 §7.2 的 `tombstones`）：每条 `{path, at, size}`，同一路径取最近
+  一次；同步端每轮按 `since` 增量分页拉取，只在「远端已不存在且 base 无记录」的路径上使用，所以
+  覆盖写产生的归档条目不会误伤。归档被 `archive_days` 清掉后，对应删除记忆一并失效。
 - 写入统一「临时文件 + `os.replace`」；本地按远端 mtime 保留；推送后远端无法设 mtime，取回远端
   mtime 对齐本地，保证两侧增量快路径命中。
 - 删除前把被删内容复制进 `.state/fileshare/archive/<task>/<YYYY-MM-DD>/`，保留 30 天并在启动时清理。
+- 共享端归档 `.state/fileshare/archive/<共享>/<YYYY-MM-DD>/` 同时充当删除记忆：协议 `tombstones`
+  读索引、按 `(path, at)` 去重分页返回，归档写入后立即失效 20 s 缓存；只读共享也可查询。
+  它不区分「用户删除」与「同步覆盖」，由调用方只对远端已不存在的路径使用来兜底。
 - 只拉取（`mode=pull` 或远端只读）：以远端为准覆盖本地，不上传、不删除远端；远端删除仍传播到本地
   并归档；本地删除在该模式下不处理。
 - 冲突查看：「冲突副本」面板扫描共享与同步目录里的 `*.conflict-*`，列出副本与当前文件的大小/时间，

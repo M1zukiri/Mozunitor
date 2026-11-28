@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -35,6 +36,9 @@ BACKOFF_S = (5.0, 30.0, 120.0, 600.0)
 GAP_TIERS = ((5000, 5.0), (50000, 30.0), (None, 60.0))
 MANIFEST_PAGE_LIMIT = 2000
 REMOTE_FETCH_ROUNDS = 5
+TOMBSTONE_PAGE_LIMIT = 2000
+TOMBSTONE_MAX = 200000
+IGNORE_MAX = 200
 
 
 class SyncError(ValueError):
@@ -112,6 +116,39 @@ def _clean_remote(value) -> str:
     return "/".join(parts)
 
 
+def _clean_ignore(value) -> list[str]:
+    """排除规则：每行一条，``/`` 分隔，相对同步根；``#`` 开头为注释。"""
+    if isinstance(value, str):
+        rows = value.splitlines()
+    elif isinstance(value, (list, tuple)):
+        rows = [str(item) for item in value]
+    else:
+        return []
+    patterns: list[str] = []
+    for raw in rows:
+        text = str(raw).replace("\\", "/").strip()
+        if not text or text.startswith("#"):
+            continue
+        text = text.strip("/")[:200]
+        if not text or text in patterns:
+            continue
+        patterns.append(text)
+        if len(patterns) >= IGNORE_MAX:
+            break
+    return patterns
+
+
+def _ignored(rel: str, patterns: tuple[str, ...]) -> bool:
+    """``rel`` 是否命中排除规则；目录用 ``rel + "/"`` 匹配以便整棵剪枝。"""
+    if not patterns:
+        return False
+    rel = rel.replace("\\", "/")
+    for pattern in patterns:
+        if fnmatch.fnmatchcase(rel, pattern):
+            return True
+    return False
+
+
 def _clean_state(value, default: str = "idle") -> str:
     text = str(value or default)
     return text if text in STATES else default
@@ -178,7 +215,7 @@ class SyncStore:
     _UPDATABLE = {"name", "local_path", "peer_id", "peer_name", "share_id",
                   "share_name", "remote_path", "mode", "enabled", "error",
                   "last_run", "last_ok", "stats", "state", "waiting_reason",
-                  "next_try"}
+                  "next_try", "ignore"}
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -242,6 +279,7 @@ class SyncStore:
             "share_id": share_id, "share_name": str(row.get("share_name") or "")[:64],
             "remote_path": _clean_remote(row.get("remote_path") or ""),
             "mode": mode, "enabled": bool(row.get("enabled", True)),
+            "ignore": _clean_ignore(row.get("ignore")),
             "created_at": float(row.get("created_at") or time.time()),
             "last_run": float(row.get("last_run") or 0),
             "last_ok": float(row.get("last_ok") or 0),
@@ -281,7 +319,7 @@ class SyncStore:
     # ------------------------------------------------------------ 变更
     def add(self, *, name: str, local_path: str, peer_id: str, share_id: str,
             peer_name: str = "", share_name: str = "", remote_path: str = "",
-            mode: str = "both") -> dict:
+            mode: str = "both", ignore=None) -> dict:
         with self._lock:
             sid = secrets.token_hex(3)
             while any(task["id"] == sid for task in self._tasks):
@@ -289,7 +327,8 @@ class SyncStore:
             row = self._clean({"id": sid, "name": name, "local_path": local_path,
                                "peer_id": peer_id, "share_id": share_id,
                                "peer_name": peer_name, "share_name": share_name,
-                               "remote_path": remote_path, "mode": mode},
+                               "remote_path": remote_path, "mode": mode,
+                               "ignore": ignore},
                               check_path=True)
             self._check_overlap(row["local_path"])
             self._tasks.append(row)
@@ -340,6 +379,8 @@ class SyncEngine:
         self._lock = threading.RLock()
         self._retry: dict[str, int] = {}
         self._remote_cache: dict[str, dict] = {}
+        self._tomb_cache: dict[str, dict] = {}
+        self._tomb_unsupported: set[str] = set()
         self._scale: dict[str, int] = {}
         self._progress_map: dict[str, dict] = {}
         self._running: set[str] = set()
@@ -505,11 +546,13 @@ class SyncEngine:
             local_root = Path(str(task["local_path"]))
             if not local_root.is_dir():
                 raise SyncError("本地目录不存在")
-            local = self._scan_local(local_root, base, tid)
+            local = self._scan_local(local_root, base, tid,
+                                     tuple(task.get("ignore") or ()))
             remote = self._scan_remote(client, task, base, tid, len(local))
+            tombstones = self._fetch_tombstones(client, task) if writable else {}
             self._set_scale(tid, len(local), len(remote))
             plan = self._plan(task, client, local_root, local, remote,
-                              base, writable)
+                              base, writable, tombstones)
             if plan:
                 self._set_task_state(tid, "transferring")
             self._progress(tid, total=len(plan), done=0)
@@ -620,7 +663,8 @@ class SyncEngine:
         raise SyncError("远端没有这个共享")
 
     # ------------------------------------------------------------ 扫描
-    def _scan_local(self, root: Path, base: dict, tid: str) -> dict:
+    def _scan_local(self, root: Path, base: dict, tid: str,
+                    ignore: tuple[str, ...] = ()) -> dict:
         """os.scandir 递归收集元数据；hash 只从 base 快路径复用，不在这里读内容。"""
         entries: dict[str, dict] = {}
         stack: list[tuple[str, str]] = [(str(root), "")]
@@ -636,6 +680,8 @@ class SyncEngine:
                                 if item.name == SYNC_META_DIR or _is_link(item.path):
                                     continue
                                 rel = f"{prefix}/{item.name}" if prefix else item.name
+                                if _ignored(rel + "/", ignore):
+                                    continue
                                 stack.append((item.path, rel))
                                 continue
                             if item.name.endswith(PART_SUFFIX):
@@ -645,6 +691,8 @@ class SyncEngine:
                                     & REPARSE_FLAG:
                                 continue
                             rel = f"{prefix}/{item.name}" if prefix else item.name
+                            if _ignored(rel, ignore):
+                                continue
                             size, mtime_ns = int(st.st_size), int(st.st_mtime_ns)
                             prev = base.get(rel)
                             digest = ""
@@ -750,6 +798,57 @@ class SyncEngine:
                            total=scanned + max(count, len(entries)))
         return entries
 
+    def _fetch_tombstones(self, client, task: dict) -> dict:
+        """共享端归档索引里的删除记录：``{路径: {"at", "size"}}``。
+
+        归档同时保存「覆盖前」与「删除前」的内容，但只有远端已不存在的路径
+        才会查墓碑，覆盖条目因此不会误伤；同一路径取最近一次归档时间。
+        """
+        tid = str(task["id"])
+        fetch = getattr(client, "tombstones", None)
+        with self._lock:
+            if fetch is None or tid in self._tomb_unsupported:
+                self._tomb_unsupported.add(tid)
+                return {}
+            cached = dict(self._tomb_cache.get(tid) or {})
+        since = float(cached.get("since") or 0)
+        mapping = dict(cached.get("map") or {})
+        cursor = 0
+        rounds = 0
+        while True:
+            try:
+                reply = fetch(str(task["share_id"]), since=since, cursor=cursor,
+                              limit=TOMBSTONE_PAGE_LIMIT)
+            except FileshareError as exc:
+                if exc.code in ("E_OP", "E_UNSUPPORTED"):
+                    with self._lock:
+                        self._tomb_unsupported.add(tid)
+                    return {}
+                raise
+            for row in reply.get("entries") or []:
+                if not isinstance(row, dict):
+                    continue
+                rel = str(row.get("path") or "").replace("\\", "/").strip("/")
+                at = int(row.get("at") or 0)
+                if not rel or at <= 0:
+                    continue
+                prev = mapping.get(rel)
+                if prev is None or at >= int(prev.get("at") or 0):
+                    mapping[rel] = {"at": at, "size": int(row.get("size") or 0)}
+            rounds += 1
+            cursor = int(reply.get("next") or 0)
+            if not cursor or rounds > 500:
+                break
+        if len(mapping) > TOMBSTONE_MAX:
+            newest = sorted(mapping.items(),
+                            key=lambda item: -int(item[1].get("at") or 0))
+            mapping = dict(newest[:TOMBSTONE_MAX])
+        last_at = max((int(value.get("at") or 0) for value in mapping.values()),
+                      default=0)
+        with self._lock:
+            self._tomb_cache[tid] = {"since": float(last_at), "map": mapping}
+        return mapping
+
     # ------------------------------------------------------------ 三方比较
     @staticmethod
     def _meta_same(meta: dict, ref: dict | None) -> bool:
@@ -774,11 +873,15 @@ class SyncEngine:
         return digest
 
     def _plan(self, task: dict, client, local_root: Path, local: dict,
-              remote: dict, base: dict, writable: bool) -> list[dict]:
+              remote: dict, base: dict, writable: bool,
+              tombstones: dict | None = None) -> list[dict]:
         if not writable:
             return self._plan_pull(client, task, local, remote, base)
         plan: list[dict] = []
+        ignore = tuple(task.get("ignore") or ())
         for rel in sorted(set(local) | set(remote) | set(base)):
+            if _ignored(rel, ignore):
+                continue
             left, right, prev = local.get(rel), remote.get(rel), base.get(rel)
             if left is not None and right is not None:
                 if prev is None:
@@ -829,7 +932,17 @@ class SyncEngine:
                         plan.append(self._conflict(rel, left, right))
             elif left is not None:
                 if prev is None:
-                    plan.append({"op": "push", "rel": rel, "local": left})
+                    tomb = (tombstones or {}).get(rel)
+                    if (tomb is not None
+                            and int(left["mtime_ns"]) // 1_000_000_000
+                            <= int(tomb["at"])
+                            and int(left["size"]) == int(tomb["size"])):
+                        plan.append({"op": "delete_local", "rel": rel})
+                    elif tomb is not None:               # 删除后本地又改过：保留修改
+                        plan.append({"op": "push", "rel": rel, "local": left,
+                                     "conflict": True})
+                    else:
+                        plan.append({"op": "push", "rel": rel, "local": left})
                 elif self._meta_same(left, prev):
                     plan.append({"op": "delete_local", "rel": rel, "entry": prev})
                 else:
@@ -859,7 +972,10 @@ class SyncEngine:
     def _plan_pull(self, client, task: dict, local: dict, remote: dict,
                    base: dict) -> list[dict]:
         plan: list[dict] = []
+        ignore = tuple(task.get("ignore") or ())
         for rel in sorted(set(local) | set(remote) | set(base)):
+            if _ignored(rel, ignore):
+                continue
             left, right, prev = local.get(rel), remote.get(rel), base.get(rel)
             if right is not None:
                 if prev is None:

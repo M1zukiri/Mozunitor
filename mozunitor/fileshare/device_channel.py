@@ -573,6 +573,11 @@ class DeviceFileshareClient:
         payload, _ = self._call("manifest_page", params, check_ok=False)
         return payload
 
+    def tombstones(self, share: str, since: float = 0, cursor: int = 0,
+                   limit: int = 2000) -> dict:
+        # 手机端还没有归档索引接口；E_OP 让同步引擎降级为「没有删除记忆」。
+        raise FileshareError("E_OP", "手机端共享暂不支持删除记忆")
+
     def part(self, share: str, path: str) -> int:
         payload, _ = self._call("part", {"share": share, "path": path})
         return int(payload.get("offset") or 0)

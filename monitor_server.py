@@ -256,7 +256,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.14"
+SERVER_VERSION = "Mozunitor/1.3.15"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -5908,7 +5908,7 @@ class Handler(BaseHTTPRequestHandler):
             fileshare_protocol.serve_connection(
                 self.connection, store=FILESHARE_STORE, peer_id=peer_id,
                 node={"id": NODE_ID, "name": NODE_NAME},
-                archive=_fileshare_archive,
+                archive=_fileshare_archive, state_dir=SECURITY.state_dir,
                 audit=lambda op, share, ok: SECURITY.audit.write(
                     "fileshare_op", peer=peer_id, op=op, share=share, ok=ok))
         finally:
@@ -5955,10 +5955,12 @@ class Handler(BaseHTTPRequestHandler):
                           peer_name=str(payload.get("peer_name") or ""),
                           share_name=str(payload.get("share_name") or ""),
                           remote_path=str(payload.get("remote_path") or ""),
-                          mode=str(payload.get("mode") or "both"))
+                          mode=str(payload.get("mode") or "both"),
+                          ignore=payload.get("ignore"))
             elif op == "update":
                 fields = {k: payload[k] for k in ("name", "local_path", "remote_path",
-                                                  "mode", "enabled") if k in payload}
+                                                  "mode", "enabled", "ignore")
+                          if k in payload}
                 store.update(str(payload.get("id") or ""), **fields)
             elif op == "remove":
                 if not store.remove(str(payload.get("id") or "")):

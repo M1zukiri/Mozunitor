@@ -9,7 +9,7 @@ domains: -
 contexts: -
 -->
 
-Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.14**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）。
+Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.15**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）；1.3.15 修正远端删除被同步反复推回的问题，并加同步任务级排除规则。
 
 全局基线见 `~/.dsh/AGENTS.md`（第 0 节 profile 取用协议）。本文件只记本项目硬约束与坑；使用说明见 `README.md`，设计依据与实测见 `docs/SPEC.md`，进度见 `NOTES.md`。
 
@@ -52,6 +52,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 被监控服务默认只读。唯一例外：服务在 `services.json` 里显式声明的 `settings` 或 `interface.advanced.settings` 白名单参数，经 `/api/service-settings` 写入（写前确认 + 审计）；`advanced.actions` 与旧 `ops` 走 `/api/op`，只有 `level: "write"` 持重启锁。
 - mesh 服务通路：`interface.mesh.expose=true` 且 `target` 为回环地址的服务才进目录；对端以 `127.0.0.1:<端口>` 出现（默认沿用声明端口、冲突顺延、面板可覆盖），端口映射落 `.state/mesh/ports.json`。服务自身配置由 Agent 按 `docs/SERVICE-INTERFACE.md`/`docs/MESH-TUNNEL.md` 改，不引入中间层。
 - 1.3 文件共享：保留隧道服务 `fileshare`，不写进 `services.json`、不进 `/api/mesh/services` 目录；共享声明走 `.state/fileshare/shares.json`，路径按 realpath + 重解析点校验，状态目录/程序目录/盘根一律拒绝。本机 WebDAV 代理只绑 `127.0.0.1`、路径带随机令牌（匿名回环，不做账号认证），盘符由 `net use` 管理、启动时按 `.state/fileshare/mount.json` 恢复；盘符只在交互会话可见。WebDAV 单文件上限默认 50 MB，设置页「解锁上限」经 `ShellExecuteW("runas")` 拉起自身临时子进程（`--webdav-limit-unlock`）改注册表并重启 WebClient；子进程只接受状态目录下的固定状态路径与固定目标值，不能当任意写入口。同步引擎（`fileshare/sync.py`）任务存 `.state/fileshare/sync.json`、base 快照在 `.state/fileshare/sync/<id>.json`、断点续传状态在 `.state/fileshare/xfer/<id>.json`、删除归档在 `.state/fileshare/archive/<id>/<日期>/`（30 天）；后台 2 s 巡检，同任务间隔按规模自适应（≤5000 文件 5 s，≤5 万 30 s，更大 60 s）；远端清单走 `manifest_sig` + `manifest_page` 分页（服务端 30 s 快照缓存，写/删/移动即时失效），上传/下载续传走协议 `part` 与 `.mozu-part`；首同步懒哈希，只有 size+mtime 不一致的候选才读内容；`.sync` 元数据目录（Resilio 等）不参与同步。共享另可配 `archive_days` / `snapshot_hours` / `snapshot_keep`，快照存 `.state/fileshare/snapshots/<共享>/<时间戳>/`（同 size+mtime 用硬链接去重），协议删除/覆盖前回调写共享归档，快照与归档清理由 300 s 巡检按配置执行。
+- 1.3.15 的删除记忆与排除规则：任务字段 `ignore`（`fnmatch` 通配、每行一条）在**扫描与计划两处**生效，命中目录整棵剪枝，base 旧记录保留、取消排除后继续参与比较；共享归档索引同时充当删除记忆，协议 `tombstones` 按 `since/cursor` 分页返回 `{path, at, size}`，引擎只对「远端已不存在且 base 无记录」的路径使用（本地 mtime 不晚于 at 且 size 相同 → 本地归档后删除；否则 push+conflict）。`_archive_safe` 写完归档必须调 `_invalidate_tombstones`，否则 20 s 的 `_TOMB_CACHE` 会让同一轮删除看不见；反向的「覆盖写也归档」不会误伤，因为远端存在的路径不查墓碑。手机端 `DeviceFileshareClient.tombstones` 直接抛 `E_OP`，引擎记 unsupported 后不再查。
 - `<LLMDEPLOY>` 的 `rag_server.py` 只经 `ast` 解析取字面量；`<SILLYTAVERN>` 只读白名单标量与连接视图；被监控服务的自启动项与配置文件不读不改。
 - `logs` 白名单不得包含会原文回显 token 的日志（如 DSH 的 `web-*.log`、面板自己的 `panel.out/app.out`）。
 

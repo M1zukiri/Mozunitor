@@ -35,6 +35,7 @@ from mozunitor.fileshare import protocol as fileshare_protocol
 # 生产默认 30 s，靠共享级 epoch 在协议写/删/移动时立即失效。
 fileshare_protocol.MANIFEST_TTL_S = 0.0
 from mozunitor.fileshare.shares import ShareStore
+from mozunitor.fileshare import snapshot
 from mozunitor.fileshare import sync as fileshare_sync
 from mozunitor.fileshare.sync import CHUNK, SyncEngine, SyncError, SyncStore
 
@@ -132,10 +133,12 @@ class FlakyClient:
 class FakePeer:
     """一条 TCP 监听 + ShareStore，模拟 mesh 隧道另一端的共享节点。"""
 
-    def __init__(self, store: ShareStore, node: dict, archive=None):
+    def __init__(self, store: ShareStore, node: dict, archive=None,
+                 state_dir=None):
         self.store = store
         self.node = node
         self.archive = archive
+        self.state_dir = state_dir
         self.peer_id = str(node.get("id") or "")
         self.running = False
         self._stop = False
@@ -166,7 +169,8 @@ class FakePeer:
     def _serve(self, conn) -> None:
         try:
             serve_connection(conn, store=self.store, peer_id=self.peer_id,
-                             node=self.node, archive=self.archive, timeout=10.0)
+                             node=self.node, archive=self.archive,
+                             state_dir=self.state_dir, timeout=10.0)
         except OSError:
             pass
         finally:
@@ -197,17 +201,27 @@ def main() -> int:
     share_id = str(share_store.list()[0]["id"])
     ctl = Ctl()
     archive_calls: list[tuple[str, str]] = []
+    state_dir = tmp / "state"
+    store = SyncStore(tmp / "sync.json")
+    archive_when: dict = {"at": None}
+    archive_copy_on: dict = {"on": False}
 
     def remember_archive(share: dict, rel: str) -> None:
         archive_calls.append((str((share or {}).get("id") or ""), str(rel)))
         if str(rel) == "归档异常.txt":
             raise RuntimeError("模拟共享归档失败")
+        if not archive_copy_on["on"]:
+            return
+        target = Path(str((share or {}).get("path") or "")) / str(rel)
+        if target.is_file():
+            snapshot.archive_copy(state_dir, str(share["id"]), target, str(rel),
+                                  now=archive_when["at"])
 
     peer_state = {"peer": None}
 
     def make_peer() -> FakePeer:
         return FakePeer(share_store, {"id": "p1", "name": "假节点"},
-                        archive=remember_archive)
+                        archive=remember_archive, state_dir=state_dir)
 
     peer_state["peer"] = make_peer()
     peer_state["peer"].start()
@@ -224,9 +238,6 @@ def main() -> int:
         if ctl.factory_fail:
             raise FileshareError("E_CONN", "模拟连接失败")
         return FlakyClient(FileshareClient(row, opener), ctl)
-
-    state_dir = tmp / "state"
-    store = SyncStore(tmp / "sync.json")
 
     def make_engine() -> SyncEngine:
         return SyncEngine(state_dir=state_dir, store=store,
@@ -438,6 +449,59 @@ def main() -> int:
               str([p.name for p in archived]))
         check("4 删除计数", task_row(task_id)["stats"]["deletes"] >= 2,
               str(task_row(task_id)["stats"]))
+
+        # ---------------------------------------------------------- 4b 排除规则
+        store.update(task_id, ignore=["忽略/**"])
+        check("4b 任务保存排除规则",
+              task_row(task_id).get("ignore") == ["忽略/**"],
+              str(task_row(task_id).get("ignore")))
+        (local_root / "忽略").mkdir()
+        (local_root / "忽略" / "x.txt").write_text("不参与", encoding="utf-8")
+        (local_root / "保留.txt").write_text("要参与", encoding="utf-8")
+        run_and_wait(task_id)
+        check("4b 排除规则：命中目录不上传、也不删除本地文件",
+              bool(wait_until(lambda: (remote_root / "保留.txt").is_file(), 10))
+              and not (remote_root / "忽略").exists()
+              and (local_root / "忽略" / "x.txt").is_file())
+        store.update(task_id, ignore=[])
+        (local_root / "忽略" / "x.txt").unlink()
+        (local_root / "忽略").rmdir()
+
+        # ---------------------------------------------------------- 4c 远端删除记忆
+        archive_copy_on["on"] = True
+        archive_when["at"] = time.time() - 60
+
+        def remote_delete(rel: str, text: str, local_mtime: float) -> None:
+            remote_file = remote_root / rel
+            remote_file.parent.mkdir(parents=True, exist_ok=True)
+            remote_file.write_text(text, encoding="utf-8")
+            deleter = FileshareClient(
+                {"id": "p1", "port": peer_state["peer"].port}, opener)
+            try:
+                deleter.delete(share_id, rel)
+            finally:
+                deleter.close()
+            local_file = local_root / rel
+            local_file.parent.mkdir(parents=True, exist_ok=True)
+            local_file.write_text(text, encoding="utf-8")
+            ns = int(local_mtime * 1e9)
+            os.utime(local_file, ns=(ns, ns))
+
+        remote_delete("墓碑A/旧.txt", "旧内容", time.time() - 120)
+        run_and_wait(task_id)
+        check("4c 远端已删且本地未改 → 不再推回，本地按删除处理",
+              bool(wait_until(lambda: not (local_root / "墓碑A" / "旧.txt").exists(), 10))
+              and not (remote_root / "墓碑A" / "旧.txt").exists()
+              and any(p.read_text(encoding="utf-8") == "旧内容"
+                      for p in archive_files(task_id, "旧.txt")))
+
+        remote_delete("墓碑B/新.txt", "新内容", time.time() - 10)
+        run_and_wait(task_id)
+        check("4c 远端删除后本地又改过 → 保留本地并写回，记冲突",
+              (local_root / "墓碑B" / "新.txt").is_file()
+              and bool(wait_until(lambda: (remote_root / "墓碑B" / "新.txt").is_file(), 10))
+              and task_row(task_id)["stats"]["conflicts"] >= 1)
+        archive_copy_on["on"] = False
 
         # ---------------------------------------------------------- 5 只拉取
         pull_local = tmp / "local_pull"
