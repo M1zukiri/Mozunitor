@@ -24,6 +24,8 @@ feature/
 
 依赖在 `AppContainer` 手动装配，没有 Hilt/Koin。会话状态用 `StateFlow` 暴露，网络与 DataStore 操作跑在 `Dispatchers.IO`。
 
+`PairEntryHost` 的「设备桥」悬浮按钮只在 `panels`、`overview/{panelId}`、`settings`、`sync` 显示，`login/*`、`links/*`、`ops/*` 隐藏，避免遮挡应用内 WebView 与服务操作页底部内容。
+
 ## 版本基线
 
 | 组件 | 版本 |
