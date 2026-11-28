@@ -491,7 +491,7 @@ def _build_config(path: Path) -> None:
         "access": {"tokens_file": ".state/access-tokens.json"},
         "forwards": {"bind": "127.0.0.1", "ports": []},
         "intervals": {"probe_local_ms": 5000, "sample_local_ms": 60000,
-                      "sample_remote_ms": 60000, "peer_poll_ms": 500,
+                      "peer_poll_ms": 500,
                       "keepalive_ms": 60000},
         "ui": {}, "relay": {"enabled": False},
         "groups": [{"id": "local", "title": "本地"}],

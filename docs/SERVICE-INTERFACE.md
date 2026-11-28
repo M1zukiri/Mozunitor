@@ -54,9 +54,8 @@
 | --- | --- | --- |
 | `tcp` | `host`、`port`（1–65535） | — |
 | `http` | `url`（`http://`/`https://`） | `ok`（状态码整数数组，默认 `[200]`）、`headers` |
-| `process` | `name` 或 `names[]`（任一在跑即算在跑） | `cmd`（命令行子串）、`where`（`local`/`remote`） |
-| `task` | `name`（计划任务名） | `where` |
-| `remote-port` | `port` | — |
+| `process` | `name` 或 `names[]`（任一在跑即算在跑） | `cmd`（命令行子串）、`where`（只接受 `local`） |
+| `task` | `name`（计划任务名） | `where`（只接受 `local`） |
 
 ### 3.2 `start` / `restart`：拉起方式
 
@@ -68,9 +67,8 @@
 | `service` | `name`（Windows 服务名） |
 | `task` | `name`（计划任务名） |
 
-可选透传字段（面板通用执行）：`args`、`cwd`、`env`、`hidden`、`log`、`kill_port`、
-`kill_remote_port`、`wait_port`、`wait_remote_port`、`wait_process`、`wait_remote_process`、
-`wait_s`、`warn`、`why`、`note`。
+可选透传字段（面板通用执行）：`args`、`cwd`、`env`、`hidden`、`log`、`kill_first`（按进程名先杀）、
+`kill_port`、`wait_port`、`wait_process`、`wait_s`、`warn`、`why`、`note`。
 
 ### 3.3 `stop`：终止方式
 

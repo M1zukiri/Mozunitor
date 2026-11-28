@@ -16,6 +16,19 @@ if (-not $py) {
 }
 
 $update = Join-Path $root 'tools\update.py'
+
+if (-not (Test-Path -LiteralPath $update)) {
+    Out-MozuSections @(
+        @{ kind = 'kv'; title = '环境'; rows = @(
+            @{ label = '本端'; value = $env:MOZU_NODE_ID },
+            @{ label = '安装根'; value = $root },
+            @{ label = 'python'; value = "$($py.exe) $($py.ver)" }) },
+        @{ kind = 'notes'; items = @(
+            @{ tone = 'warn'; text = "找不到 $update —— 这次没有更新计划可看。" },
+            @{ tone = 'warn'; text = 'exe 部署只有解包目录里带 tools\update.py，安装根下没有；检查更新要在源码检出目录跑 python tools\update.py --status。' }) }
+    )
+    exit 1
+}
 $out = & $py.exe $update --status 2>&1 | Out-String
 $code = $LASTEXITCODE
 

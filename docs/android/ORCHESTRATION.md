@@ -43,9 +43,9 @@
 - 模拟器 `emulator-5554` 已启动（`-no-window -no-audio -gpu swiftshader_indirect`，API 36）。
   **同一时刻只给一个单元用**；抢装 APK 会让别人的验收读到错误版本。
 - 坑：工程路径含中文时 Gradle 8.13 test worker 报 ClassNotFoundException；用 `subst <盘符>: <worktree>` 后从盘符构建绕过。
-- 坑：18090 端口被一个常驻 `ssh.exe` 隧道（转发到 M1K 的生产 8090）占用，任何用 18090 起的实例都会被该隧道截走流量，
-  表现为「Host 不在允许列表」且响应里是生产节点 `m1zukiri`。起隔离实例前先 `Get-NetTCPConnection -LocalPort <port> -State Listen`
-  确认归属，端口被占就换（D3 用 18100/18543）。
+- 坑：常驻 `ssh.exe` 隧道（历史上面板自带的 18090 → M1K 生产 8090 就是这种，1.3.14 起已移除）会占住端口，
+  用该端口起的实例会被隧道截走流量，表现为「Host 不在允许列表」且响应里是对端节点 `m1zukiri`。
+  起隔离实例前先 `Get-NetTCPConnection -LocalPort <port> -State Listen` 确认归属，端口被占就换（D3 用 18100/18543）。
 - 坑：网络入口必须写在 `listen.network`（`listen.local` + `listen.network` 结构）；写在顶层 `network` 键会被忽略，
   `GET /api/security` 显示 `enabled=false, port=8443`。
 - 坑：`Start-Process` 传环境变量不可靠，且 `-ArgumentList '/c', $cmd` 会把双层引号拆坏（实例会读默认配置起在 8090、

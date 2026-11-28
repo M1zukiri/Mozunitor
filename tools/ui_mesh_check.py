@@ -88,7 +88,7 @@ def build_config(path: Path, *, stub_url: str, settings_file: Path) -> None:
         "peers": {"list": [], "discover": {"tailscale": False}},
         "forwards": {"bind": "127.0.0.1", "ports": []},
         "intervals": {"probe_local_ms": 1500, "sample_local_ms": 60000,
-                      "sample_remote_ms": 60000, "peer_poll_ms": 60000,
+                      "peer_poll_ms": 60000,
                       "keepalive_ms": 60000},
         "ui": {}, "relay": {"enabled": False},
         "groups": [{"id": "local", "title": "本地"}],

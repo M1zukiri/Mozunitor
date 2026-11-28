@@ -145,7 +145,7 @@
       "type": "object",
       "required": ["kind"],
       "properties": {
-        "kind": { "enum": ["tcp", "http", "process", "task", "remote-port"] },
+        "kind": { "enum": ["tcp", "http", "process", "task"] },
         "host": { "type": "string" },
         "port": { "$ref": "#/$defs/port" },
         "url": { "$ref": "#/$defs/httpUrl" },
@@ -161,7 +161,7 @@
           "items": { "type": "string", "minLength": 1 }
         },
         "cmd": { "type": "string" },
-        "where": { "enum": ["local", "remote"] }
+        "where": { "const": "local" }
       },
       "allOf": [
         {
@@ -201,15 +201,6 @@
           },
           "then": {
             "required": ["name"]
-          }
-        },
-        {
-          "if": {
-            "properties": { "kind": { "const": "remote-port" } },
-            "required": ["kind"]
-          },
-          "then": {
-            "required": ["port"]
           }
         }
       ],

@@ -47,7 +47,6 @@
   "intervals": {
     "probe_local_ms": 3000,
     "sample_local_ms": 8000,
-    "sample_remote_ms": 30000,
     "peer_poll_ms": 5000,
     "keepalive_ms": 5000
   },
@@ -68,9 +67,6 @@
       "optional": "collapsed"
     },
     "mobile_hide_optional": true
-  },
-  "relay": {
-    "enabled": false
   },
   "groups": [
     {

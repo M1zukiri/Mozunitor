@@ -51,7 +51,7 @@ def build_config(path: Path) -> None:
         "forwards": {"bind": "127.0.0.1",
                      "ports": [{"service": "panel", "port": PORT + 20, "to": PORT}]},
         "intervals": {"probe_local_ms": 5000, "sample_local_ms": 60000,
-                      "sample_remote_ms": 60000, "peer_poll_ms": 500,
+                      "peer_poll_ms": 500,
                       "keepalive_ms": 60000},
         "ui": {}, "relay": {"enabled": False},
         "groups": [{"id": "local", "title": "本地"}],
@@ -89,7 +89,7 @@ class Client:
 
 
 def main() -> int:
-    print("=== security http selftest (1.3.13 check) ===")
+    print("=== security http selftest (1.3.14 check) ===")
     tmp = Path(tempfile.mkdtemp(prefix="mozu-p2-"))
     cfg = tmp / "services.json"
     state = tmp / "state"

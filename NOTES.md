@@ -731,3 +731,42 @@
   `git bundle unbundle` 取回。
 - 遗留：GitHub 对曾被访问过的旧 commit 仍能解析，彻底清除要联系 GitHub Support；`main` 仍停在 1.1.x，
   当前版本 1.3.13 在 `feat/1.2-mesh`。
+## 2026-11-28 · 1.3.14：删掉 1.1 的 SSH 中继与远端采集通道，跨机可见性归 mesh
+
+- 现象：本机面板常驻 5 个 `relay-*` 服务（`relay-ollama`/`relay-proxy`/`relay-rag`/`relay-dsh`/`relay-panel`）、
+  一个 `remote` 组与一个探 M1K Ollama 的 `llm-endpoint`；`/api/state` 的 `remote_meta` 每 30 秒刷一条
+  `ssh: Could not resolve hostname peer: 不知道这样的主机。（已连续 380 轮）`；`relay-rag`、`relay-dsh`
+  长期红（对端 28000/29387 接了就断），`dsh` 恒红但进程在跑。
+- 原因：1.1 的服务暴露靠本机 `ssh -L` 隧道 + `collect_remote.ps1` 远端采样，1.2 的 mesh 上线后两条通道都没删——
+  面板于是绕开 mesh 鉴权去探对端服务、按本地转发端口判对端死活；`REMOTE_HOST` 还停在 `"peer"` 占位符，
+  每次采样必然失败。判断依据是面板的分工：本机把本地服务注册进来，mesh 负责配对、暴露与引入对端服务；
+  注册一个「直接探远端」的服务等于把 mesh 的活抢过来。`dsh` 恒红则是探针过期：写死 `127.0.0.1:11506`，
+  而 DSH 的回环端口每次启动都变。
+- 修复（`monitor_server.py` 7503 → 7016 行）：删 relay 子系统（`_relay_pipe`/`_relay_handle`/`_relay_listener`/
+  `relay_start_listeners`/`relay_status`/`build_relay_services`、视图 `relay` 字段、保活对 relay 的判活、
+  设置页跳过、`_rag_base` 的中继优先、`main()` 的启动调用）；删远端采集通道（`REMOTE_HOST` 与 4 个 `REMOTE_*`
+  常量、`sample_remote_loop`、`State.remote`/`set_remote`/`remote_failed`、`pid_of`/`pids_of`/`pid_of_name`/
+  `proc_info` 的 `where` 分支、`remote-port` 探针、`kill_remote_port`/`wait_remote_port`/`wait_remote_process`/
+  `start_remote`、`_read_log_tail` 的 `D:` 分支、`tools/collect_remote.ps1`）；`ssh_inline` 改成必须显式传 `host`，
+  只剩 mesh 拉起对端面板一处用。契约同步：`PROBE_KINDS` 去掉 `remote-port`，`probe.where` 只接受 `local`，
+  schema 同步；`restart.kill_first` 写进 `_restart_from_class` 与文档。
+- 服务清单：`dsh` 改成进程探针（`name` 取 `Get-Process` 的 `ProcessName`，不带扩展名；`cmd` 用 `dsh-desktop-host`
+  把主进程从 13 个同名 Electron 进程里挑出来），重启用 `kill_first` + `wait_process`，`ops.open` 删掉；
+  `llm-endpoint` 与 `forwards.ports` 里的 `relay-dsh` 一并删。
+- 自更新检查：`tools/ops/panel/update-status.ps1` 在找不到 `$root\tools\update.py` 时 `exit 1` 并说明
+  「exe 部署只有解包目录里带 tools\update.py」，不再静默 exit 0 让面板显示一份空计划。
+- 验证：`security_selftest`、`security_http_selftest`、`mesh_selftest`、`mesh_discovery_selftest`、
+  `service_interface_selftest`、`app_shell_selftest`、`device_channel_selftest`、`device_sync_api_selftest`、
+  `fileshare_selftest`、`ui_mesh_check` 全 exit 0，`ui_fileshare_check.py` 73 PASS / 0 FAIL。
+  部署后 `/api/state` 里 `relay`/`remote_meta` 字段消失、11 项服务里 `dsh` 转为 `up`（`进程存在（命令行含 dsh-desktop-host）`）、
+  `POST /api/op?id=panel&op=status` 返回 `ok=false, exit_code=1` 并带两条 warn；mesh 侧 `m1zukiri` 仍 `online`
+  （latency 67.7 ms），隧道 `panel → 8091` 仍 `listening`。
+- 部署：本机 `Mozunitor-prod` 换 1.3.14（28786276 字节，SHA256 `9AB663034507E00102AD5DE3EDF1FFF071CA94920EBEF942851049B1255156E3`），
+  旧包改名 `Mozunitor-1.3.13.exe` 留作回滚点，`VERSION.txt` 写 1.3.14；经 IPC `quit` 停实例后
+  `start-mozunitor.cmd --background` 拉起。手工清掉 5 个残留的 `ssh -L` 中继进程（11434/11435/8000/19387/18090）
+  与 1 个卡住的 `ssh peer` 采集进程，端口全部释放。
+- 连带：`AGENTS.md` §4 里的 `tools\ui_fileshare_selftest.py` 从来不存在（真实脚本是 `ui_fileshare_check.py`），
+  本次改掉；`monitor_server.py` 里 `STATE.pids_of("local", port, host)` 的三参调用（签名早已是两参，
+  `py_compile` 查不出来）一并修；9 个自检脚本夹具里的 `sample_remote_ms` 一并删。
+- 遗留：M1K 仍是 1.3.13，它自己的 28000/29387 服务仍不可用——按设计改由 M1K 自己的面板监控，
+  本机不再代看。`peers` 证书指纹与 `mesh.discovery` 未受影响。

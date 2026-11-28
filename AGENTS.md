@@ -76,10 +76,10 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 生产部署：本机 `Mozunitor-prod\`（托盘 exe + `start-mozunitor.cmd` + 自启动快捷方式），M1K `***REMOVED***\`（计划任务 `Mozunitor` 指向同一启动脚本，`RunLevel=HighestAvailable`，脚本带 `--background`）。真实 `services.json` 与 `.state` 只存在部署目录。
 - M1K 的开机自启是计划任务，不是启动目录快捷方式：「设置 → 启动」的两个开关只写 `Startup\Mozunitor.lnk`，在 M1K 上切它会建出重复快捷方式、取消也停不掉任务。
 
-## 保活与中继
+## 保活与节点互联
 
 - 保活参数：`KEEPALIVE_DOWN_STREAK=3`、`KEEPALIVE_BACKOFF_S=(60,120,300)`、`KEEPALIVE_MAX_FAILS=5`；「已恢复」的判定必须在「已暂停」之前；状态经 `/api/state` 的 `item["keepalive"]` 暴露，`max_fails` 由后端下发，前端不写死。
-- 中继：本机 → `ssh -L` → 对端回环 listener → 服务；远端 listener 只绑 `127.0.0.1`，探针必须经中继（HTTP），不能只看本地 TCP（`ssh -L` 会先接受连接再失败）。
+- 跨机可见性只走 mesh：本机不注册「替对端探测/操作」的服务（`probe.kind` 没有 `remote-port`，`where` 只接受 `local`），对端服务由对端自己的面板监控；本机要看对端状态走 peer 卡片与 mesh 隧道。
 - 节点互联（1.1）：一次性配对码 → `mozn_` token → 双方证书指纹互钉；`peers.list` 只负责轮询清单，不承担鉴权。
 - 节点互联（1.2）：`mesh` 段 + 账号挑战应答 + `/api/mesh/tunnel`；发现靠 LAN 广播/Tailnet 枚举，认证失败不进入节点列表；隧道端口由 `TunnelManager` 巡检维护。
 
@@ -89,7 +89,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 图标母版只有 `mozunitor/branding.py` 的 16×16 `PATTERN`：窗口/托盘 ICO 由它运行时生成到 `.state/`（每次启动重写），favicon `static/icon.svg` 由 `tools/make_icon.py` 同源生成，改图标只改母版再重跑工具。`static/icon.svg` 不要手改。
 - `--add-data` 必须用绝对路径：配 `--specpath` 改了 cwd 后相对路径会找不到。排除大模块后体积从 70 MB 降到 28 MB 左右。
 - 发布：打 tag `vX.Y.Z` 并建 GitHub Release，资产只含 exe。当前网络下 `github.com:443` 不通，推送用 `ssh://git@ssh.github.com:443/M1zukiri/Mozunitor.git`（密钥 `~/.ssh/id_ed25519_github`）。
-- 版本号同步点：`monitor_server.py` 的 `SERVER_VERSION`、`mozunitor/__init__.py` 的 `__version__`、两个 selftest 的横幅。
+- 版本号同步点：`monitor_server.py` 的 `SERVER_VERSION`、`mozunitor/__init__.py` 的 `__version__`、`tools\app_shell_selftest.py` / `tools\security_selftest.py` / `tools\security_http_selftest.py` 的横幅。
 
 ## 测试与验收
 

@@ -62,7 +62,6 @@ STATIC = BUNDLE_DIR / "static"
 
 PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 SSH = r"C:\WINDOWS\System32\OpenSSH\ssh.exe"
-REMOTE_HOST = "peer"
 
 # 配置路径可用 MOZU_CONFIG 覆盖：验收脚本要在隔离实例上把整个应用跑起来，
 # 不能拿真实 services.json 去改端口、更不能碰真实服务。
@@ -172,14 +171,6 @@ PEER_TIMEOUT_S = 8.0
 # 对端快照超过这么久没更新，就不再拿它当存活判据，退回本机探测并标明这是降级判断。
 # 取 12 个轮询周期：偶发一两轮拉取失败不该让卡片上的判据来回横跳。
 PEER_SNAPSHOT_STALE_S = 60.0
-# 远端采集（整段脚本经 SSH 送过去）会**间歇性卡死**：2026-10-13 实测同一段 bootstrap 有时
-# 2.4 秒返回、有时 20 秒不返回（那时 tailnet 只能走 DERP 中继，本机与对端已不在同一路由器下）。
-# 所以单次超时不能当结论：短超时 + 重试，且**连续失败到 REMOTE_DOWN_STREAK 才翻成离线** ——
-# 与保活的 KEEPALIVE_DOWN_STREAK 同一个道理。存活判据本身已经不依赖这条通道（见 resolve_status）。
-REMOTE_ATTEMPT_TIMEOUT_S = 25.0
-REMOTE_ATTEMPTS = 2
-REMOTE_RETRY_GAP_S = 3.0
-REMOTE_DOWN_STREAK = 2
 # 转发的动作超时给得比本机宽：对端的重启同样要等到端口真的起来才返回
 FORWARD_TIMEOUT_S = 180.0
 # 同一个 peer 两次「经 SSH 拉起」之间至少隔这么久：面板每几秒轮询一轮，不节流会把
@@ -265,7 +256,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.13"
+SERVER_VERSION = "Mozunitor/1.3.14"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -499,17 +490,16 @@ def run_ps_file(path: Path, timeout: float = 60, args: list[str] | None = None) 
             r.stderr.decode("utf-8-sig", "replace").strip())
 
 
-def ssh_inline(script: str, timeout: float = 40, host: str | None = None) -> tuple[str, str]:
-    """在远端执行 PowerShell 片段；host 缺省仍是 REMOTE_HOST（对端）。
+def ssh_inline(script: str, timeout: float, host: str) -> tuple[str, str]:
+    """在 host 上执行 PowerShell 片段：mesh 拉起对端面板时的唯一跨机通道。
 
-    mesh 下这条通道只干两件事：对端 HTTP 不通时拉起它的面板，以及降级采集。
-    它不参与常规状态获取 —— 那是 /api/node 的活。
+    本机自身的一切都走 run_ps_inline，这里必须显式给 host。
 
     **脚本经 stdin 送过去，不进命令行**：远端默认 shell 是 cmd.exe，命令行上限 8191 字符，
     而 `-EncodedCommand` 要的是 UTF-16LE 的 base64（体积是原文的 2.7 倍）。脚本一旦超过约
     3 KB 就被 cmd 截断 —— 现象是 ssh 返回 1、stdout 全空、stderr 只有一行乱码，看起来像
-    「远端不可达」（2026-10-12 实测：给 collect_remote.ps1 加命令行采集后正好撞上，
-    8652 > 8191）。所以命令行里只有一个定长 bootstrap，gzip+base64 的脚本走 stdin（纯
+    「远端不可达」（2026-10-12 实测，8652 > 8191）。所以命令行里只有一个定长
+    bootstrap，gzip+base64 的脚本走 stdin（纯
     ASCII，不受任何编码假设影响，也不再受长度限制）。
     """
     b64 = base64.b64encode(gzip.compress(script.encode("utf-8"), 9)).decode("ascii")
@@ -518,7 +508,7 @@ def ssh_inline(script: str, timeout: float = 40, host: str | None = None) -> tup
                  "$z=New-Object IO.Compression.GzipStream($m,[IO.Compression.CompressionMode]::Decompress);"
                  "$r=New-Object IO.StreamReader($z,[Text.Encoding]::UTF8);"
                  "Invoke-Expression $r.ReadToEnd()")
-    cmd = [SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host or REMOTE_HOST,
+    cmd = [SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
            f'powershell -NoProfile -NonInteractive -Command "{bootstrap}"']
     try:
         r = subprocess.run(cmd, input=b64.encode("ascii"), capture_output=True, timeout=timeout,
@@ -666,8 +656,6 @@ class State:
         self.lock = threading.RLock()
         self.local: dict = {"ports": [], "procs": [], "cores": os.cpu_count() or 8,
                             "at": 0.0, "error": None}
-        self.remote: dict = {"ports": [], "procs": [], "cores": 16, "at": 0.0,
-                             "online": False, "error": None, "task": {}, "models": []}
         self.probes: dict[str, dict] = {}
         self.since: dict[str, float] = {}
         self.cpu_prev: dict[tuple, tuple] = {}
@@ -705,22 +693,6 @@ class State:
                           "cmd_probed": data.get("cmd_probed", 0)}
             self._update_cpu("local", self.local["procs"], cores)
 
-    def set_remote(self, data: dict) -> None:
-        with self.lock:
-            cores = int(data.get("cores") or 16)
-            self.remote = {"ports": data.get("ports", []), "procs": data.get("procs", []),
-                           "cores": cores, "at": time.time(), "online": True, "error": None,
-                           "task": data.get("task", {}), "models": data.get("models", []),
-                           "tasks": data.get("tasks", []),
-                           "cmd_names": data.get("cmd_names", ""),
-                           "cmd_probed": data.get("cmd_probed", 0)}
-            self._update_cpu("remote", self.remote["procs"], cores)
-
-    def remote_failed(self, err: str) -> None:
-        with self.lock:
-            self.remote["online"] = False
-            self.remote["error"] = err
-            self.remote["at"] = time.time()
 
     # -- 对等节点 -------------------------------------------------------
     def set_peer(self, pid: str, snap: dict, latency_ms: float) -> None:
@@ -754,46 +726,46 @@ class State:
                                 "detail": detail, "at": time.time()}
 
     # -- 查询辅助 -------------------------------------------------------
-    def pid_of(self, where: str, port: int, host: str | None = None) -> int | None:
+    def pid_of(self, port: int, host: str | None = None) -> int | None:
         with self.lock:
-            table = self.local if where == "local" else self.remote
+            table = self.local
             for entry in table["ports"]:
                 if entry["port"] == port and addr_matches(entry.get("addr", ""), host):
                     return entry["pid"]
         return None
 
-    def pids_of(self, where: str, port: int, host: str | None = None) -> list[int]:
+    def pids_of(self, port: int, host: str | None = None) -> list[int]:
         """同一端口可能被多个进程持有（IPv4 / IPv6 各一个），统计内存时不能只取第一个。
 
-        给了 host 就只算满足该地址的监听者 —— 否则 对端 上统计 RAG 的内存会把
-        OENexus 也算进去（反之亦然）。
+        给了 host 就只算满足该地址的监听者 —— 否则同一端口上两个不同用途的监听者
+        会被算进同一笔内存。
         """
         with self.lock:
-            table = self.local if where == "local" else self.remote
+            table = self.local
             return [e["pid"] for e in table["ports"]
                     if e["port"] == port and addr_matches(e.get("addr", ""), host)]
 
-    def pid_of_name(self, where: str, name: str, cmd: str | None = None) -> int | None:
+    def pid_of_name(self, name: str, cmd: str | None = None) -> int | None:
         """端口不固定的服务只能按进程名定位（UU 远程会在多张网卡上随机端口）。
 
-        `cmd` 是命令行子串，用于**名字撞车**的情形：对端 上有六个 python.exe（校园网自动登录、
+        `cmd` 是命令行子串，用于**名字撞车**的情形：本机上有六个 python.exe（校园网自动登录、
         OENexus 的两个 uvicorn、http.server、ollama-proxy、rag），只按名字取必然张冠李戴 ——
         卡片上会显示另一个进程的内存。命令行只有 CIM 拿得到，所以那一列由采集侧按需补。
         """
         want = (cmd or "").lower()
         with self.lock:
-            procs = self.local["procs"] if where == "local" else self.remote["procs"]
+            procs = self.local["procs"]
             hit = next((p for p in procs if p.get("name") == name
                         and (not want or want in (p.get("cmd") or "").lower())), None)
         return hit["pid"] if hit else None
 
-    def proc_info(self, where: str, pid: int | None) -> dict:
+    def proc_info(self, pid: int | None) -> dict:
         if pid is None:
             return {}
         with self.lock:
-            procs = self.local["procs"] if where == "local" else self.remote["procs"]
+            procs = self.local["procs"]
             info = next((p for p in procs if p["pid"] == pid), None)
-            pct = self.cpu_pct.get((where, pid))
+            pct = self.cpu_pct.get(("local", pid))
         if not info:
             return {"pid": pid}
         out = {"pid": pid, "proc_name": info.get("name"), "mem_mb": info.get("mem"),
@@ -983,8 +955,7 @@ def probe_one(svc: dict) -> None:
     sid = svc["id"]
 
     if kind == "http":
-        # headers 用于中继探针：隧道转发到对端回环 listener 时必须带对端的 Host，
-        # 否则会被 Host 校验按 403 拒掉（relay-panel 曾因此长期假红）。
+        # headers 用于「探针必须带特定 Host 才不 403」的服务。
         ok, ms, detail = probe_http(spec["url"], spec.get("ok", [200]),
                                     headers=spec.get("headers"))
         STATE.record_probe(sid, "up" if ok else "down", ms, detail)
@@ -992,50 +963,29 @@ def probe_one(svc: dict) -> None:
         ok, ms = probe_tcp(spec["host"], spec["port"])
         STATE.record_probe(sid, "up" if ok else "down", ms,
                            "端口可达" if ok else "端口无响应")
-    elif kind == "remote-port":
-        with STATE.lock:
-            online = STATE.remote["online"]
-            ports = STATE.remote["ports"]
-        if not online:
-            STATE.record_probe(sid, "down", 0, "远程不可达")
-        elif any(p["port"] == spec["port"] for p in ports):
-            STATE.record_probe(sid, "up", 0, "远程已监听（仅回环）")
-        else:
-            STATE.record_probe(sid, "down", 0, "远程未监听")
     elif kind == "process":
-        where = spec.get("where", "local")
         # names 给「一套工具由多个进程组成」的情形用：任一在跑即算在跑。
         # MajdataViewAlpha 就是如此——桌宠 Launcher 关掉后它拉起的 View 与 Edit 仍在，
         # 只认 Launcher 会报「未运行」，用户照着点「启动」就会再起一份。
-        # cmd 给「名字撞车」的情形用：对端 上有六个 python.exe，只按名字判会把别人家的
+        # cmd 给「名字撞车」的情形用：本机上有六个 python.exe，只按名字判会把别人家的
         # 算成它在跑。命令行那一列由采集侧按需补（probe_cmd_names），这里只做子串匹配。
         with STATE.lock:
-            procs = STATE.local["procs"] if where == "local" else STATE.remote["procs"]
-            reachable = True if where == "local" else STATE.remote["online"]
-            hit, named = process_match(procs, spec)
-        if not reachable:
-            STATE.record_probe(sid, "down", 0, "远程不可达")
+            hit, named = process_match(STATE.local["procs"], spec)
+        if hit:
+            detail = "进程存在" + (f"（命令行含 {spec['cmd']}）" if spec.get("cmd") else "")
+        elif named and spec.get("cmd"):
+            detail = f"有 {named} 个同名进程，命令行都不含 {spec['cmd']}"
         else:
-            if hit:
-                detail = "进程存在" + (f"（命令行含 {spec['cmd']}）" if spec.get("cmd") else "")
-            elif named and spec.get("cmd"):
-                detail = f"有 {named} 个同名进程，命令行都不含 {spec['cmd']}"
-            else:
-                detail = "进程不存在"
-            STATE.record_probe(sid, "up" if hit else "down", 0, detail)
+            detail = "进程不存在"
+        STATE.record_probe(sid, "up" if hit else "down", 0, detail)
     elif kind == "task":
         # 计划任务当探针：**任务状态读得到，而别人会话里的命令行读不到**（Windows 只让调用方
         # 读同会话进程的 CommandLine）。校园网自动登录正是这种情形：它由计划任务拉起、跑在
         # 会话 0，而面板在会话 1 —— 按命令行判会永远报「进程不存在」。
-        where = spec.get("where", "local")
         with STATE.lock:
-            table = STATE.local if where == "local" else STATE.remote
-            tasks = table.get("tasks") or []
-            reachable = True if where == "local" else STATE.remote["online"]
+            tasks = STATE.local.get("tasks") or []
             hit = task_match(tasks, spec)
-        if not reachable:
-            STATE.record_probe(sid, "down", 0, "远程不可达")
-        elif hit is None:
+        if hit is None:
             STATE.record_probe(sid, "down", 0, f"没找到计划任务 {spec['name']}")
         else:
             running = hit.get("state") == "Running"
@@ -1104,57 +1054,6 @@ def sample_local_loop() -> None:
             with STATE.lock:
                 STATE.local["error"] = err or "采集无输出"
         time.sleep(max(1.0, interval - (time.time() - t0)))
-
-
-def _remote_is_down(fails: int) -> bool:
-    """连续失败到阈值才算「远端采集离线」。
-
-    单抽一层是为了能验收：这条通道的失败是**抖动**而不是状态（同一段脚本上一秒超时、下一秒
-    2.4 秒返回），一次失败就翻成离线会让 mem/cpu 那几列整轮变空，而卡片上写着「远程不可达」。
-    """
-    return fails >= REMOTE_DOWN_STREAK
-
-
-def sample_remote_loop() -> None:
-    src = TOOLS / "collect_remote.ps1"
-    if not src.is_file():
-        # mesh 下每端只采集自己：没有「远端」的节点自然没有这个脚本。以前无条件读它，
-        # 于是对端一启动这个线程就抛 FileNotFoundError —— 把单机拓扑当成了通用假设。
-        return
-    # 按 utf-8-sig 读：**必须去掉 BOM**。这条通道以前用 -EncodedCommand 直接吃整段脚本，
-    # 开头的 BOM 被当成空白容忍掉了；改成 Invoke-Expression 之后它变成一个真字符，
-    # 于是第一行 `# 注释` 被当成命令执行（stderr 里一行「无法将 ?# 项识别为 cmdlet」）。
-    script = src.read_text(encoding="utf-8-sig")
-    interval = INTERVALS["sample_remote_ms"] / 1000
-    fails = 0
-    while True:
-        t0 = time.time()
-        # 远端脚本是**整段经 SSH 执行的**，没有参数可传 —— 用前置的变量赋值代替，
-        # 脚本里按 $MozuCmdNames / $MozuTaskNames 取（未定义时当空串，行为与以前一致）。
-        names = probe_cmd_names()
-        tasks = probe_task_names()
-        head = (f"$MozuCmdNames = '{','.join(names)}'\n" if names else "") \
-            + (f"$MozuTaskNames = '{','.join(tasks)}'\n" if tasks else "")
-        out, err = "", ""
-        for attempt in range(REMOTE_ATTEMPTS):
-            out, err = ssh_inline(head + script, timeout=REMOTE_ATTEMPT_TIMEOUT_S)
-            if out.startswith("{"):
-                break
-            if attempt + 1 < REMOTE_ATTEMPTS:
-                time.sleep(REMOTE_RETRY_GAP_S)
-        if out.startswith("{"):
-            try:
-                STATE.set_remote(json.loads(out))
-                fails = 0
-            except json.JSONDecodeError as e:
-                STATE.remote_failed(f"远程采集输出无法解析: {e}")
-        else:
-            fails += 1
-            # 没到阈值就保留上一轮的数据：那几列显示的是「上一次采集到的值」，
-            # 比清空更诚实（清空会被读成「这些服务没有进程」）。
-            if _remote_is_down(fails):
-                STATE.remote_failed(f"{err or 'SSH 无输出'}（已连续 {fails} 轮）")
-        time.sleep(max(2.0, interval - (time.time() - t0)))
 
 
 def sample_models_loop() -> None:
@@ -1404,11 +1303,6 @@ def build_view() -> dict:
         probes = dict(STATE.probes)
         since = dict(STATE.since)
         local_at = STATE.local["at"]
-        remote_at = STATE.remote["at"]
-        remote_online = STATE.remote["online"]
-        remote_error = STATE.remote["error"]
-        task = dict(STATE.remote.get("task") or {})
-        models = list(STATE.remote.get("models") or [])
         verify_state = dict(STATE.verify) if STATE.verify else None
         peers_state = {k: dict(v) for k, v in STATE.peers.items()}
 
@@ -1448,18 +1342,17 @@ def build_view() -> dict:
         pr = {"status": rs["status"], "detail": rs.get("detail") or "",
               "latency_ms": rs.get("latency_ms")}
         pid_ref = svc.get("pid_ref") or {}
-        where = pid_ref.get("where")
-        if where and "port" in pid_ref:
+        if "port" in pid_ref:
             _pid_host, _pid_port = split_hostport(pid_ref["port"])
-            pid = STATE.pid_of(where, _pid_port, _pid_host)
-        elif where and "process" in pid_ref:
-            pid = STATE.pid_of_name(where, pid_ref["process"], pid_ref.get("cmd"))
+            pid = STATE.pid_of(_pid_port, _pid_host)
+        elif "process" in pid_ref:
+            pid = STATE.pid_of_name(pid_ref["process"], pid_ref.get("cmd"))
         else:
             pid = None
-        # 端口上的进程未必是服务本身：中继的 ssh -L 会长期占着服务要用的端口，
+        # 端口上的进程未必是服务本身：sshd/ssh 的转发会长期占着服务要用的端口，
         # 按端口取 pid 会把隧道进程当成服务（dsh 曾显示 pid=ssh、内存 11MB）。
         if pid is not None:
-            info = STATE.proc_info(where, pid)
+            info = STATE.proc_info(pid)
             name = str(info.get("name") or "").lower()
             want = str(pid_ref.get("process") or "").lower()
             if name in _FORWARDER_PROC or (want and name != want):
@@ -1521,7 +1414,7 @@ def build_view() -> dict:
         # 变成最难查的那类问题；这种情况由 nesting_precheck() 在启动时打印出来。
         if svc.get("under") in by_id and svc["under"] != sid:
             item["under"] = svc["under"]
-        item.update(STATE.proc_info(where, pid) if where else {})
+        item.update(STATE.proc_info(pid) if pid is not None else {})
         # 服务自己声明的操作面，原样透传；卡片上的摘要徽章由适配器按需给出。
         # 这里不再认服务是谁 —— 原先的 models_api / "rag" / "sillytavern" 三处特判已删除。
         item["ops"] = svc.get("ops") or []
@@ -1556,12 +1449,7 @@ def build_view() -> dict:
         "summary": summary,
         "ui": ui_config(),
         "tiers": list(TIER_ORDER),
-        "relay": relay_status(),
         "mesh": mesh_snapshot(),
-        "remote_meta": {"online": remote_online, "at": remote_at, "error": remote_error,
-                        "task": task, "models": models,
-                        "cmd_names": STATE.remote.get("cmd_names", ""),
-                        "cmd_probed": STATE.remote.get("cmd_probed", 0)},
         "local_meta": {"at": local_at, "error": STATE.local["error"],
                        "cmd_names": STATE.local.get("cmd_names", ""),
                        "cmd_probed": STATE.local.get("cmd_probed", 0)},
@@ -1587,7 +1475,6 @@ def build_node_snapshot() -> dict:
         "meta": view["local_meta"],
         "restarts": view["restarts"],
         "rag_verify": view["rag_verify"],
-        "relay": relay_status(),
     }
 
 
@@ -1640,109 +1527,12 @@ def wait_port(host: str, port: int, seconds: float) -> bool:
     return False
 
 
-def _remote_port_probe(spec, seconds: float, cmd: str, probe: str,
-                       settle_s: int = 12) -> tuple[str, str]:
-    """一次远程轮询：等端口，顺带读启动脚本自己写下的结果文件。
-
-    返回 (状态, 说明)，状态取 ready / failed / pending。端口是异步启动脚本的唯一硬事实，
-    结果文件只用来把「没起来」拆成具体原因。settle_s 是端口监听后、等结果文件落盘的余量。
-
-    结果文件的「新鲜度」不看绝对时间戳（两台机器时钟未必一致），只看文件的
-    LastWriteTime 距现在多久——启动脚本的判定只在启动后几十秒内产生。
-
-    cmd 是**命令文本**，直接内联执行。不能用 _ps_quote 包成字符串再 & 调用：脚本
-    自己就带单引号（Get-Content 'D:...'），包一层会变成字符串字面量，PowerShell 报
-    「表达式或语句中包含意外的标记」。
-    """
-    want_host, want_port = split_hostport(spec)
-    why_cmd = f"$why = (({cmd} 2>&1) | Out-String).Trim() -replace '\\s+', ' '; " if cmd else ""
-    # 端口一监听就跳出等待循环，可此刻启动脚本往往还没写结果文件（它有自己的轮询周期）。
-    # 所以只要端口起来了而结果文件还没成形，就再等它一段，然后重新判定一次状态 —— $state
-    # 是在这之前算的，不重算就会把「已监听」退回成信息量为零的兜底文案。
-    settle = (f"if ($hit -and $state -eq 'NONE') {{ Start-Sleep -Seconds {settle_s}; {why_cmd}"
-              f"if (-not $why) {{ $t2 = ((Get-Content $f -Raw -EA SilentlyContinue) -replace '\\s+', ' ').Trim(); $why = $t2 }}; "
-              f"if ($why -match 'ERROR') {{ $state = 'ERROR' }} "
-              f"elseif ($why -match 'ALREADY') {{ $state = 'ALREADY' }} "
-              f"elseif ($why -match 'READY') {{ $state = 'READY' }} }} ") if cmd else ""
-    script = (f"$ProgressPreference='SilentlyContinue'; "
-              f"$deadline = (Get-Date).AddSeconds({int(seconds)}); $hit = $false; "
-              f"do {{ if (Get-NetTCPConnection -State Listen -LocalPort {want_port} "
-              f"-EA SilentlyContinue{_port_addr_filter(want_host)}) "
-              f"{{ $hit = $true; break }}; Start-Sleep -Milliseconds 800 }} "
-              f"while ((Get-Date) -lt $deadline); "
-              f"$state = 'NONE'; $msg = ''; "
-              f"$f = {_ps_quote(probe)}; "
-              f"if (Test-Path $f) {{ "
-              f"  $i = Get-Item $f; "
-              f"  if (((Get-Date) - $i.LastWriteTime).TotalSeconds -lt 600) {{ "
-              f"    $t = ((Get-Content $f -Raw) -replace '\\s+', ' ').Trim(); "
-              f"    if ($t -match 'READY') {{ $state = 'READY' }} "
-              f"elseif ($t -match 'ERROR') {{ $state = 'ERROR' }} "
-              f"elseif ($t -match 'ALREADY') {{ $state = 'ALREADY' }} "
-              f"    $msg = $t }} }}; "
-              f"$why = ''; "
-              f"if ($state -eq 'READY') {{ {why_cmd} }}; "
-              f"{settle}"
-              f"'##RESULT|' + $hit + '|' + $state + '|' + $why + '|' + $msg")
-    out, err = ssh_inline(script, timeout=seconds + 30)
-
-    fields = None
-    for line in out.splitlines():
-        if line.startswith("##RESULT|"):
-            fields = line.split("|", 4)
-            break
-    if not fields or len(fields) < 5:
-        return "pending", (err.strip()[:200] or "远程未返回结果")
-
-    _, hit, state, why, msg = fields
-    if err.strip() and not out.strip():
-        return "pending", err.strip()[:200]
-
-    if hit == "True" and state == "READY" and why:
-        return "ready", why[:300]
-    if hit == "True":
-        return "ready", f"远程 {port_label(spec)} 已监听"
-    if state in ("ERROR", "ALREADY"):
-        return "failed", msg[:300] or state
-    return "pending", msg[:300]
-
-
-def wait_remote_port(spec, seconds: float, cmd: str = "",
-                     probe: str = "") -> tuple[str, str]:
-    """远程端口只绑在它自己的回环上，本机连不到，只能让远程自己轮询。
-
-    启动脚本是异步点火的（计划任务实例秒退），所以「已下发」不等于「已拉起」——判据只能
-    是端口监听。分三次短轮询而不是一次长轮询：脚本判定失败时提前返回，端口起来时立即
-    返回，都不必把 wait_s 等满。
-    """
-    last = ""
-    for _ in range(3):
-        try:
-            state, why = _remote_port_probe(spec, seconds, cmd, probe)
-        except Exception as e:                                     # noqa: BLE001
-            state, why = "pending", f"{type(e).__name__}: {e}"
-        if state in ("ready", "failed"):
-            return state, why
-        last = why
-    return "pending", last or f"等待 {int(seconds) * 3} 秒仍未监听"
-
-
 def wait_local_process(name: str, seconds: float) -> bool:
     script = (f"$deadline = (Get-Date).AddSeconds({int(seconds)}); $hit = $false; "
               f"do {{ if (Get-Process -Name '{name}' -EA SilentlyContinue) {{ $hit = $true; break }}; "
               f"Start-Sleep -Milliseconds 700 }} while ((Get-Date) -lt $deadline); "
               f"if ($hit) {{ 'UP' }} else {{ 'DOWN' }}")
     out, _ = run_ps_inline(script, timeout=seconds + 20)
-    return "UP" in out
-
-
-def wait_remote_process(name: str, seconds: float) -> bool:
-    script = (f"$ProgressPreference='SilentlyContinue'; "
-              f"$deadline = (Get-Date).AddSeconds({int(seconds)}); $hit = $false; "
-              f"do {{ if (Get-Process -Name '{name}' -EA SilentlyContinue) {{ $hit = $true; break }}; "
-              f"Start-Sleep -Milliseconds 700 }} while ((Get-Date) -lt $deadline); "
-              f"if ($hit) {{ 'UP' }} else {{ 'DOWN' }}")
-    out, _ = ssh_inline(script, timeout=seconds + 30)
     return "UP" in out
 
 
@@ -1762,12 +1552,6 @@ def _kill_port_script(port: int, host: str) -> str:
 def kill_local_port(spec) -> str:
     host, port = split_hostport(spec)
     out, err = run_ps_inline(_kill_port_script(port, host), timeout=25)
-    return out or err or "无输出"
-
-
-def kill_remote_port(spec) -> str:
-    host, port = split_hostport(spec)
-    out, err = ssh_inline(_kill_port_script(port, host), timeout=30)
     return out or err or "无输出"
 
 
@@ -1837,38 +1621,11 @@ def start_local(r: dict, steps: list) -> None:
                                  f"(Get-Service -Name '{r['name']}').Status", timeout=45)
         steps.append({"t": "启动", "msg": f"Restart-Service {r['name']} → {out or err}"})
     elif kind == "task":
-        # 计划任务，与 remote-task 对称。任务默认「已在运行就不开新实例」，所以重复 Start 是
+        # 计划任务：任务默认「已在运行就不开新实例」，所以重复 Start 是
         # 安全的空操作 —— 正是保活需要的幂等（校园网自动登录就靠这条）。
         out, err = run_ps_inline(f"Start-ScheduledTask -TaskName '{r['name']}'; "
                                  f"Start-Sleep -Seconds 2; "
                                  f"(Get-ScheduledTask -TaskName '{r['name']}').State", timeout=60)
-        steps.append({"t": "启动", "msg": f"Start-ScheduledTask {r['name']} → {out or err}"})
-
-
-def start_remote(r: dict, steps: list) -> None:
-    kind = r["kind"]
-    if kind == "remote-ps1":
-        script = f"$ProgressPreference='SilentlyContinue'; & '{r['path']}' | Out-Null"
-        if r.get("log_after"):                       # 脚本本身不产出 stdout，取它自己的日志回执
-            script += f"; Get-Content -Path '{r['log_after']}' -Tail 4 -Encoding UTF8"
-        out, err = ssh_inline(script, timeout=180)
-        msg = f"已执行 {Path(r['path']).name}"
-        if out.strip():
-            msg += " → " + " ｜ ".join(ln.strip() for ln in out.strip().splitlines()[-4:] if ln.strip())
-        elif err:
-            msg += f"（stderr: {err[:180]}）"
-        steps.append({"t": "启动", "msg": msg})
-    elif kind == "remote-service":
-        out, err = ssh_inline(f"$ProgressPreference='SilentlyContinue'; "
-                              f"Restart-Service -Name '{r['name']}' -Force; "
-                              f"Start-Sleep -Seconds 2; "
-                              f"(Get-Service -Name '{r['name']}').Status", timeout=70)
-        steps.append({"t": "启动", "msg": f"远程 Restart-Service {r['name']} → {out or err}"})
-    elif kind == "remote-task":
-        out, err = ssh_inline(f"$ProgressPreference='SilentlyContinue'; "
-                              f"Start-ScheduledTask -TaskName '{r['name']}'; "
-                              f"Start-Sleep -Seconds 2; "
-                              f"(Get-ScheduledTask -TaskName '{r['name']}').State", timeout=60)
         steps.append({"t": "启动", "msg": f"Start-ScheduledTask {r['name']} → {out or err}"})
 
 
@@ -1911,22 +1668,22 @@ def _kill_filter_ps(entries: list[dict]) -> str:
     )
 
 
-def _mem_of(where: str, pids) -> int:
+def _mem_of(pids) -> int:
     wanted = {p for p in pids if p}
     if not wanted:
         return 0
     with STATE.lock:
-        procs = STATE.local["procs"] if where == "local" else STATE.remote["procs"]
+        procs = STATE.local["procs"]
     return sum(p.get("mem", 0) for p in procs if p["pid"] in wanted)
 
 
-def _pids_by_name(where: str, entries) -> list[int]:
+def _pids_by_name(entries) -> list[int]:
     """进程表里与 kill 声明匹配的 pid；带路径限定的项按进程路径再筛一次。"""
     ents = contract.kill_entries(entries)
     if not ents:
         return []
     with STATE.lock:
-        procs = STATE.local["procs"] if where == "local" else STATE.remote["procs"]
+        procs = STATE.local["procs"]
     out: list[int] = []
     for p in procs:
         name = p.get("name")
@@ -1944,22 +1701,6 @@ def _pids_by_name(where: str, entries) -> list[int]:
 def _local_kill_names(entries) -> str:
     out, err = run_ps_inline(_kill_filter_ps(contract.kill_entries(entries)), timeout=30)
     return out or err
-
-
-def _remote_kill_names(entries) -> str:
-    script = "$ProgressPreference='SilentlyContinue'; " + _kill_filter_ps(
-        contract.kill_entries(entries))
-    out, err = ssh_inline(script, timeout=40)
-    return out or err
-
-
-def _remote_port_listening(spec) -> bool:
-    host, port = split_hostport(spec)
-    out, _ = ssh_inline(f"$ProgressPreference='SilentlyContinue'; "
-                        f"if (Get-NetTCPConnection -State Listen -LocalPort {port} -EA SilentlyContinue"
-                        f"{_port_addr_filter(host)}) "
-                        f"{{ 'UP' }} else {{ 'DOWN' }}", timeout=25)
-    return "UP" in out
 
 
 def _needs_elevation(steps: list[dict]) -> bool:
@@ -1984,7 +1725,7 @@ def _terminate_probe(svc: dict) -> dict:
             continue
         host, port = split_hostport(spec)
         try:
-            pids = [int(pid) for pid in STATE.pids_of("local", port, host)]
+            pids = [int(pid) for pid in STATE.pids_of(port, host)]
         except Exception:                        # noqa: BLE001 —— 预检失败不拦动作
             return {}
         if not pids:
@@ -2022,20 +1763,14 @@ def do_stop(svc: dict) -> dict:
                 "elapsed_s": 0, "freed_mb": 0, "at": now_iso()}
 
     # 内存必须杀之前量，杀完进程表里就没它了。同一端口可能被多个进程持有，按端口统计要取全部
-    # —— 但**只取满足声明地址的那些**：对端 上 8000 有两个人，不按地址算就会把对方的内存也算进来。
+    # —— 但**只取满足声明地址的那些**：同一端口上 IPv4/IPv6 各一个，不按地址算会多算。
     freed = 0
     if "kill_port" in st:
         _h, _p = split_hostport(st["kill_port"])
-        freed += _mem_of("local", STATE.pids_of("local", _p, _h))
+        freed += _mem_of(STATE.pids_of(_p, _h))
     if st.get("kill_first"):
-        freed += _mem_of("local", _pids_by_name("local", st["kill_first"]))
-    if "kill_remote_port" in st:
-        _h, _p = split_hostport(st["kill_remote_port"])
-        freed += _mem_of("remote", STATE.pids_of("remote", _p, _h))
-    if st.get("kill_first_remote"):
-        freed += _mem_of("remote", _pids_by_name("remote", st["kill_first_remote"]))
+        freed += _mem_of(_pids_by_name(st["kill_first"]))
 
-    remote = "kill_remote_port" in st
     ok = True
 
     # 守护进程必须先杀。ollama app.exe 这类托盘程序会在 serve 被杀掉的瞬间把它重新拉起来，
@@ -2043,41 +1778,21 @@ def do_stop(svc: dict) -> dict:
     if st.get("kill_first"):
         names = st["kill_first"]
         steps.append({"t": "终止", "msg": f"本机守护进程 {_kill_labels(names)} → {_local_kill_names(names)}"})
-    if st.get("kill_first_remote"):
-        names = st["kill_first_remote"]
-        steps.append({"t": "终止", "msg": f"远程守护进程 {_kill_labels(names)} → {_remote_kill_names(names)}"})
-
-    def _kill_primary() -> str:
-        if remote:
-            return f"远程 {port_label(st['kill_remote_port'])} → {kill_remote_port(st['kill_remote_port'])}"
-        return f"本机 {port_label(st['kill_port'])} → {kill_local_port(st['kill_port'])}"
-
-    def _port_alive() -> bool:
-        if remote:
-            return _remote_port_listening(st["kill_remote_port"])
+    if "kill_port" in st:
+        steps.append({"t": "终止",
+                      "msg": f"本机 {port_label(st['kill_port'])} → {kill_local_port(st['kill_port'])}"})
+        time.sleep(1.2)
         h, p = split_hostport(st["kill_port"])
-        return probe_tcp(h or "127.0.0.1", p, 1.5)[0]
-
-    if remote or "kill_port" in st:
-        steps.append({"t": "终止", "msg": _kill_primary()})
-        time.sleep(1.5 if remote else 1.2)
-        if _port_alive():                 # 还有东西在把它拉回来，再补一刀
+        if probe_tcp(h or "127.0.0.1", p, 1.5)[0]:    # 还有东西在把它拉回来，再补一刀
             steps.append({"t": "重试", "msg": "端口仍被占用，再杀一次"})
-            steps.append({"t": "终止", "msg": _kill_primary()})
+            steps.append({"t": "终止",
+                          "msg": f"本机 {port_label(st['kill_port'])} → {kill_local_port(st['kill_port'])}"})
             time.sleep(1.5)
-        gone = not _port_alive()
-        label = port_label(st.get("kill_remote_port") or st["kill_port"])
+        gone = not probe_tcp(h or "127.0.0.1", p, 1.5)[0]
         steps.append({"t": "确认",
-                      "msg": f"{'远程' if remote else '本机'} {label} "
+                      "msg": f"本机 {port_label(st['kill_port'])} "
                              + ("已释放" if gone else "仍在监听（有守护进程在把它拉回来）")})
         ok = ok and gone
-    elif "remote_service" in st:
-        nm = st["remote_service"]
-        out, err = ssh_inline(f"$ProgressPreference='SilentlyContinue'; "
-                              f"Stop-Service -Name '{nm}' -Force -EA SilentlyContinue; "
-                              f"Start-Sleep -Seconds 2; (Get-Service -Name '{nm}').Status", timeout=70)
-        steps.append({"t": "终止", "msg": f"远程 Stop-Service {nm} → {out or err}"})
-        ok = ok and ("Stopped" in out)
     elif "service" in st:
         nm = st["service"]
         out, err = run_ps_inline(f"Stop-Service -Name '{nm}' -Force -EA SilentlyContinue; "
@@ -2102,18 +1817,20 @@ def do_restart(svc: dict) -> dict:
                 "elapsed_s": 0}
 
     kill_failed: list[str] = []
-    if "kill_remote_port" in r:
-        spec = r["kill_remote_port"]
-        msg = kill_remote_port(spec)
-        steps.append({"t": "停止", "msg": f"远程 {port_label(spec)} → {msg}"})
-        if "denied" in msg.lower():
-            kill_failed.append(f"远程 {port_label(spec)} 终止被拒绝")
     if "kill_port" in r:
         spec = r["kill_port"]
         msg = kill_local_port(spec)
         steps.append({"t": "停止", "msg": f"本机 {port_label(spec)} → {msg}"})
         if "denied" in msg.lower():
             kill_failed.append(f"本机 {port_label(spec)} 终止被拒绝")
+    if r.get("kill_first"):
+        names = r["kill_first"]
+        msg = _local_kill_names(names)
+        steps.append({"t": "停止", "msg": f"本机进程 {_kill_labels(names)} → {msg}"})
+        if "denied" in msg.lower() or "拒绝访问" in msg:
+            kill_failed.append(f"本机进程 {_kill_labels(names)} 终止被拒绝")
+        else:
+            time.sleep(1.2)          # 句柄要时间释放，立刻拉起会撞上「已在运行」
     if kill_failed:
         steps.append({"t": "失败",
                       "msg": "；".join(kill_failed)
@@ -2126,45 +1843,13 @@ def do_restart(svc: dict) -> dict:
         remember(entry)
         return entry
 
-    if r["kind"].startswith("remote-"):
-        start_remote(r, steps)
-    else:
-        start_local(r, steps)
+    start_local(r, steps)
 
-    if "wait_remote_port" in r:
-        spec = r["wait_remote_port"]
-        label = port_label(spec)
-        state, why = wait_remote_port(spec, r.get("wait_s", 30),
-                                      cmd=r.get("probe_cmd", ""), probe=r.get("probe_log", ""))
-        if state == "ready":
-            # 启动脚本的结论形如「2026-09-22 02:27:30 READY dsh web listening on ...」，
-            # 时间戳与端口都是读者已知的，只留结论本身。
-            note = why.split(" ", 2)[-1].strip() if why else ""
-            if note.upper().startswith("READY"):
-                note = note[5:].strip()
-            msg = f"远程 {label} 已监听"
-            if note:
-                msg += f"（启动脚本：{note[:160]}）"
-        elif state == "failed":
-            msg = f"远程 {label} 未拉起 —— {why}"
-        elif why and "ALREADY" in why:
-            msg = f"远程 {label} 仍被其他进程占用，启动脚本未执行"
-        else:
-            msg = f"远程 {label} 等待 {int(r.get('wait_s', 30)) * 3} 秒仍未监听"
-            if why:
-                msg += f"（{why}）"
-        steps.append({"t": "确认", "msg": msg})
-        result_ok = state == "ready"
-    elif "wait_port" in r:
+    if "wait_port" in r:
         h, p = split_hostport(r["wait_port"])
         ok = wait_port(h or "127.0.0.1", p, r.get("wait_s", 30))
         steps.append({"t": "确认",
                       "msg": f"本机 {port_label(r['wait_port'])} " + ("已监听" if ok else "仍未监听")})
-        result_ok = ok
-    elif "wait_remote_process" in r:
-        nm = r["wait_remote_process"]
-        ok = wait_remote_process(nm, r.get("wait_s", 30))
-        steps.append({"t": "确认", "msg": f"远程进程 {nm} " + ("已就绪" if ok else "未出现")})
         result_ok = ok
     elif "wait_process" in r:
         nm = r["wait_process"]
@@ -2264,13 +1949,7 @@ def keepalive_tick() -> None:
 
         # 「已恢复」这一步必须在 paused 之前判：被暂停的服务可能因为使用者手动重启、
         # 或它自己恢复而重新在线，那时保活应当自动接上 —— 否则「暂停」就成了单向门。
-        # 中继服务的存活看本地转发端口，不看经中继的 HTTP：对端服务挂了时隧道本身是好的，
-        # 重启隧道无济于事，只会把保活自己推到暂停（旧 rag-tunnel 的假红教训）。
         alive = probes.get(sid, {}).get("status") == "up"
-        if svc.get("relay"):
-            wait_port = int((svc.get("restart") or {}).get("wait_port") or 0)
-            if wait_port:
-                alive = probe_tcp("127.0.0.1", wait_port, timeout=1.0)[0]
         if alive:
             st.update(down_streak=0, fails=0, next_at=0.0, last_error="",
                       waiting_on="", paused=False)
@@ -2854,8 +2533,7 @@ KEEPALIVE_CFG = {"down_streak": KEEPALIVE_DOWN_STREAK,
                  "backoff": list(KEEPALIVE_BACKOFF_S),
                  "max_fails": KEEPALIVE_MAX_FAILS}
 CARD_PREF_FIELDS = ("role", "detail", "metrics", "deps", "note", "warn", "badges", "keepalive")
-INTERVAL_KEYS = ("probe_local_ms", "sample_local_ms", "sample_remote_ms",
-                 "peer_poll_ms", "keepalive_ms")
+INTERVAL_KEYS = ("probe_local_ms", "sample_local_ms", "peer_poll_ms", "keepalive_ms")
 INTERVAL_RANGE = (500, 3600000)
 TIER_VALUES = ("core", "normal", "optional")
 
@@ -2883,8 +2561,6 @@ def _find_service(sid: str) -> dict | None:
 def settings_snapshot(loopback: bool) -> dict:
     services = []
     for svc in SERVICES:
-        if svc.get("relay"):
-            continue                      # 中继服务由 relay 配置派生，不在设置页编辑
         row = {
             "id": svc["id"], "name": svc["name"], "group": svc.get("group"),
             "tier": svc_tier(svc), "card": svc.get("card") or {},
@@ -2925,7 +2601,7 @@ def _valid_probe(probe: dict) -> dict:
     if not isinstance(probe, dict):
         raise ValueError("probe 必须是对象")
     kind = str(probe.get("kind") or "")
-    if kind not in ("tcp", "http", "process", "task", "remote-port"):
+    if kind not in ("tcp", "http", "process", "task"):
         raise ValueError(f"未知探测方式 {kind!r}")
     out = {"kind": kind}
     for key in ("host", "url", "name"):
@@ -3011,8 +2687,6 @@ def apply_panel_settings(section: str, values: dict, via: str, loopback: bool) -
                 svc = _find_service(sid)
                 if not svc:
                     raise ValueError(f"未知服务 id {sid!r}")
-                if svc.get("relay"):
-                    raise ValueError("中继服务由 relay 配置生成，请在 relay 配置里改")
                 patch = values.get("patch") or {}
                 if not isinstance(patch, dict):
                     raise ValueError("patch 必须是对象")
@@ -3041,8 +2715,6 @@ def apply_panel_settings(section: str, values: dict, via: str, loopback: bool) -
                 svc = _find_service(sid)
                 if not svc:
                     raise ValueError(f"未知服务 id {sid!r}")
-                if svc.get("relay"):
-                    raise ValueError("中继服务由 relay 配置生成，请在 relay 配置里改")
                 for key in ("restart", "stop"):
                     if key not in values:
                         continue
@@ -3077,12 +2749,6 @@ def _http_json(url: str, payload=None, timeout: float = 10.0) -> dict:
 
 
 def _rag_base(svc: dict) -> str:
-    # 中继开启时优先走本机回环端口：RAG 的写请求也收敛到 Mozunitor 通道。
-    relay = CFG.get("relay") or {}
-    if relay.get("enabled"):
-        for c in (relay.get("consumers") or []):
-            if c.get("service") == svc.get("id") and c.get("local_port"):
-                return f"http://127.0.0.1:{int(c['local_port'])}"
     from urllib.parse import urlsplit
     probe = svc.get("probe") or {}
     url = str(probe.get("url") or "")
@@ -4070,7 +3736,6 @@ def _fileshare_conflict_detail(root_key: str, rel: str) -> dict:
     return result
 
 
-
 def _fileshare_mount_view() -> dict:
     info = fileshare_mount.load_mount(FILESHARE_MOUNT_PATH)
     port = int(FILESHARE_WEBDAV.port) if FILESHARE_WEBDAV is not None else 0
@@ -4309,144 +3974,6 @@ def _mesh_forward(peer_id: str, path: str, payload: dict) -> tuple[int, dict] | 
         return 502, {"error": f"转发到 {peer_id} 失败：{exc}"}
 
 
-# ---------------------------------------------------------------- 中继
-#
-# 本机 Mozunitor → SSH → 对端 Mozunitor → 对端服务。远端只听回环，SSH 是唯一入口；
-# 本机把每条消费者注册成保活服务（ssh -L 进程），复用既有探测/重启/告警。
-_RELAY_LOCK = threading.Lock()
-_RELAY_STATE: dict = {}
-
-
-def relay_status() -> dict:
-    with _RELAY_LOCK:
-        return {"enabled": bool((CFG.get("relay") or {}).get("enabled")),
-                "listeners": [dict(v) for v in _RELAY_STATE.values()]}
-
-
-def _relay_pipe(src: socket.socket, dst: socket.socket) -> None:
-    try:
-        while True:
-            data = src.recv(65536)
-            if not data:
-                break
-            dst.sendall(data)
-    except OSError:
-        pass
-    finally:
-        for s in (src, dst):
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                s.close()
-            except OSError:
-                pass
-
-
-def _relay_handle(conn: socket.socket, item: dict, st: dict) -> None:
-    target = str(item.get("target") or "")
-    host, port = split_hostport(target)
-    try:
-        up = socket.create_connection((host or "127.0.0.1", port), timeout=10)
-    except OSError as e:
-        with _RELAY_LOCK:
-            st["last_error"] = f"连不到 {target}：{e}"
-        try:
-            conn.close()
-        except OSError:
-            pass
-        return
-    threading.Thread(target=_relay_pipe, args=(conn, up), daemon=True).start()
-    threading.Thread(target=_relay_pipe, args=(up, conn), daemon=True).start()
-
-
-def _relay_listener(item: dict) -> None:
-    from urllib.parse import urlsplit
-    cfg = CFG.get("relay") or {}
-    port = int(item.get("port") or 0)
-    if not (1 <= port <= 65535):
-        print(f"[中继] 端口非法：{item.get('port')!r}")
-        return
-    st = {"id": item.get("id") or f"relay-{port}", "port": port,
-          "target": item.get("target"), "service": item.get("service"),
-          "listening": False, "connections": 0, "last_error": ""}
-    with _RELAY_LOCK:
-        _RELAY_STATE[st["id"]] = st
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        srv.bind((str(cfg.get("bind") or "127.0.0.1"), port))
-        srv.listen(64)
-    except OSError as e:
-        with _RELAY_LOCK:
-            st["last_error"] = f"监听失败：{e}"
-        print(f"[中继] {st['id']} 监听失败：{e}")
-        try:
-            srv.close()
-        except OSError:
-            pass
-        return
-    with _RELAY_LOCK:
-        st["listening"] = True
-    print(f"[中继] {st['id']} 监听 127.0.0.1:{port} → {item.get('target')}")
-    while True:
-        try:
-            conn, _ = srv.accept()
-        except OSError as e:
-            with _RELAY_LOCK:
-                st["last_error"] = f"accept 失败：{e}"
-            time.sleep(1.0)
-            continue
-        with _RELAY_LOCK:
-            st["connections"] += 1
-        threading.Thread(target=_relay_handle, args=(conn, item, st), daemon=True).start()
-
-
-def relay_start_listeners() -> None:
-    cfg = CFG.get("relay") or {}
-    if not cfg.get("enabled"):
-        return
-    for item in (cfg.get("listeners") or []):
-        threading.Thread(target=_relay_listener, args=(item,), daemon=True,
-                         name=f"relay-{item.get('id')}").start()
-
-
-def build_relay_services() -> list[dict]:
-    """把本机的中继消费者注册成保活服务；配置里只有 consumers，服务是派生的。"""
-    cfg = CFG.get("relay") or {}
-    if not cfg.get("enabled"):
-        return []
-    ssh = str(cfg.get("ssh") or "")
-    out = []
-    for c in (cfg.get("consumers") or []):
-        local = int(c.get("local_port") or 0)
-        remote = int(c.get("remote_port") or 0)
-        if not (local and remote and ssh):
-            continue
-        args = ["-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                "-L", f"{local}:127.0.0.1:{remote}", ssh]
-        out.append({
-            "id": str(c.get("id") or f"relay-{local}"),
-            "name": str(c.get("name") or f"中继 · {local}"),
-            "group": "infra",
-            "tier": str(c.get("tier") or "core"),
-            "role": str(c.get("role") or f"本机 {local} → {ssh}:{remote}（经对端面板转发）"),
-            "probe": c.get("probe") or {"kind": "tcp", "host": "127.0.0.1", "port": local},
-            "keepalive": True,
-            "relay": True,
-            "restart": {"kind": "exe", "exe": SSH, "args": args, "hidden": True,
-                        "kill_port": local, "wait_port": local, "wait_s": 15,
-                        "note": "中继：SSH 本地转发，由面板保活"},
-            "stop": {"kill_port": local},
-        })
-    return out
-
-
-SERVICES = list(SERVICES) + build_relay_services()
-
-
 # ---------------------------------------------------------------- ops 协议
 #
 # services[].ops 是服务自己声明的操作面。前端不认识任何服务 id，只认 kind 与 sections，
@@ -4531,8 +4058,6 @@ def _mask_env(env: dict) -> list:
 _RESTART_WAY = {
     "exe": "直接起进程", "vbs": "经 VBS 启动器", "ps1": "经 PowerShell 脚本",
     "service": "Windows 服务", "task": "计划任务",
-    "remote-ps1": "远端 PowerShell 脚本",
-    "remote-task": "远端计划任务", "remote-service": "远端 Windows 服务",
     "none": "本面板不负责拉起",
 }
 
@@ -4550,9 +4075,9 @@ def _op_restart(svc: dict, op: dict) -> list:
         ("工作目录", r.get("cwd")),
         ("隐藏窗口", "是" if r.get("hidden") else None),
     ]), _kv("等待与终止", [
-        ("终止端口", r.get("kill_port") or r.get("kill_remote_port")),
-        ("等待端口", r.get("wait_port") or r.get("wait_remote_port")),
-        ("等待进程", r.get("wait_process") or r.get("wait_remote_process")),
+        ("终止端口", r.get("kill_port")),
+        ("等待端口", r.get("wait_port")),
+        ("等待进程", r.get("wait_process")),
         ("等待上限", f"{r.get('wait_s')} 秒" if r.get("wait_s") else None),
         ("日志", r.get("log") or r.get("log_after")),
     ])]
@@ -4565,10 +4090,9 @@ def _op_restart(svc: dict, op: dict) -> list:
     stop = svc.get("stop") or {}
     if stop:
         secs.append(_kv("终止方式", [
-            ("先杀", _kill_labels(stop.get("kill_first")
-                                   or stop.get("kill_first_remote") or [])),
-            ("终止端口", stop.get("kill_port") or stop.get("kill_remote_port")),
-            ("Windows 服务", stop.get("service") or stop.get("remote_service")),
+            ("先杀", _kill_labels(stop.get("kill_first") or [])),
+            ("终止端口", stop.get("kill_port")),
+            ("Windows 服务", stop.get("service")),
             ("警告", stop.get("warn")),
         ]))
     return secs
@@ -4580,16 +4104,6 @@ def _read_log_tail(target: str, lines: int = 80) -> str:
     这个口径原先只服务于卡片上的「日志」按钮，现在由 ops 的日志视图调用 ——
     抽成一处，避免两条路径读出不同结果。
     """
-    if target.startswith("D:"):
-        # RAG 迁到 对端 后日志在远端；D: 是 \\peer\D 的映射盘，走 ssh 读。
-        # 开头那段的 OutputEncoding 不能省：不设时远端 PowerShell 读出来的中文就是
-        # U+FFFD（实测），设了才拿到正确字符（外层仍是 UTF-16LE，由 decode_smart 收尾）。
-        out, err = ssh_inline(f"[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
-                              f"Get-Content -Path '{target}' -Tail {lines} "
-                              f"-Encoding UTF8 -EA SilentlyContinue", timeout=30)
-        if err and not out:
-            return f"[读取失败] {err}"
-        return out or "[空]"
     p = Path(target)
     if not p.is_file():
         return "[文件不存在]"
@@ -7469,9 +6983,8 @@ def main() -> int:
 
     nesting_precheck()
     keepalive_precheck()
-    relay_start_listeners()
 
-    for fn in (probe_loop, sample_local_loop, sample_remote_loop, sample_models_loop,
+    for fn in (probe_loop, sample_local_loop, sample_models_loop,
                discover_loop, peer_poll_loop, keepalive_loop):
         threading.Thread(target=fn, daemon=True).start()
 

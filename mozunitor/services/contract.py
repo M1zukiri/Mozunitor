@@ -18,7 +18,7 @@ from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
 LIFECYCLE_KEYS = ("status", "start", "restart", "stop")
-PROBE_KINDS = {"tcp", "http", "process", "task", "remote-port"}
+PROBE_KINDS = {"tcp", "http", "process", "task"}
 START_KINDS = {"ps1", "vbs", "exe", "service", "task"}
 STOP_KINDS = {"kill_port", "kill_process"}
 PANEL_KINDS = {"builtin", "http", "script"}
@@ -73,7 +73,7 @@ def kill_entry(entry: object) -> dict | None:
 
 
 def kill_entries(raw: object) -> list[dict]:
-    """``kill_first`` / ``kill_first_remote`` 的归一形式；非法项丢弃、重复项去重。"""
+    """``kill_first`` 的归一形式；非法项丢弃、重复项去重。"""
     if isinstance(raw, (str, dict)):
         raw = [raw]
     if not isinstance(raw, (list, tuple)):
@@ -320,16 +320,12 @@ def _validate_probe(probe: object, path: str, errors: list[str]) -> None:
         if not _nonempty_str(probe.get("name")):
             errors.append(f"{path}.name: task 探针必须提供 name")
         _validate_where(probe, path, errors)
-    elif kind == "remote-port":
-        port = probe.get("port")
-        if not _is_int(port) or not 1 <= port <= 65535:
-            errors.append(f"{path}.port: remote-port 探针必须提供 1–65535 的端口整数"
-                          f"（当前 {port!r}）")
 
 
 def _validate_where(probe: dict, path: str, errors: list[str]) -> None:
-    if "where" in probe and probe["where"] not in ("local", "remote"):
-        errors.append(f"{path}.where: 必须是 \"local\" 或 \"remote\"（当前 {probe['where']!r}）")
+    if "where" in probe and probe["where"] != "local":
+        errors.append(f"{path}.where: 只支持 \"local\"，跨机由各节点自己的面板负责"
+                      f"（当前 {probe['where']!r}）")
 
 
 def _validate_mesh(mesh: object, path: str, errors: list[str]) -> None:
@@ -589,8 +585,8 @@ def _restart_from_class(spec: object) -> dict | None:
         return None
     out: dict = {"kind": kind}
     for key in ("exe", "path", "args", "cwd", "env", "hidden", "name", "log", "log_after",
-                "kill_port", "kill_remote_port", "wait_port", "wait_remote_port",
-                "wait_process", "wait_remote_process", "wait_s", "probe_cmd", "probe_log",
+                "kill_first", "kill_port", "wait_port", "wait_process", "wait_s",
+                "probe_cmd", "probe_log",
                 "warn", "why", "note"):
         if key in spec:
             value = spec[key]
