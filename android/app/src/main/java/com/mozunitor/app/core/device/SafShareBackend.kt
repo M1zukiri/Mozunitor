@@ -5,8 +5,6 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 
@@ -73,6 +71,10 @@ internal object SafPaths {
  * 每段都复核 URI 仍属于同一棵树；读写用 [android.content.ContentResolver.openFileDescriptor]
  * 按 offset 进行，不整文件读入内存。
  */
+/** 覆盖写用的临时名；`.mozu-move-` 前缀便于识别失败后的残留。 */
+internal fun temporaryMoveName(target: String, nonce: Long = System.nanoTime()): String =
+    "$target.mozu-move-${nonce.toString(36)}"
+
 internal class SafShareBackend(
     private val context: Context,
     private val treeUri: Uri,
@@ -129,21 +131,16 @@ internal class SafShareBackend(
     override fun readAt(relative: String, offset: Long, len: Int): ByteArray? {
         val document = document(relative) ?: return null
         if (!document.isFile) return null
-        val descriptor = openDescriptor(document.uri, "r")
-        try {
-            FileInputStream(descriptor.fileDescriptor).use { input ->
-                input.channel.position(offset)
-                val data = ByteArray(len)
-                var read = 0
-                while (read < len) {
-                    val n = input.read(data, read, len - read)
-                    if (n <= 0) break
-                    read += n
-                }
-                return if (read == data.size) data else data.copyOf(read)
+        ParcelFileDescriptor.AutoCloseInputStream(openDescriptor(document.uri, "r")).use { input ->
+            input.channel.position(offset)
+            val data = ByteArray(len)
+            var read = 0
+            while (read < len) {
+                val n = input.read(data, read, len - read)
+                if (n <= 0) break
+                read += n
             }
-        } finally {
-            runCatching { descriptor.close() }
+            return if (read == data.size) data else data.copyOf(read)
         }
     }
 
@@ -173,14 +170,9 @@ internal class SafShareBackend(
     override fun writeAt(relative: String, offset: Long, bytes: ByteArray) {
         val document = document(relative) ?: throw IOException("路径不存在")
         if (!document.isFile) throw IOException("路径不是文件")
-        val descriptor = openDescriptor(document.uri, "rw")
-        try {
-            FileOutputStream(descriptor.fileDescriptor).use { output ->
-                output.channel.position(offset)
-                output.write(bytes)
-            }
-        } finally {
-            runCatching { descriptor.close() }
+        ParcelFileDescriptor.AutoCloseOutputStream(openDescriptor(document.uri, "rw")).use { output ->
+            output.channel.position(offset)
+            output.write(bytes)
         }
     }
 
@@ -205,9 +197,11 @@ internal class SafShareBackend(
         val sourceParent = parentDocument(from) ?: throw IOException("源路径不存在")
         val (destinationParent, destinationName) = parentAndName(to)
         val existing = destinationParent.listFiles().firstOrNull { it.name == destinationName }
-        if (existing != null) {
-            requireUnderTree(existing)
-            if (!existing.delete()) throw IOException("覆盖目标失败")
+        if (existing != null) requireUnderTree(existing)
+
+        if (existing != null && !source.isDirectory) {
+            replaceFile(source, existing, destinationParent, destinationName)
+            return
         }
 
         val moved = runCatching {
@@ -220,10 +214,24 @@ internal class SafShareBackend(
         }
         val movedDocument = DocumentFile.fromSingleUri(context, moved) ?: throw IOException("移动失败")
         requireUnderTree(movedDocument)
+        if (existing != null && !existing.delete()) throw IOException("覆盖目标失败")
         if (movedDocument.name != destinationName && !movedDocument.renameTo(destinationName)) {
             if (movedDocument.isDirectory) throw IOException("重命名失败")
             copyAndDelete(movedDocument, destinationParent, destinationName)
         }
+    }
+
+    /** 覆盖已有文件：先写临时名，成功后再删旧、改名，避免中途失败丢掉旧版本。 */
+    private fun replaceFile(
+        source: DocumentFile,
+        existing: DocumentFile,
+        destinationParent: DocumentFile,
+        destinationName: String,
+    ) {
+        val temp = copyInto(source, destinationParent, temporaryMoveName(destinationName))
+        if (!existing.delete()) throw IOException("覆盖目标失败")
+        if (!temp.renameTo(destinationName)) throw IOException("无法替换目标文件")
+        if (!source.delete()) throw IOException("删除源文件失败")
     }
 
     override fun delete(relative: String): Boolean {
@@ -304,7 +312,7 @@ internal class SafShareBackend(
         return current to segments.last()
     }
 
-    private fun copyAndDelete(source: DocumentFile, parent: DocumentFile, name: String) {
+    private fun copyInto(source: DocumentFile, parent: DocumentFile, name: String): DocumentFile {
         val target = parent.createFile(MIME_TYPE, name) ?: throw IOException("无法创建目标文件")
         requireUnderTree(target)
         val input = resolver.openInputStream(source.uri) ?: throw IOException("无法读取源文件")
@@ -312,6 +320,11 @@ internal class SafShareBackend(
             val output = resolver.openOutputStream(target.uri) ?: throw IOException("无法写入目标文件")
             output.use { targetStream -> sourceStream.copyTo(targetStream, LocalOpExecutor.MAX_CHUNK) }
         }
+        return target
+    }
+
+    private fun copyAndDelete(source: DocumentFile, parent: DocumentFile, name: String) {
+        copyInto(source, parent, name)
         if (!source.delete()) throw IOException("删除源文件失败")
     }
 

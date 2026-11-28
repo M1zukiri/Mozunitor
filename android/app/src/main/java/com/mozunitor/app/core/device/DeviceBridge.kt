@@ -17,7 +17,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.CookieJar
-import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -99,11 +98,9 @@ class DeviceBridge(
                     )
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: SecurityException) {
-                    if (currentCoroutineContext().isActive) failStart("目录权限已失效")
-                    return@launch
-                } catch (e: IOException) {
-                    if (currentCoroutineContext().isActive) failStart("无法创建共享目录")
+                } catch (e: Exception) {
+                    val message = if (e is SecurityException) "目录权限已失效" else "无法创建共享目录"
+                    if (currentCoroutineContext().isActive) failStart(message)
                     return@launch
                 }
 

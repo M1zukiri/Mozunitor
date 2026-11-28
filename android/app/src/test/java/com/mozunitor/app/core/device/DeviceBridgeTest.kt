@@ -256,4 +256,44 @@ class DeviceBridgeTest {
         assertTrue(bridge.rejected.value.isEmpty())
         bridge.stop()
     }
+
+    @Test
+    fun `restart 未配对时是空操作`() {
+        val bridge = DeviceBridge({ FileShareBackend(tmp.root) }, store = null)
+
+        bridge.restart()
+
+        assertNull(bridge.active.value)
+        assertEquals(ChannelPhase.IDLE, bridge.status.value.phase)
+    }
+
+    @Test
+    fun `restart 后旧通道 401 不删除重新配对的新令牌`() = runBlocking {
+        val tokenStore = store()
+        val old = credentials()
+        tokenStore.save(old)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(200).setBody("{}")
+        }
+
+        val bridge = DeviceBridge({ FileShareBackend(tmp.root) }, tokenStore)
+        bridge.start(old)
+        awaitPhase(bridge, ChannelPhase.POLLING)
+
+        val fresh = old.copy(token = "mozd_new", createdAt = 123L)
+        tokenStore.save(fresh)
+        bridge.restart()
+        awaitPhase(bridge, ChannelPhase.POLLING)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(401).setBody("""{"error":"设备令牌已失效"}""")
+        }
+
+        awaitTrue(5_000) { bridge.active.value == null && bridge.rejected.value.isNotEmpty() }
+
+        assertEquals(listOf(fresh.token), tokenStore.list().map { it.token })
+        assertEquals(fresh.deviceId, bridge.rejected.value.single().deviceId)
+    }
 }

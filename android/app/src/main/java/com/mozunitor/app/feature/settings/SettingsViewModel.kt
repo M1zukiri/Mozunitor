@@ -57,10 +57,14 @@ class SettingsViewModel(
                 it.copy(
                     shareRootName = state.displayName,
                     shareRootIsDefault = state.isDefault,
-                    shareRootError = if (state.invalid) "目录权限已失效，已回落默认接收目录" else null,
+                    shareRootError = when {
+                        state.invalid -> "目录权限已失效，已回落默认接收目录"
+                        state.unavailable -> "所选目录暂时不可用，本次回落到应用内部存储"
+                        else -> null
+                    },
                 )
             }
-            if (state.invalid) deviceBridge.restart()
+            if (state.invalid || state.unavailable) deviceBridge.restart()
         }
     }
 
@@ -103,7 +107,7 @@ class SettingsViewModel(
                         shareRootName = state.displayName,
                         shareRootIsDefault = false,
                         shareRootError = null,
-                        message = "接收目录已切换，设备桥已重启",
+                        message = "接收目录已切换；若通道在运行会重启它",
                     )
                 }
                 deviceBridge.restart()
@@ -126,7 +130,7 @@ class SettingsViewModel(
                         shareRootName = ShareRootState.DEFAULT_DISPLAY_NAME,
                         shareRootIsDefault = true,
                         shareRootError = null,
-                        message = "已恢复默认接收目录，设备桥已重启",
+                        message = "已恢复默认接收目录；若通道在运行会重启它",
                     )
                 }
                 deviceBridge.restart()

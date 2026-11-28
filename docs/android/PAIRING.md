@@ -120,9 +120,10 @@
 
 - 设置页「接收目录」显示当前目录名，提供「选择目录」（`ActivityResultContracts.OpenDocumentTree`）与「恢复默认」。
 - 选择时调 `takePersistableUriPermission`（读+写），`ShareRootStore` 把树 URI 与显示名写入 Preferences DataStore（`mozunitor_share_root`）；改选与恢复默认都会释放上一棵树的持久化授权。
-- 桥启动前校验 `persistedUriPermissions` 与 `DocumentFile.canRead/canWrite`；失效时清掉选择、提示「目录权限已失效，已回落默认接收目录」，并在默认根上重开通道。
-- 切根用 `DeviceBridge.restart()` 停掉旧通道再起新通道：切换是低频动作，op 路径上不必每帧读 DataStore，清单缓存也随新根自然重建；代价是切换瞬间在途 op 失败，桌面重试即可。
-- 读写走 `ContentResolver.openFileDescriptor` + `FileInputStream`/`FileOutputStream(fd).channel.position(offset)`，按 1 MiB 分块，不整文件读入内存；描述符在 `finally` 里关闭。
+- 桥启动前校验 `persistedUriPermissions` 与 `DocumentFile.canRead/canWrite`：只有持久化授权确实不在时才清掉选择、提示「目录权限已失效，已回落默认接收目录」；授权还在但 provider 暂时查不到（SD 卡未挂载、provider 刚重启）只回落本次使用并保留选择，提示「所选目录暂时不可用」，等下次启动重试。
+- 切根用 `DeviceBridge.restart()` 停掉旧通道再起新通道：切换是低频动作，op 路径上不必每帧读 DataStore，清单缓存也随新根自然重建；未配对时 `restart()` 是空操作。代价是切换瞬间在途 op 失败，桌面重试即可。
+- 读写走 `ContentResolver.openFileDescriptor` + `ParcelFileDescriptor.AutoCloseInputStream/AutoCloseOutputStream`，按 1 MiB 分块，不整文件读入内存；数据流单一所有者，关闭流即关闭描述符（`truncate` 例外，立即 `close()`）。
+- 覆盖写（`write` 提交与 `move` 覆盖目标）先写 `<目标>.mozu-move-<随机>` 或 `.mozu-part`，成功后才删旧、改名；SAF 没有原子替换，失败可能留下临时文件。
 
 ### 路径校验
 
@@ -170,4 +171,5 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 - 切根会重启通道，切换瞬间在途 op 失败；桌面按超时或重试处理。
 - SAF 的 `mtime` 由 provider 上报，部分 provider 精度较低或恒为 0，清单会出现 mtime 抖动；同步侧仍按 size + mtime 判定候选。
 - `move` 优先用 `DocumentsContract.moveDocument`，provider 不支持时退化为流式复制后删除，大文件移动会多一次全量 IO。
+- SAF 侧覆盖写不是原子操作：先写临时名再删旧改名，改名失败可能留下 `.mozu-move-<随机>` 残留文件，需要手动清理。
 - 选择目录后不校验可用空间；空间不足在写入时以 `E_IO` 暴露。
