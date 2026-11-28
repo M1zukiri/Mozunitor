@@ -5,6 +5,10 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.Json
 
 /**
@@ -18,6 +22,13 @@ class DeviceTokenStore(
     private val json: Json,
     private val prefsOverride: SharedPreferences? = null,
 ) {
+
+    /**
+     * 令牌集合的变更序号：[save]、[remove]、[markDegraded] 后自增。
+     * 它只是变更通知，不代表令牌数量；订阅者收到后自己重读 [list] 与 [isPersistent]。
+     */
+    private val _version = MutableStateFlow(0L)
+    val version: StateFlow<Long> = _version.asStateFlow()
 
     /**
      * 加密存储延迟到第一次读写时创建：创建过程要访问 Keystore，
@@ -40,10 +51,14 @@ class DeviceTokenStore(
         val store = prefs
         if (store != null && !degraded) {
             val written = runCatching { store.edit().putString(key, encoded).apply() }.isSuccess
-            if (written) return
+            if (written) {
+                bumpVersion()
+                return
+            }
             markDegraded("Keystore 写入失败，设备令牌改用内存存储")
         }
         memory[key] = encoded
+        bumpVersion()
     }
 
     fun list(): List<DeviceCredentials> = rawValues()
@@ -61,6 +76,7 @@ class DeviceTokenStore(
             if (!removed) markDegraded("Keystore 写入失败，设备令牌改用内存存储")
         }
         memory.remove(key)
+        bumpVersion()
     }
 
     private fun createPrefs(): SharedPreferences? {
@@ -116,7 +132,13 @@ class DeviceTokenStore(
 
     private fun markDegraded(message: String) {
         degraded = true
+        bumpVersion()
         runCatching { Log.w(TAG, message) }
+    }
+
+    /** [MutableStateFlow.update] 用 CAS 循环写入，多线程同时保存不会丢变更。 */
+    private fun bumpVersion() {
+        _version.update { it + 1 }
     }
 
     private fun key(panelId: String, deviceId: String) = "$PREFIX$panelId:$deviceId"

@@ -62,6 +62,48 @@ class DeviceTokenStoreTest {
         assertEquals(credentials.token, restored?.token)
     }
 
+    @Test
+    fun `save 与 remove 后 version 递增`() {
+        val store = DeviceTokenStore(json = json, prefsOverride = MemoryPrefs())
+        val start = store.version.value
+
+        store.save(credentials())
+
+        val saved = store.version.value
+        assertEquals(start + 1, saved)
+
+        store.remove("p1", "dev_test000001")
+
+        assertEquals(saved + 1, store.version.value)
+        assertTrue(store.list().isEmpty())
+    }
+
+    @Test
+    fun `没有 Keystore 时 save 与 remove 也递增 version`() {
+        val store = DeviceTokenStore(json = json)
+        val start = store.version.value
+
+        store.save(credentials())
+
+        val saved = store.version.value
+        assertEquals(start + 1, saved)
+
+        store.remove("p1", "dev_test000001")
+
+        assertEquals(saved + 1, store.version.value)
+    }
+
+    @Test
+    fun `Keystore 失效降级时 version 递增`() {
+        val store = DeviceTokenStore(json = json, prefsOverride = ThrowingPrefs())
+        val start = store.version.value
+
+        store.save(credentials())
+
+        assertFalse(store.isPersistent)
+        assertTrue(store.version.value > start)
+    }
+
     /** 模拟 Keystore 失效：任何读写都抛异常。 */
     private class ThrowingPrefs : SharedPreferences {
         override fun getAll(): MutableMap<String, *> = throw IllegalStateException("keystore 已失效")
@@ -131,6 +173,7 @@ class DeviceTokenStoreTest {
 
         private inner class Editor : SharedPreferences.Editor {
             private val pending = linkedMapOf<String, String>()
+            private val removed = mutableSetOf<String>()
 
             override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
                 if (key != null && value != null) pending[key] = value
@@ -150,7 +193,10 @@ class DeviceTokenStoreTest {
             override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = this
 
             override fun remove(key: String?): SharedPreferences.Editor = apply {
-                if (key != null) pending.remove(key)
+                if (key != null) {
+                    pending.remove(key)
+                    removed += key
+                }
             }
 
             override fun clear(): SharedPreferences.Editor = apply { values.clear() }
@@ -161,6 +207,8 @@ class DeviceTokenStoreTest {
             }
 
             override fun apply() {
+                removed.forEach { values.remove(it) }
+                removed.clear()
                 values.putAll(pending)
             }
         }
