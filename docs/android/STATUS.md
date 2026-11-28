@@ -94,4 +94,8 @@
 
 ## 卡点
 
-- release 签名方式待用户拍板（debug keystore 自用 / 新建 release keystore / 是否开 R8 / APK 形态）。
+- release 包真机安装被 MIUI 拦：`adb install` 报 `INSTALL_FAILED_USER_RESTRICTED`，
+  `verifier_verify_adb_installs`、`package_verifier_enable`、`install_non_market_apps`、
+  `miui_optimization` 全改过无效，`pm install`（/data/local/tmp）同样失败。
+  需在手机开发者选项开「USB 安装」后重试，或手动安装已推送到
+  `/sdcard/Download/mozunitor-release.apk` 的包。当前真机上 app 已被卸载（debug→release 签名冲突）。

@@ -20,3 +20,8 @@ release/
 # 本地隔离实例与测试产物
 temp/
 .update/
+
+# release 签名（本机凭据，禁止入库）
+android/keystore.properties
+*.keystore
+*.jks
