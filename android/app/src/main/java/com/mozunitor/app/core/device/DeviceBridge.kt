@@ -11,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.CookieJar
 import java.io.File
@@ -24,6 +25,7 @@ import java.util.concurrent.TimeUnit
  * 协程作用域随一次 start 创建，stop 取消作用域并置空；重复 stop 是幂等的。
  *
  * 通道因 401/403 终止时删除该设备的本地令牌；网络、429、409 与证书错误保留令牌。
+ * 被拒凭据记入 [rejected]，删除令牌后仍保留，直到重新配对或 [clearRejected]。
  */
 class DeviceBridge(
     private val shareRoot: File,
@@ -35,6 +37,11 @@ class DeviceBridge(
 
     private val _active = MutableStateFlow<DeviceCredentials?>(null)
     val active: StateFlow<DeviceCredentials?> = _active.asStateFlow()
+
+    private val _rejected = MutableStateFlow<List<DeviceCredentials>>(emptyList())
+
+    /** 本进程内收到 401/403 的设备凭据；配对页据此显示失效卡片。 */
+    val rejected: StateFlow<List<DeviceCredentials>> = _rejected.asStateFlow()
 
     private var scope: CoroutineScope? = null
     private var job: Job? = null
@@ -101,6 +108,11 @@ class DeviceBridge(
                     if (channelClient === client) {
                         if (status.phase == ChannelPhase.FAILED && status.tokenRejected) {
                             tokenRejected = true
+                            _rejected.update { list ->
+                                list.filterNot {
+                                    it.panelId == credentials.panelId && it.deviceId == credentials.deviceId
+                                } + credentials
+                            }
                         }
                         _status.value = status
                     }
@@ -123,6 +135,13 @@ class DeviceBridge(
                     }
                 }
             }
+        }
+    }
+
+    /** 重新配对或「忘记」后清除该设备的失效卡片；其它设备不受影响。 */
+    fun clearRejected(panelId: String, deviceId: String) {
+        _rejected.update { list ->
+            list.filterNot { it.panelId == panelId && it.deviceId == deviceId }
         }
     }
 

@@ -1,7 +1,5 @@
 package com.mozunitor.app.feature.pair
 
-import com.mozunitor.app.core.device.ChannelPhase
-import com.mozunitor.app.core.device.ChannelStatus
 import com.mozunitor.app.core.device.DeviceCredentials
 import com.mozunitor.app.core.device.DeviceTokenStore
 import kotlinx.serialization.json.Json
@@ -49,25 +47,15 @@ class PairViewModelTest {
     }
 
     @Test
-    fun `令牌被拒后失效设备出现在配对页且不能启动`() {
+    fun `被拒事件生成失效卡片且只留忘记`() {
         val store = DeviceTokenStore(json = json)
         val kept = credentials("dev_kept", "保留设备")
-        val removed = credentials("dev_removed", "失效设备")
+        val rejected = credentials("dev_rejected", "失效设备")
         store.save(kept)
-        store.save(removed)
 
-        val before = store.list()
-        store.remove(removed.panelId, removed.deviceId)
-        val after = store.list()
-        val invalid = invalidatedDevices(
-            before,
-            after,
-            ChannelStatus(phase = ChannelPhase.FAILED, tokenRejected = true),
-        )
+        val rows = deviceRows(store.list(), listOf(rejected), active = null)
 
-        assertEquals(listOf(removed.deviceId), invalid.map { it.deviceId })
-        val rows = deviceRows(after, invalid, active = null)
-        val invalidRow = rows.single { it.credentials.deviceId == removed.deviceId }
+        val invalidRow = rows.single { it.credentials.deviceId == rejected.deviceId }
         assertTrue(invalidRow.tokenInvalid)
         assertFalse(invalidRow.canStart)
         assertFalse(invalidRow.canStop)
@@ -77,20 +65,20 @@ class PairViewModelTest {
     }
 
     @Test
-    fun `网络与 429 失败不算令牌失效`() {
-        val before = listOf(credentials("dev_a", "设备"))
-        val after = emptyList<DeviceCredentials>()
+    fun `忘记其它设备不会产生失效卡片`() {
+        val store = DeviceTokenStore(json = json)
+        val kept = credentials("dev_kept", "保留设备")
+        val forgotten = credentials("dev_forgotten", "另一台设备")
+        val rejected = credentials("dev_rejected", "失效设备")
+        store.save(kept)
+        store.save(forgotten)
 
-        assertTrue(invalidatedDevices(before, after, ChannelStatus(phase = ChannelPhase.RETRYING)).isEmpty())
-        assertTrue(invalidatedDevices(before, after, ChannelStatus(phase = ChannelPhase.FAILED)).isEmpty())
-        assertTrue(invalidatedDevices(before, after, ChannelStatus(tokenRejected = true)).isEmpty())
-        assertTrue(
-            invalidatedDevices(
-                before,
-                after,
-                ChannelStatus(phase = ChannelPhase.FAILED, tokenRejected = true),
-            ).isNotEmpty(),
-        )
+        store.remove(forgotten.panelId, forgotten.deviceId)
+        val rows = deviceRows(store.list(), listOf(rejected), active = null)
+
+        assertEquals(setOf(kept.deviceId, rejected.deviceId), rows.map { it.credentials.deviceId }.toSet())
+        assertEquals(1, rows.count { it.tokenInvalid })
+        assertTrue(rows.none { it.credentials.deviceId == forgotten.deviceId })
     }
 
     @Test

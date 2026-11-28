@@ -147,6 +147,10 @@ class DeviceBridgeTest {
         assertTrue("重复 401 不应再次删除", tokenStore.list().isEmpty())
         assertEquals(savedVersion + 1, tokenStore.version.value)
         assertNull(bridge.active.value)
+        assertEquals(listOf(credentials.deviceId), bridge.rejected.value.map { it.deviceId })
+        assertEquals(credentials.token, bridge.rejected.value.single().token)
+        bridge.clearRejected(credentials.panelId, credentials.deviceId)
+        assertTrue(bridge.rejected.value.isEmpty())
     }
 
     @Test
@@ -167,6 +171,34 @@ class DeviceBridgeTest {
         assertTrue(tokenStore.list().isEmpty())
         assertEquals(savedVersion + 1, tokenStore.version.value)
         assertNull(bridge.active.value)
+        assertEquals(credentials.deviceId, bridge.rejected.value.single().deviceId)
+    }
+
+    @Test
+    fun `旧通道 401 不删除重新配对的新令牌`() = runBlocking {
+        val tokenStore = store()
+        val old = credentials()
+        tokenStore.save(old)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(200).setBody("{}")
+        }
+
+        val bridge = DeviceBridge(tmp.root, tokenStore)
+        bridge.start(old)
+        awaitPhase(bridge, ChannelPhase.POLLING)
+
+        val fresh = old.copy(token = "mozd_new", createdAt = 123L)
+        tokenStore.save(fresh)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(401).setBody("""{"error":"设备令牌已失效"}""")
+        }
+
+        awaitTrue(5_000) { bridge.active.value == null && bridge.rejected.value.isNotEmpty() }
+
+        assertEquals(listOf(fresh.token), tokenStore.list().map { it.token })
+        assertEquals(fresh.deviceId, bridge.rejected.value.single().deviceId)
     }
 
     @Test
@@ -192,6 +224,7 @@ class DeviceBridgeTest {
 
         assertEquals(1, tokenStore.list().size)
         assertEquals(savedVersion, tokenStore.version.value)
+        assertTrue(bridge.rejected.value.isEmpty())
         bridge.stop()
     }
 
@@ -220,6 +253,7 @@ class DeviceBridgeTest {
 
         assertEquals(1, tokenStore.list().size)
         assertEquals(savedVersion, tokenStore.version.value)
+        assertTrue(bridge.rejected.value.isEmpty())
         bridge.stop()
     }
 }
