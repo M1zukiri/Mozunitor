@@ -67,13 +67,15 @@ class FakeDevice(threading.Thread):
     """
 
     def __init__(self, base: str, device_id: str, store: ShareStore,
-                 node: dict, channel: str = "phone-1"):
+                 node: dict, channel: str = "phone-1",
+                 state_dir: Path | None = None):
         super().__init__(name=f"fake-device-{channel}", daemon=True)
         self.base = base.rstrip("/")
         self.device_id = device_id
         self.store = store
         self.node = dict(node)
         self.channel = channel
+        self.state_dir = state_dir
         self.op_delay = 0.0
         self.stop_event = threading.Event()
         self.errors: list[str] = []
@@ -128,7 +130,7 @@ class FakeDevice(threading.Thread):
         req = {"v": protocol.PROTO, "op": method, **params, "_body": body}
         try:
             reply, payload = protocol._dispatch(req, self.store, self.device_id,
-                                                self.node, None)
+                                                self.node, None, self.state_dir)
         except protocol.FileshareError as exc:
             reply, payload = {"ok": False, "code": exc.code,
                               "error": exc.message}, b""
@@ -529,6 +531,51 @@ def test_sync(tmp: Path) -> None:
         check("pause：续跑后库内状态回到 idle",
               (store.get(ptid) or {}).get("state") == "idle",
               str((store.get(ptid) or {}).get("state")))
+
+        # ---- 删除记忆：手机归档里的墓碑让桌面删掉本地残留
+        tomb_state = tmp / "device-tomb-state"
+        tomb_phone = tmp / "phone-tomb"
+        tomb_desk = tmp / "desktop-tomb"
+        tomb_phone.mkdir()
+        tomb_desk.mkdir()
+        tomb_share = str(share_store.add("删除记忆", str(tomb_phone), "write")["id"])
+        device2.state_dir = tomb_state
+        tomb_client = dc.DeviceFileshareClient({"id": DEVICE_ID}, hub=hub, timeout=10.0)
+        empty = tomb_client.tombstones(tomb_share)
+        check("tombstones：没有归档时返回空页而不是 E_OP",
+              empty.get("entries") == [] and int(empty.get("next") or 0) == 0,
+              str(empty))
+
+        rel = "已删.txt"
+        content = "被远端删除的内容".encode("utf-8")
+        local = tomb_desk / rel
+        local.write_bytes(content)
+        old = int(time.time()) - 300
+        os.utime(local, (old, old))
+        archive = (tomb_state / "fileshare" / "archive" / tomb_share
+                   / "2026-01-01" / rel)
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(content)
+        at = int(time.time()) + 5
+        os.utime(archive, (at, at))
+        protocol._invalidate_tombstones(tomb_share)
+
+        page = tomb_client.tombstones(tomb_share)
+        rows = [row for row in page.get("entries") or [] if row.get("path") == rel]
+        check("tombstones：归档条目按协议返回",
+              len(rows) == 1 and int(rows[0].get("size") or 0) == len(content)
+              and int(rows[0].get("at") or 0) == at,
+              str(page)[:200])
+
+        tomb_task = store.add(name="删除记忆", local_path=str(tomb_desk),
+                              peer_id=DEVICE_ID, share_id=tomb_share,
+                              peer_name="手机", share_name="删除记忆")
+        ttid = str(tomb_task["id"])
+        check("tombstones：桌面删掉本地残留",
+              _run(engine, ttid, timeout=60.0)
+              and wait_until(lambda: not local.exists(), 20))
+        check("tombstones：远端没有因此收到上传",
+              not (tomb_phone / rel).exists())
 
         # ---- 性能
         dsc = dc.DeviceFileshareClient({"id": DEVICE_ID}, hub=hub, timeout=10.0)

@@ -30,8 +30,19 @@ class LocalOpExecutorTest {
     @get:Rule
     val tmp = TemporaryFolder()
 
-    private fun executor(): LocalOpExecutor =
-        LocalOpExecutor(tmp.root, "dev_test000001", "测试节点")
+    private fun executor(tombstones: TombstoneStore? = null): LocalOpExecutor =
+        LocalOpExecutor(tmp.root, "dev_test000001", "测试节点", tombstones)
+
+    private fun tombstoneParams(
+        share: String = LocalOpExecutor.DEFAULT_SHARE_ID,
+        block: JsonObjectBuilder.() -> Unit = {},
+    ): JsonObject = buildJsonObject {
+        put("share", share)
+        block()
+    }
+
+    private fun LocalOpExecutor.OpReply.tombstonePaths(): List<String> =
+        payload["entries"]!!.jsonArray.map { it.jsonObject["path"]!!.jsonPrimitive.content }
 
     private fun params(
         path: String,
@@ -420,6 +431,124 @@ class LocalOpExecutorTest {
         )
         assertArrayEquals(bytes, read.data)
         assertEquals(nextOffset(bytes.size), read.payload["body"]!!.jsonPrimitive.int)
+    }
+
+    @Test
+    fun `tombstones 无删除记忆时返回空页`() = runBlocking {
+        val executor = executor()
+        val reply = executor.execute("tombstones", tombstoneParams())
+        assertEquals(true, reply.payload["ok"]!!.jsonPrimitive.boolean)
+        assertTrue(reply.payload["entries"]!!.jsonArray.isEmpty())
+        assertEquals(0L, reply.payload["next"]!!.jsonPrimitive.long)
+        assertEquals(0L, reply.payload["total"]!!.jsonPrimitive.long)
+    }
+
+    @Test
+    fun `tombstones 按 since 过滤并校验共享`() = runBlocking {
+        val now = System.currentTimeMillis() / 1000
+        val store = TombstoneStore(tmp.newFolder("state"))
+        store.record("old.txt", now - 100, 1)
+        store.record("new.txt", now, 2)
+        val executor = executor(store)
+
+        val all = executor.execute("tombstones", tombstoneParams())
+        assertEquals(listOf("new.txt", "old.txt"), all.tombstonePaths())
+
+        val filtered = executor.execute(
+            "tombstones",
+            tombstoneParams { put("since", now - 50) },
+        )
+        assertEquals(listOf("new.txt"), filtered.tombstonePaths())
+        assertEquals(1L, filtered.payload["total"]!!.jsonPrimitive.long)
+
+        assertFailure(
+            executor.execute("tombstones", tombstoneParams(share = "other")),
+            "E_TRAVERSAL",
+        )
+    }
+
+    @Test
+    fun `tombstones 分页与 limit 边界`() = runBlocking {
+        val store = TombstoneStore(tmp.newFolder("state"))
+        for (index in 0 until 5) store.record("f$index.txt", 1_800_000_000L - index, index.toLong())
+        val executor = executor(store)
+
+        val first = executor.execute("tombstones", tombstoneParams { put("limit", 2) })
+        assertEquals(listOf("f0.txt", "f1.txt"), first.tombstonePaths())
+        assertEquals(2L, first.payload["next"]!!.jsonPrimitive.long)
+        assertEquals(5L, first.payload["total"]!!.jsonPrimitive.long)
+
+        val second = executor.execute(
+            "tombstones",
+            tombstoneParams {
+                put("limit", 2)
+                put("cursor", 2)
+            },
+        )
+        assertEquals(listOf("f2.txt", "f3.txt"), second.tombstonePaths())
+
+        val last = executor.execute(
+            "tombstones",
+            tombstoneParams {
+                put("limit", 2)
+                put("cursor", 4)
+            },
+        )
+        assertEquals(listOf("f4.txt"), last.tombstonePaths())
+        assertEquals(0L, last.payload["next"]!!.jsonPrimitive.long)
+
+        val beyond = executor.execute("tombstones", tombstoneParams { put("cursor", 99) })
+        assertTrue(beyond.tombstonePaths().isEmpty())
+        assertEquals(0L, beyond.payload["next"]!!.jsonPrimitive.long)
+
+        val max = executor.execute("tombstones", tombstoneParams { put("limit", 5000) })
+        assertEquals(5, max.tombstonePaths().size)
+
+        assertFailure(
+            executor.execute("tombstones", tombstoneParams { put("limit", 5001) }),
+            "E_LIMIT",
+        )
+        assertFailure(
+            executor.execute("tombstones", tombstoneParams { put("limit", -1) }),
+            "E_LIMIT",
+        )
+    }
+
+    @Test
+    fun `delete 记录文件墓碑但不记目录`() = runBlocking {
+        val store = TombstoneStore(tmp.newFolder("state"))
+        val executor = executor(store)
+        val data = ByteArray(7) { it.toByte() }
+        executor.execute("write", writeParams("gone.txt", 0, data.size.toLong(), data))
+        executor.execute("mkdir", params("sub"))
+        executor.execute("delete", params("gone.txt"))
+        executor.execute("delete", params("sub"))
+
+        val page = store.page(0.0, 0, 10)
+        assertEquals(1, page.total)
+        assertEquals("gone.txt", page.entries.single().path)
+        assertEquals(7L, page.entries.single().size)
+        assertTrue(page.entries.single().at > 0)
+    }
+
+    @Test
+    fun `manifest 重算把消失的文件记为墓碑`() = runBlocking {
+        val store = TombstoneStore(tmp.newFolder("state"))
+        val executor = executor(store)
+        executor.execute("write", writeParams("keep.txt", 0, 3, ByteArray(3)))
+        executor.execute("write", writeParams("gone.txt", 0, 5, ByteArray(5)))
+        val first = executor.execute("manifest", params(""))
+        assertEquals(2, first.payload["entries"]!!.jsonArray.size)
+        assertEquals(0, store.page(0.0, 0, 10).total)
+
+        assertTrue(File(tmp.root, "gone.txt").delete())
+        executor.execute("mkdir", params("d"))
+        val second = executor.execute("manifest", params(""))
+        assertEquals(2, second.payload["entries"]!!.jsonArray.size)
+
+        val page = store.page(0.0, 0, 10)
+        assertEquals(listOf("gone.txt"), page.entries.map { it.path })
+        assertEquals(5L, page.entries.single().size)
     }
 
     private fun nextOffset(size: Int): Int = size

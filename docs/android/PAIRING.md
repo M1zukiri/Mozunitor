@@ -164,11 +164,16 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 
 桌面侧的文件操作经 `monitor_server.py:3762-3763` 的 `_fileshare_client` 进入 `fileshare_sync_peers.client_for_peer`：`peer.kind == "device"` 时返回 `DeviceFileshareClient`，它用 `hub.submit()`（`device_channel.py:526`）把 op 排进设备通道并等待结果，通道级故障映射成 `E_CONN`。
 
-手机端在长轮询里取 op、执行、回报结果。当前接线的是文件共享 op（读、写、清单、删除等），白名单之外的 op 返回 `E_OP`。
+手机端在长轮询里取 op、执行、回报结果。当前接线的是文件共享 op（读、写、清单、删除等）与删除记忆 `tombstones`（`{path, at, size}` 分页，按路径小写排序，`next=0` 结束），白名单之外的 op 返回 `E_OP`。手机端没有删除记忆时返回空页而不是 `E_OP`，否则桌面会把该设备缓存成「不支持删除记忆」。
+
+删除记忆存放在应用私有目录 `filesDir/bridge-state/`（`tombstones.json` + `snapshot.json`），与共享根解耦：`delete` 删文件前记一条，清单重算时把快照里消失的文件补记为墓碑；切根清空，保留 30 天、上限 20 万条。
 
 ## 已知缺口
 
 - 切根会重启通道，切换瞬间在途 op 失败；桌面按超时或重试处理。
+- 删除记忆的误判保护是「消失条数 > max(20, 上轮总数 / 2) 就判定后端不可读，本轮既不写墓碑也不更新快照」。SAF 根整体不可读时 `walk` 返回空，文件数不超过 20 的共享仍会被当成整树删除；宁可漏记也不反过来让桌面删本地文件。
+- 快照首次建立的那一轮只写快照，不产生墓碑；装包后第一次同步前删掉的文件不会被追认为删除。
+- 目录删除不单独记墓碑，目录里的文件在下一轮清单重算时按消失处理。
 - SAF 的 `mtime` 由 provider 上报，部分 provider 精度较低或恒为 0，清单会出现 mtime 抖动；同步侧仍按 size + mtime 判定候选。
 - `move` 优先用 `DocumentsContract.moveDocument`，provider 不支持时退化为流式复制后删除，大文件移动会多一次全量 IO。
 - SAF 侧覆盖写不是原子操作：先写临时名再删旧改名，改名失败可能留下 `.mozu-move-<随机>` 残留文件，需要手动清理。

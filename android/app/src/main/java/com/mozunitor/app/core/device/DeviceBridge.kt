@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit
 class DeviceBridge(
     private val provideShareBackend: suspend () -> ShareBackend,
     private val store: DeviceTokenStore? = null,
+    private val tombstones: TombstoneStore? = null,
 ) {
 
     private val _status = MutableStateFlow(ChannelStatus())
@@ -64,6 +65,10 @@ class DeviceBridge(
 
     @Synchronized
     fun start(credentials: DeviceCredentials) {
+        startLocked(credentials, resetTombstones = false)
+    }
+
+    private fun startLocked(credentials: DeviceCredentials, resetTombstones: Boolean) {
         val current = _active.value
         if (job?.isActive == true && current?.panelId == credentials.panelId &&
             current.deviceId == credentials.deviceId
@@ -89,12 +94,14 @@ class DeviceBridge(
         _active.value = credentials
         _status.value = ChannelStatus(phase = ChannelPhase.STARTING)
         job = newScope.launch {
+            if (resetTombstones) tombstones?.reset()
             try {
                 val executor = try {
                     LocalOpExecutor(
                         backend = provideShareBackend(),
                         nodeId = credentials.deviceId,
                         nodeName = credentials.deviceName,
+                        tombstones = tombstones,
                     )
                 } catch (e: CancellationException) {
                     throw e
@@ -153,7 +160,7 @@ class DeviceBridge(
     fun restart() {
         val credentials = _active.value ?: return
         stop()
-        start(credentials)
+        startLocked(credentials, resetTombstones = true)
     }
 
     /** 重新配对或「忘记」后清除该设备的失效卡片；其它设备不受影响。 */
