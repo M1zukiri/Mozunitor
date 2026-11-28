@@ -1,0 +1,73 @@
+# Android 迁移 orchestration 记录
+
+## 基线
+
+- 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
+  当前顶提交 `3a0f611`。
+- 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
+- 决策流：`decisions.tsv`（repo 根，不提交）。
+- 每个 PR 独立 worktree：`..\Mozunitor-pr<编号>`，分支 `pr/<编号>`，owner + 两个 verifier。
+
+## 波次与合并顺序
+
+波次 1：101/105 → 波次 2：102/106/107 → 波次 3：103/104 → 波次 4：108。
+
+实际合并顺序（poteto：只合连续 PASS 的单元）：`101 → 105 → 102 → 106 → 103 → 104 → 106b → 107 → 108`。
+
+依赖：101→102→103→104；105→106；101+105→107；106+107→108；106b 给 108 提供设备 API。
+
+## 单元状态
+
+| PR | worktree | 构建盘 | owner | 状态 |
+| --- | --- | --- | --- | --- |
+| 101 | `..\Mozunitor-pr101` | `X:` | `owner-pr101` | 已合并（`90f90c8`） |
+| 105 | `..\Mozunitor-pr105` | — | `owner-pr105` | 已合并（`7f661e3`、`b94d9b5`） |
+| 102 | `..\Mozunitor-pr102` | `S:` | `owner-pr102` | 已合并（`155ff80`） |
+| 106 | `..\Mozunitor-pr106` | `T:` | `owner-pr106` | 已合并（`aeaecd0`） |
+| 103 | `..\Mozunitor-pr103` | `V:` | `owner-pr103` | 已合并（`29c2faa`） |
+| 104 | `..\Mozunitor-pr104` | `W:` | `owner-pr104` | 已合并（`defeef6`） |
+| 106b | `..\Mozunitor-pr106b` | — | `owner-pr106b` | 已合并（`3a0f611`） |
+| 107 | `..\Mozunitor-pr107` | `U:` | `owner-pr107b` | 待合并（`f138126`，live 待验） |
+| 108 | `..\Mozunitor-pr108` | `Z:` | `owner-pr108` | 进行中 |
+
+## 环境
+
+- JDK 21：`***REMOVED***\.jdks\jdk21.0.13_1`（Corretto 21.0.13.1）。
+- Android SDK：`***REMOVED***\AppData\Local\Android\Sdk`（build-tools 36.0.0、platforms 35/36）。
+- emulator：37.3.10；system image `system-images;android-36;google_apis;x86_64` rev 7；AVD `mozu36`。
+- 下载源：腾讯镜像 `https://mirrors.cloud.tencent.com/AndroidSDK/`（dl.google.com 约 320 KB/s、api.adoptium.net 约 65 KB/s 均不可用）。
+- WHPX：`emulator -accel-check` 报 `WHPX(10.0.26100) is installed and usable`，无需重启。
+- 模拟器 `emulator-5554` 已启动（`-no-window -no-audio -gpu swiftshader_indirect`，API 36）。
+  **同一时刻只给一个单元用**；抢装 APK 会让别人的验收读到错误版本。
+- 坑：工程路径含中文时 Gradle 8.13 test worker 报 ClassNotFoundException；用 `subst <盘符>: <worktree>` 后从盘符构建绕过。
+- 坑：18090 端口被一个常驻 `ssh.exe` 隧道（转发到 M1K 的生产 8090）占用，任何用 18090 起的实例都会被该隧道截走流量，
+  表现为「Host 不在允许列表」且响应里是生产节点 `m1zukiri`。起隔离实例前先 `Get-NetTCPConnection -LocalPort <port> -State Listen`
+  确认归属，端口被占就换（D3 用 18100/18543）。
+- 坑：网络入口必须写在 `listen.network`（`listen.local` + `listen.network` 结构）；写在顶层 `network` 键会被忽略，
+  `GET /api/security` 显示 `enabled=false, port=8443`。
+- 坑：`Start-Process` 传环境变量不可靠，且 `-ArgumentList '/c', $cmd` 会把双层引号拆坏（实例会读默认配置起在 8090、
+  日志出现「首次运行，请设置管理员口令」）。起实例用 `temp\d3\run.cmd`（ASCII 脚本，`%~dp0..\..` 定位仓库根）
+  配 `Invoke-CimMethod Win32_Process Create`，脱离作业且不需要引号拼串。
+- 坑：`cmd.exe /c "set VAR=value & ..."` 里 `&` 前的空格会并进变量值（`...\state `），`identity.ensure()` 建目录
+  直接 `FileNotFoundError [WinError 3]`。必须 `set "VAR=value"&`。
+- 坑：网络入口开启需要能判定网络类别；判定失败时日志报
+  `[网络] 网络入口启动失败，仅保留本机入口：无法判定网络 127.0.0.1 的类别`，此时 HTTPS 不监听。
+  加 `set "MOZU_NET_CATEGORY=Private"` 即可。
+- 坑：模拟器进程与 D3 实例在会话中断（作业被杀）后会一起消失，`adb devices` 为空、18100 返回 000 就是这种情况；
+  直接重起。
+- 坑：`curl` 在 PowerShell 里被别名到 `Invoke-WebRequest`，且系统代理会吃掉回环请求；用 `curl.exe --noproxy '*'`。
+  内联 `-d '{"..."}'` 会被 PowerShell 拆坏，改 `--data-binary '@C:\绝对路径\body.json'`。
+- D3 隔离实例：`MOZU_CONFIG=<repo>\temp\d3\services.json`、`MOZU_STATE_DIR=<repo>\temp\d3\state`、
+  `MOZU_NET_CATEGORY=Private`，HTTP 18100 / HTTPS 18543，node `D3-Live`，6 个服务（`demo1`–`demo5`、`demo-web`），
+  静态网页 18096，admin 口令 `<test-pass>`。
+  模拟器访问用 `adb reverse tcp:18543 tcp:18543` 后连 `https://127.0.0.1:18543`（`10.0.2.2` 不在 Host 允许集合里）。
+
+## 已知 gap（不阻塞合并，需记录）
+
+- pr-101 perf：debug 包在模拟器上冷启动 3.3–3.8 s，未达「< 3 s」目标；release/真机待判。
+- pr-107：SAF 共享根未做（缺 `documentfile` 依赖），共享根固定 `filesDir/bridge`；桌面无配对码 UI。
+- 桌面无「生成配对码」入口：只能调 `POST /api/pair/start` 取码。
+- `TlsFingerprint.matches()` 大小写敏感（`TlsFingerprint.kt:30-31`）。
+- 106b：设备 API 的 409 判定非原子、任务删除竞态回 400、同目录多任务冲突重复、冲突文件名可能含旧设备名。
+- `_apply_conflict` 中途暂停时少计已推字节（统计口径）。
+- 测试写日志：`AuditLog` 固定写 `<ROOT>/logs/security.jsonl`，不随 `MOZU_STATE_DIR` 走。
