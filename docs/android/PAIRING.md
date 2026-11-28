@@ -29,6 +29,7 @@
 - 形态 `mozd_…`，与 `dev_…` 设备 id 绑定；只放在 `Authorization: Bearer` 请求头。
 - `DeviceTokenStore` 使用 `EncryptedSharedPreferences`（文件名 `mozunitor_device_tokens`）与 `MasterKey`（AES256_GCM），键为 `device:<panelId>:<deviceId>`，值为序列化后的 `DeviceCredentials`（面板 id/名称、地址、固定指纹、设备 id/名称、令牌、创建时间）。
 - Keystore 不可用、读取或写入抛异常时退化为进程内存储（`isPersistent == false`），之后仍可从内存保存与读取；界面显示「本机 Keystore 不可用，令牌只能保存在内存中，重启后需要重新配对」。
+- 令牌失效会实时反映到配对页：`DeviceTokenStore.version` 在保存、移除或降级后自增，配对页订阅它并重读列表，去掉已失效的设备、停掉仍在用它的通道。
 - 界面只显示令牌前 4 位（`tokenPreview`，即 `mozd…`），完整令牌不进入界面、日志、错误消息或通道状态。
 - 「忘记」只删除本机记录并停止对应通道。服务端令牌仍然有效，需要在面板侧通过 `POST /api/devices/revoke`（`{"id": "dev_…"}`，设备列表见 `GET /api/devices`）吊销；吊销后通道收到 401/403 转入「已阻断」（`FAILED`），重新配对才能恢复。
 

@@ -66,15 +66,28 @@ class PairViewModel(
             }
         }
         viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                _persistent.value = store.isPersistent
-                store.list()
-            }
+            val loaded = reload()
             _devices.value = loaded
             if (bridge.active.value == null && loaded.isNotEmpty()) {
                 bridge.start(loaded.first())
             }
         }
+        viewModelScope.launch {
+            // 首次发射是订阅时的当前值；若它在注册前已自增，则与快照不同，仍会重读
+            var handledVersion = store.version.value
+            store.version.collect { version ->
+                if (version == handledVersion) return@collect
+                handledVersion = version
+                val loaded = reload()
+                _devices.value = loaded
+                if (shouldStopChannel(bridge.active.value, loaded)) bridge.stop()
+            }
+        }
+    }
+
+    private suspend fun reload(): List<DeviceCredentials> = withContext(Dispatchers.IO) {
+        _persistent.value = store.isPersistent
+        store.list()
     }
 
     fun selectPanel(panelId: String) {
@@ -174,4 +187,17 @@ class PairViewModel(
             initializer { PairViewModel(container) }
         }
     }
+}
+
+/**
+ * 活动通道所用的令牌是否已经不在列表里。
+ *
+ * 同步页收到 401 会删掉令牌；返回 true 时调用方必须停掉通道，
+ * 不再拿被吊销的令牌继续轮询。
+ */
+internal fun shouldStopChannel(
+    active: DeviceCredentials?,
+    devices: List<DeviceCredentials>,
+): Boolean = active != null && devices.none {
+    it.panelId == active.panelId && it.deviceId == active.deviceId
 }
