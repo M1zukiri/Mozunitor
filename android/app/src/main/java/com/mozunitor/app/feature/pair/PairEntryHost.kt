@@ -23,7 +23,7 @@ private const val PAIR = 1
 private const val SYNC = 2
 
 @Composable
-fun PairEntryHost(container: AppContainer) {
+fun PairEntryHost(container: AppContainer, showEntry: Boolean = true) {
     var screen by rememberSaveable { mutableIntStateOf(NONE) }
     var returnToSync by rememberSaveable { mutableStateOf(false) }
     var refreshKey by rememberSaveable { mutableIntStateOf(0) }
@@ -59,16 +59,20 @@ fun PairEntryHost(container: AppContainer) {
                 refreshKey = refreshKey,
             )
 
-            else -> ExtendedFloatingActionButton(
-                onClick = {
-                    screen = PAIR
-                    returnToSync = false
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = 88.dp),
-            ) {
-                Text("设备桥")
+            else -> {
+                if (showEntry) {
+                    ExtendedFloatingActionButton(
+                        onClick = {
+                            screen = PAIR
+                            returnToSync = false
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 16.dp, bottom = 88.dp),
+                    ) {
+                        Text("设备桥")
+                    }
+                }
             }
         }
     }
