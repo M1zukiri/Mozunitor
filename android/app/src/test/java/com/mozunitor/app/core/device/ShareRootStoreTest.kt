@@ -35,6 +35,23 @@ class ShareRootStoreTest {
     }
 
     @Test
+    fun `根指纹：内部存储固定且 SAF 取 treeUri 哈希前 16 位`() {
+        assertEquals("internal", rootIdFor(null))
+        assertEquals("internal", rootIdFor(""))
+        assertEquals("24d5d48ff98da2c1", rootIdFor(tree))
+        assertEquals(16, rootIdFor(tree).length)
+    }
+
+    @Test
+    fun `切根方式只认 carry 与 fresh`() {
+        assertEquals(RootMode.CARRY, RootMode.fromWire("carry"))
+        assertEquals(RootMode.FRESH, RootMode.fromWire(" FRESH "))
+        assertEquals(null, RootMode.fromWire(null))
+        assertEquals(null, RootMode.fromWire(""))
+        assertEquals(null, RootMode.fromWire("other"))
+    }
+
+    @Test
     fun `临时名带前缀且按 nonce 区分`() {
         val first = temporaryMoveName("report.bin", 1L)
         val second = temporaryMoveName("report.bin", 2L)

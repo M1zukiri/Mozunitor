@@ -273,9 +273,14 @@ class LocalOpExecutor(
         val directory = params.path()
         if (!backend.isDirectory(directory)) return fail("E_NOTFOUND", "目录不存在")
         val rows = manifestRows(directory)
+        val identity = backend as? RootIdentity
         return ok {
             put("sig", manifestDigest(rows))
             put("count", rows.size)
+            if (identity != null) {
+                put("root", identity.rootId)
+                identity.rootMode?.let { put("root_mode", it.wire) }
+            }
         }
     }
 

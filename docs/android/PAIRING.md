@@ -106,7 +106,7 @@
 - `delete` 只删单层，目录非空时报 `E_IO`。
 - `hash` 流式读取 SHA-256，不在内存里整文件加载。
 - `manifest` 递归收集文件，跳过 `.sync` 目录、符号链接与 `.mozu-part`，路径用 `/` 分隔；默认上限 20000 条；结果按实际编码字节截到 384 KiB 以内，被截断时置 `truncated: true`。
-- `manifest_sig` 与 `manifest_page` 共用同一份清单：含目录（目录 `size=0`、`mtime_ns=0`），按 `path` 排序；`sig` 是逐条 `path + NUL + size + NUL + mtime_ns + LF` 的 SHA-256，与桌面端一致；清单缓存 30 秒，本地写操作后立即失效。
+- `manifest_sig` 与 `manifest_page` 共用同一份清单：含目录（目录 `size=0`、`mtime_ns=0`），按 `path` 排序；`sig` 是逐条 `path + NUL + size + NUL + mtime_ns + LF` 的 SHA-256，与桌面端一致；清单缓存 30 秒，本地写操作后立即失效。`manifest_sig` 另返回 `root`（接收根指纹）与 `root_mode`（`carry`/`fresh`，无切根历史时省略）。
 - `manifest_page` 的 `limit` 缺省 2000、范围 1–20000；每页按编码后 384 KiB 预算切分，`next` 指向下一页游标，末页为 0；传入的 `sig` 与当前不一致时返回 `{ok:true, reset:true, sig}`，桌面据此从头重拉。
 
 ### 接收目录
@@ -119,7 +119,11 @@
 | `SafShareBackend` | 用户选中的树 | `DocumentFile` / `DocumentsContract` |
 
 - 设置页「接收目录」显示当前目录名，提供「选择目录」（`ActivityResultContracts.OpenDocumentTree`）与「恢复默认」。
-- 选择时调 `takePersistableUriPermission`（读+写），`ShareRootStore` 把树 URI 与显示名写入 Preferences DataStore（`mozunitor_share_root`）；改选与恢复默认都会释放上一棵树的持久化授权。
+- 选择目录分两阶段：`OpenDocumentTree` 返回后只校验 `DocumentFile.canRead/canWrite` 并暂存，当前根保持不变；界面弹「已选择新目录」，用户选「同步过去」（carry）或「只使用新目录」（fresh）才落盘，取消会释放这次拿到的持久化权限并保留旧根；只拉取任务在对话框里注明「本地文件保留，不会被上传」。未 commit 就离开设置页时，`onCleared` 释放已拿到的持久化权限。
+- `ShareRootStore.commit(uri, mode)` 落盘树 URI、显示名、根指纹 `root_id` 与 `root_mode`；根指纹内部存储固定 `internal`，SAF 取 treeUri 的 SHA-256 前 16 位小写十六进制。`manifest_sig` 把 `root`/`root_mode` 带回桌面。
+- 桌面任务把上一轮 `root` 记在任务行的 `remote_root`；只有两轮 root 都非空且不同才改写本轮的「删本地」：carry 且任务可写时改为重推；fresh、`root_mode` 缺失/未知或只拉取任务改记为 `stale`（任务行持久化），后续轮次跳过这些路径，远端出现同名文件时解冻；再次切根选 carry 时清空 `stale`。首轮建立基线、root 未变、对端不返回 root 时计划与旧版一致。
+- 落盘成功后通道重启失败时，目录已经切换，提示「已切换，但通道重启失败；下次启动生效」，不把已落盘的切换报成选择失败。
+- 改选与恢复默认都会释放上一棵树的持久化授权。
 - 桥启动前校验 `persistedUriPermissions` 与 `DocumentFile.canRead/canWrite`：只有持久化授权确实不在时才清掉选择、提示「目录权限已失效，已回落默认接收目录」；授权还在但 provider 暂时查不到（SD 卡未挂载、provider 刚重启）只回落本次使用并保留选择，提示「所选目录暂时不可用」，等下次启动重试。
 - 切根用 `DeviceBridge.restart()` 停掉旧通道再起新通道：切换是低频动作，op 路径上不必每帧读 DataStore，清单缓存也随新根自然重建；未配对时 `restart()` 是空操作。代价是切换瞬间在途 op 失败，桌面重试即可。
 - 读写走 `ContentResolver.openFileDescriptor` + `ParcelFileDescriptor.AutoCloseInputStream/AutoCloseOutputStream`，按 1 MiB 分块，不整文件读入内存；数据流单一所有者，关闭流即关闭描述符（`truncate` 例外，立即 `close()`）。

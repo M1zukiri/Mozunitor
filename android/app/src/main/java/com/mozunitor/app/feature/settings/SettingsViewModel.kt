@@ -7,6 +7,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.mozunitor.app.core.auth.CredentialStore
 import com.mozunitor.app.core.device.DeviceBridge
+import com.mozunitor.app.core.device.RootMode
 import com.mozunitor.app.core.device.ShareRootState
 import com.mozunitor.app.core.device.ShareRootStore
 import com.mozunitor.app.core.model.PanelConfig
@@ -32,6 +33,8 @@ data class SettingsUiState(
     val shareRootName: String = ShareRootState.DEFAULT_DISPLAY_NAME,
     val shareRootIsDefault: Boolean = true,
     val shareRootError: String? = null,
+    val pendingShareRootUri: Uri? = null,
+    val pendingShareRootName: String = "",
 )
 
 class SettingsViewModel(
@@ -50,9 +53,13 @@ class SettingsViewModel(
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
 
+    private var currentShareRootUri: String? = null
+    private var committing = false
+
     init {
         viewModelScope.launch {
             val state = withContext(Dispatchers.IO) { shareRoots.state() }
+            currentShareRootUri = state.treeUri
             _ui.update {
                 it.copy(
                     shareRootName = state.displayName,
@@ -98,26 +105,111 @@ class SettingsViewModel(
         }
     }
 
+    /** 只校验新目录，等用户选择切根方式后才落盘。 */
     fun selectShareRoot(uri: Uri) {
         viewModelScope.launch {
+            val previous = _ui.value.pendingShareRootUri
             try {
-                val state = withContext(Dispatchers.IO) { shareRoots.select(uri) }
+                val prepared = withContext(Dispatchers.IO) { shareRoots.prepare(uri) }
+                if (previous != null && previous != prepared.uri) {
+                    withContext(Dispatchers.IO) { runCatching { shareRoots.releasePermission(previous) } }
+                }
                 _ui.update {
                     it.copy(
-                        shareRootName = state.displayName,
-                        shareRootIsDefault = false,
+                        pendingShareRootUri = prepared.uri,
+                        pendingShareRootName = prepared.displayName,
                         shareRootError = null,
-                        message = "接收目录已切换；若通道在运行会重启它",
                     )
                 }
-                deviceBridge.restart()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SecurityException) {
-                _ui.update { it.copy(shareRootError = "无法获得目录读写权限，请重新选择") }
+                _ui.update {
+                    it.copy(
+                        pendingShareRootUri = null,
+                        pendingShareRootName = "",
+                        shareRootError = "无法获得目录读写权限，请重新选择",
+                    )
+                }
             } catch (e: Exception) {
-                _ui.update { it.copy(shareRootError = "选择目录失败：${e.message ?: "未知错误"}") }
+                _ui.update {
+                    it.copy(
+                        pendingShareRootUri = null,
+                        pendingShareRootName = "",
+                        shareRootError = "选择目录失败：${e.message ?: "未知错误"}",
+                    )
+                }
             }
+        }
+    }
+
+    fun commitShareRoot(mode: RootMode) {
+        val uri = _ui.value.pendingShareRootUri ?: return
+        committing = true
+        viewModelScope.launch {
+            try {
+                val state = withContext(Dispatchers.IO) { shareRoots.commit(uri, mode) }
+                currentShareRootUri = state.treeUri
+                _ui.update {
+                    it.copy(
+                        shareRootName = state.displayName,
+                        shareRootIsDefault = state.isDefault,
+                        shareRootError = null,
+                        pendingShareRootUri = null,
+                        pendingShareRootName = "",
+                        message = when (mode) {
+                            RootMode.CARRY -> "已切换；下一轮同步会把本地文件传到新目录"
+                            RootMode.FRESH -> "已切换；本地文件保留，不再同步到新目录"
+                        },
+                    )
+                }
+                try {
+                    deviceBridge.restart()
+                } catch (e: Exception) {
+                    _ui.update {
+                        it.copy(shareRootError = "已切换，但通道重启失败；下次启动生效")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SecurityException) {
+                runCatching { withContext(Dispatchers.IO) { shareRoots.cancel(uri) } }
+                _ui.update {
+                    it.copy(
+                        pendingShareRootUri = null,
+                        pendingShareRootName = "",
+                        shareRootError = "无法获得目录读写权限，请重新选择",
+                    )
+                }
+            } catch (e: Exception) {
+                runCatching { withContext(Dispatchers.IO) { shareRoots.cancel(uri) } }
+                _ui.update {
+                    it.copy(
+                        pendingShareRootUri = null,
+                        pendingShareRootName = "",
+                        shareRootError = "选择目录失败：${e.message ?: "未知错误"}",
+                    )
+                }
+            } finally {
+                committing = false
+            }
+        }
+    }
+
+    fun cancelShareRootSelection() {
+        val uri = _ui.value.pendingShareRootUri ?: return
+        _ui.update { it.copy(pendingShareRootUri = null, pendingShareRootName = "") }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { shareRoots.cancel(uri) }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        val pending = _ui.value.pendingShareRootUri ?: return
+        if (!committing && pending.toString() != currentShareRootUri) {
+            shareRoots.releasePermission(pending)
         }
     }
 
@@ -125,11 +217,14 @@ class SettingsViewModel(
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { shareRoots.reset() }
+                currentShareRootUri = null
                 _ui.update {
                     it.copy(
                         shareRootName = ShareRootState.DEFAULT_DISPLAY_NAME,
                         shareRootIsDefault = true,
                         shareRootError = null,
+                        pendingShareRootUri = null,
+                        pendingShareRootName = "",
                         message = "已恢复默认接收目录；若通道在运行会重启它",
                     )
                 }

@@ -48,7 +48,7 @@
 | `delete` | `share, path` | `{ok}` |
 | `hash` | `share, path` | `{ok, sha256, size}`（阶段二） |
 | `manifest` | `share, path, limit` | `{ok, entries:[{path,dir,size,mtime_ns}], truncated}`；递归清单，默认 2 万条（旧接口） |
-| `manifest_sig` | `share, path` | `{ok, sig, count}`；服务端快照签名，30 s 缓存，写/删/移动即时失效 |
+| `manifest_sig` | `share, path` | `{ok, sig, count, root, root_mode?}`；服务端快照签名，30 s 缓存，写/删/移动即时失效；`root` 为接收根指纹，`root_mode` 为 `carry`/`fresh`（无切根历史时省略） |
 | `manifest_page` | `share, path, sig?, cursor, limit` | `{ok, entries, sig, next}`；分页读取快照，`next=0` 结束，翻页期间变更返回 `reset` |
 | `part` | `share, path` | `{ok, offset}`；`<path>.mozu-part` 已有字节数，用于断点续传 |
 | `tombstones` | `share, since?, cursor?, limit?` | `{ok, entries:[{path, at, size}], next, total}`；共享归档索引去重后的删除记录，`next=0` 结束 |
@@ -211,6 +211,12 @@
 - 删除记忆来自共享级归档索引（见 §7.2 的 `tombstones`）：每条 `{path, at, size}`，同一路径取最近
   一次；同步端每轮按 `since` 增量分页拉取，只在「远端已不存在且 base 无记录」的路径上使用，所以
   覆盖写产生的归档条目不会误伤。归档被 `archive_days` 清掉后，对应删除记忆一并失效。
+- 接收根指纹 `root` 随 `manifest_sig` 返回：内部存储固定 `internal`，SAF 取 treeUri 的 SHA-256 前
+  16 位小写十六进制。任务把上一轮的 `root` 记在任务行 `remote_root`（不写 base 快照）。只有两轮
+  `root` 都非空且不同才改写本轮的 `delete_local`：`root_mode=carry` 且任务可写时改为重推；
+  `fresh`、`root_mode` 缺失、未知值或只拉取任务改为 `stale`，把路径记入任务行 `stale`，后续轮次
+  跳过该路径，既不删本地也不再推送；远端出现同名文件时自动解冻。再次切根且选择 `carry` 时清空
+  `stale`。`root` 缺失、首轮建立基线、`root` 未变时计划与旧版完全一致。
 - 写入统一「临时文件 + `os.replace`」；本地按远端 mtime 保留；推送后远端无法设 mtime，取回远端
   mtime 对齐本地，保证两侧增量快路径命中。
 - 删除前把被删内容复制进 `.state/fileshare/archive/<task>/<YYYY-MM-DD>/`，保留 30 天并在启动时清理。
@@ -218,7 +224,7 @@
   读索引、按 `(path, at)` 去重分页返回，归档写入后立即失效 20 s 缓存；只读共享也可查询。
   它不区分「用户删除」与「同步覆盖」，由调用方只对远端已不存在的路径使用来兜底。
 - 只拉取（`mode=pull` 或远端只读）：以远端为准覆盖本地，不上传、不删除远端；远端删除仍传播到本地
-  并归档；本地删除在该模式下不处理。
+  并归档；本地删除在该模式下不处理。切根选 `carry` 时无法上传，改为 `stale`：本地文件保留，不会被上传。
 - 冲突查看：「冲突副本」面板扫描共享与同步目录里的 `*.conflict-*`，列出副本与当前文件的大小/时间，
   点行按需请求 `/api/fileshare/conflict`，文本文件给 unified diff，二进制或超过 2 MB 只给说明。
 - 进度：阶段（scan/pull/push/delete）、done/total、累计字节、粗略速率，随 `/api/fileshare/state`
