@@ -132,4 +132,5 @@
 - pr-115：切根当轮只改写 `delete_local`，带 `conflict=True` 的 push 仍会发出（保留用户主动修改，与非改动的搬运不同）。
 - pr-115：`_call` 生产路径（`device_channel.py:524`）零 Python 覆盖（假客户端走 `request` 分支）；
   `ShareRootStore` 两阶段与 `SettingsViewModel` 无自动测试（无 Robolectric/Compose UI 基建）。
-- pr-115：真机 fresh 两轮未跑（`<phone>:<port>` 在 16:05 后失联，`adb connect` 10060）；模拟器已验两个 commit 分支。
+- pr-115：真机 fresh 两轮 + carry 桌面重传已于 2026-11-29 17:07–17:19 补跑（`<phone>:<port>`）：fresh 两轮 `stale=[alpha,beta]`、`bytes_out` 停在 31；carry 轮 `bytes_out` 31→62、SAF 根出现两文件、`deletes:0`。
+- pr-115：切根瞬间桌面那一轮会停在 `scanning` 60–90 s（桥 restart 后客户端重建 + 90 s 超时），随后自动完成；UI 上表现为「已切换但状态一会儿不动」。
