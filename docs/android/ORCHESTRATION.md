@@ -3,7 +3,7 @@
 ## 基线
 
 - 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
-  当前顶提交 `3a6e76a`。
+  当前顶提交 `c036f83`。
 - 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
 - 决策流：`decisions.tsv`（repo 根，不提交）。
 - 每个 PR 独立 worktree：`..\Mozunitor-pr<编号>`，分支 `pr/<编号>`，owner + 两个 verifier。
@@ -34,7 +34,8 @@
 | 111 | `..\Mozunitor-pr111` | — | `owner-pr111` | 已合并（`95587e6`） |
 | 112 | `..\Mozunitor-pr112` | `R:` | `owner-pr112` | 已合并（`0485573`） |
 | 113 | `..\Mozunitor-pr113` | `S:` | `owner-pr113` | 已合并（`37fbb01`） |
-| 114 | `..\Mozunitor-pr114` | `R:` | `owner-pr114` | 已合并（`3a6e76a`）；diff 两轮 + gate 模拟器补充取证，真机待补 |
+| 114 | `..\Mozunitor-pr114` | `R:` | `owner-pr114` | 已合并（`3a6e76a`）；diff 两轮 + gate 模拟器补充取证，真机已补一轮 |
+| 115 | `..\Mozunitor-pr115` | `R:` | `owner-pr115` | 已合并（`c036f83`）；diff 无 Blocker/High + gate PASS；root 补两处 Nit 与模拟器 commit 分支复验 |
 
 ## 环境
 
@@ -125,3 +126,10 @@
   新增 `delta.txt` → `bytes_in:6`；切根复现删除得 `deletes:4`。方案已定 C（切根时询问是否搬运）。
 - pr-114：设备桥页填完配对码后软键盘遮住「配对」按钮，必须先按返回键收键盘；UI 自动化会误打到键盘（mid）。
 - pr-114：`TombstoneStore.page()` 整读整解无缓存（20 万条 365 ms、`record` 706 ms）；首轮只写快照、不追认历史删除。
+- pr-115：`stale` 无过期入口（本地删除或改名该路径后记录残留，同路径新文件要等远端出现同名才解冻）。
+- pr-115：SAF provider 暂不可用时 `ShareRootStore.backend()` 回落内部存储并报 `root="internal"`，
+  桌面会看到一次根变化（方向更安全，但该轮文件会进 `stale`）；改动前同一路径直接 `delete_local`。
+- pr-115：切根当轮只改写 `delete_local`，带 `conflict=True` 的 push 仍会发出（保留用户主动修改，与非改动的搬运不同）。
+- pr-115：`_call` 生产路径（`device_channel.py:524`）零 Python 覆盖（假客户端走 `request` 分支）；
+  `ShareRootStore` 两阶段与 `SettingsViewModel` 无自动测试（无 Robolectric/Compose UI 基建）。
+- pr-115：真机 fresh 两轮未跑（`<phone>:<port>` 在 16:05 后失联，`adb connect` 10060）；模拟器已验两个 commit 分支。

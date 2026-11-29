@@ -1,15 +1,16 @@
 # Android 迁移状态
 
-更新时间：2026-11-29 03:25 +08:00
+更新时间：2026-11-29 16:05 +08:00
 
 - 契约：D1–D6 已批准（`decisions.tsv` 第一行）。
-- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `3a6e76a`
-  （代码 `c4a20ad` + pr-109/110/111 + release 构建配置 + pr-112/113 + pr-114 墓碑）。
-- 状态：**8 个单元 PR 与 7 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111/112/113/114），
+- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `c036f83`
+  （代码 `c4a20ad` + pr-109/110/111 + release 构建配置 + pr-112/113 + pr-114 墓碑 + pr-115 切根语义）。
+- 状态：**8 个单元 PR 与 8 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111/112/113/114/115），
   合并后 Python 两条 selftest 与 Android 构建均 exit 0；release 包（R8 + arm64-v8a，1.8 MB，含 SAF）
   已装上真机（Redmi 23054RA19C / Android 15）完成两轮功能验收：面板、登录、总览、服务入口、WebView、
   停止/重启/历史、配对、设备通道、吊销后令牌失效卡片、SAF 接收目录双向同步，全部通过。
-  pr-114（桌面端 1.3.15 删除记忆同步到安卓端）已合并，端到端证据来自模拟器与 selftest，真机一轮未跑（见缺口）。
+  pr-114（桌面端 1.3.15 删除记忆同步到安卓端）已合并，端到端证据来自模拟器与 selftest，真机一轮已补跑（见下节）。
+  pr-115（切根询问 + 桌面重传 + 配对键盘）已合并，模拟器验了两个提交分支，真机 fresh 两轮待补（见缺口）。
 
 ## 已合并
 
@@ -30,6 +31,28 @@
 | pr-112 | `0485573` | 设备桥悬浮按钮按路由避让：`EntryVisibility.allows`（`panels`/`settings`/`sync`/`overview/*`）+ `PairEntryHost(showEntry)` | 278 tests；Gate 逐页计数 panels=1/login=0/overview=1/links=0/WebView=0/ops=0；WebView 底部按钮可点 |
 | pr-113 | `37fbb01` + `40cf073` | SAF 可选接收目录：`ShareBackend`/`FileShareBackend`/`SafShareBackend`/`ShareRootStore`，设置页「接收目录」，切根 restart 桥 | 297 tests；真机 read 7 文件 3,145,931 B 与 write 14 B 哈希一致；32 MiB pull 42.76 s（私有根 54.62 s） |
 | pr-114 | `3a6e76a` | 删除记忆（桌面端 1.3.15 对齐）：`TombstoneStore`（分页/快照/误判保护/reset）、`tombstones` op、`delete` 记墓碑、`remote_path` 拼键查墓碑 | 323 tests；`fileshare_sync_selftest` 99 PASS、`device_sync_selftest` 50 PASS；模拟器端到端见下节 |
+| pr-115 | `c036f83` | 切根语义方案 C：`manifest_sig` 响应加 `root`/`root_mode`，桌面按 `carry` 重传、`fresh` 打 `stale`；`ShareRootStore` 两阶段 `prepare/commit/cancel`；设置页三选对话框；配对页 `imePadding` + `ImeAction.Done` | 328 tests；`fileshare_sync_selftest` 112 PASS、`device_sync_selftest` 50 PASS；模拟器验两个 commit 分支 |
+
+## pr-115 切根语义与配对键盘（2026-11-29 15:00–16:05）
+
+- 语义（用户选方案 C，搬运由**桌面重传**执行）：设备端 `manifest_sig` 响应加 `root`（内部存储固定 `"internal"`，
+  SAF 用 `treeUri` 的 SHA-256 前 16 位）与 `root_mode`（`carry|fresh`）；桌面 `remote_root` 记 store，
+  `carry` 把本轮 `delete_local` 改写为 `push`，`fresh` 改写为任务级持久化的 `stale`（`_plan`/`_plan_pull` 双跳过，
+  远端出现同名即解冻，新一轮 `carry` 清空）。`root` 缺失时**完全不介入**，保证 WebDAV / 桌面↔桌面行为与今天逐字节一致。
+- 为什么不是 `forget`：`forget` 会在下一轮让 `prev is None` + 新根无墓碑 → 重新 `push`，等于延迟一轮的搬运；
+  brief 已记这条偏离（`docs/android/briefs/pr-115.md`「实现偏离（已批准）」）。
+- 设备端：`ShareRootStore` 两阶段（`prepare` 校验暂存 → `commit(uri, mode)` 才落盘，`cancel` 释权），
+  设置页切根后弹三选对话框（同步过去 / 只使用新目录 / 取消），未 commit 前保持旧根。
+- 配对键盘：`PairScreen` 加 `imePadding()` + `consumeWindowInsets(innerPadding)`，配对码框 `ImeAction.Done` 可直接提交。
+- 验收：`fileshare_sync_selftest` **112 PASS / 0 FAIL**、`device_sync_selftest` 全通过（`tools/device_sync_selftest.py` 未改，
+  `git diff 9be9ba7..HEAD --stat -- tools/device_sync_selftest.py` 为空）；Gate 独立跑 43/43 tasks、39 suites / 328 tests、
+  APK 13,559,025 B `C746A91C…E46BD0`、`RootMode`/`PreparedShareRoot`/`IdentifiedShareBackend`/`ShareRootStore` 均 `C d`；
+  IME 上边界 y=1580、滚动后配对按钮 `[503,1157][577,1210]` 完全在其上方。
+- 模拟器补验（root 在合并前做，Gate 未覆盖）：`只使用新目录` → 「当前：pr115gate」、对话框关闭；
+  `同步过去` → DataStore 落盘 `tree_uri=content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fpr115gate`、
+  `root_id=2ca356e7d85d6df6`、`root_mode=carry`。
+- 合并后：`fileshare_sync_selftest` 112 PASS、`device_sync_selftest` 全通过、`Y:\android` `--rerun-tasks` BUILD SUCCESSFUL 2m、
+  APK 13,559,025 B `DA5F5D5A…D2691`（与 worktree 产物一致）。
 
 ## pr-114 删除记忆（2026-11-29 03:00–03:20，模拟器 + selftest）
 
