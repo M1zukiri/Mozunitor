@@ -108,8 +108,12 @@ class SettingsViewModel(
     /** 只校验新目录，等用户选择切根方式后才落盘。 */
     fun selectShareRoot(uri: Uri) {
         viewModelScope.launch {
+            val previous = _ui.value.pendingShareRootUri
             try {
                 val prepared = withContext(Dispatchers.IO) { shareRoots.prepare(uri) }
+                if (previous != null && previous != prepared.uri) {
+                    withContext(Dispatchers.IO) { runCatching { shareRoots.releasePermission(previous) } }
+                }
                 _ui.update {
                     it.copy(
                         pendingShareRootUri = prepared.uri,
