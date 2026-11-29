@@ -121,5 +121,7 @@
   桌面无对应信号；建议 `manifest` 带共享根标识、变化时该轮只建基线不做删除）。
 - pr-114：删除后 30 s 内 `run` 是静默 no-op（清单缓存 TTL 30 s，`stats` 不变、无 error/`waiting_reason`）。
 - pr-114：`limit=0` 实现当缺省 2000，契约写 1..5000 越界 `E_LIMIT`，需择一改一侧。
-- pr-114：真机端到端一轮未跑（`adb connect <phone>:<port>` 全程 `10061`），等手机重开无线调试。
+- pr-114：真机端到端一轮已于 2026-11-29 14:29–14:33 补跑（`<phone>:<port>`）：删 `beta.txt` → `deletes:1` 且 `bytes_out` 不变、
+  新增 `delta.txt` → `bytes_in:6`；切根复现删除得 `deletes:4`。方案已定 C（切根时询问是否搬运）。
+- pr-114：设备桥页填完配对码后软键盘遮住「配对」按钮，必须先按返回键收键盘；UI 自动化会误打到键盘（mid）。
 - pr-114：`TombstoneStore.page()` 整读整解无缓存（20 万条 365 ms、`record` 706 ms）；首轮只写快照、不追认历史删除。

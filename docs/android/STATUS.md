@@ -43,15 +43,26 @@
 - 模拟器（`mozu36b`，Android 16）端到端：`remote_path=gate114` 双向任务推 3 文件 → 设备 `rm beta.bin` →
   墓碑落盘 `gate114/beta.bin` → 再 run `deletes:1`、本地消失、`bytes_out` 不变（**没推回**）；设备新增 `new.txt` 能拉回；
   `force-stop` 重启后 `tombstones.json` 逐字节不变、行为不变（落盘而非内存）；切根到 SAF 后旧根墓碑不生效（旧删路径被重新推上去，符合预期）。
-- 真机一轮**未执行**：`adb connect <phone>:<port>` 全程 `10061 actively refused`（mDNS 仍广告旧端口），
-  等手机重开无线调试后补跑。
+- 真机一轮已于 2026-11-29 14:29–14:33 补跑（`<phone>:<port>`，同机型，debug 包 `45ABB6A7…AC287F`）：
+  首轮 push 3 文件 `bytes_out=1048610` → `run-as` 删 `beta.txt` → 30 s 清单缓存窗口内的 run 是 no-op（`stats` 不变，符合已知 gap）
+  → 缓存过期后 run `deletes:1`、本地 `beta.txt` 消失、`bytes_out` **不变**（没推回）；
+  手机新增 `delta.txt`（6 B，`cp` 落盘）→ run `bytes_in:6`、本地出现；
+  `temp/d3/state/fileshare/archive/ec219d/2026-11-29/` 存有 4 个被删文件的副本（alpha/beta/delta/gamma，共 1,048,616 B）。
+- **真机复现切根删除（C 方案要修的问题）**：切到 SAF `mozu-share` 后，若新根下**存在** `remote_path` 同名目录（哪怕是空的），
+  run 即 `deletes:4`、本地 `smoke114` 被清空、`bytes_out` 不变；若该目录**不存在**，则整轮报
+  `远端同步目录不存在，本轮跳过`（`state=error`）且不删 —— 这层保护只在子目录任务上生效。
+- **真机 UX 缺陷（mid，pr-107 起）**：设备桥页填完配对码后软键盘遮住「配对」按钮，必须先按返回键收键盘才能点击；
+  UI 自动化连续三次把点击打进键盘（设备名被输入成 `AnNH4YUK5B`）。待随 pr-115 一并修。
 
 ## 缺口与后续（pr-114 新增）
 
 - **切根后桌面 base 不重置会静默删本地文件（High，非 pr-114 引入，被切根验收暴露）**：切到新根跑一轮时远端没有
   `new.txt` 而 base 仍记着它 → `sync.py:946-948` 走 `prev` + `_meta_same` → `delete_local`，本地 4→3 文件。
-  设备端切根只清自己的墓碑/快照，桌面收不到对应信号。建议：`manifest` 响应带共享根标识（设备端 `epoch` 已有），
-  桌面检测变化后把该轮降级为「只建基线、不做删除」。本轮未修，另开单元。
+  设备端切根只清自己的墓碑/快照，桌面收不到对应信号。
+  **用户已定方案 C（2026-11-29）：切根时询问「把现有文件同步到新目录？」**，不采用「自动只建基线」——
+  后者挡掉删除后第二轮会把本地独有文件 push 到新根，等于把「静默删除」换成「静默搬运」，语义仍模糊。
+  C 需要：`manifest` 响应带共享根标识（现无；`epoch` 是进程内 `private var`，重启归零，需改成持久指纹）；
+  切根时由移动端弹出选择；桌面按用户选择决定该轮是「搬运」还是「只对齐新根、不动本地独有文件」。另开单元。
 - 删除后 30 s 内 `run` 是静默 no-op：`LocalOpExecutor.kt:344-362` 的清单缓存 TTL 30 s，`stats` 与上轮相同、无 error 无
   `waiting_reason`，验收时容易误判「墓碑没生效」。可考虑 `run_now` 时失效缓存或缩短 TTL。
 - `limit=0` 实现里当缺省（2000），而契约写 1..5000 越界 `E_LIMIT`；单测按实现断言 → 契约与实现需择一并改一侧。
