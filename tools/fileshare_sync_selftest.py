@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -80,6 +81,8 @@ class Ctl:
         self.sha256_calls = 0
         self.sig_calls = 0
         self.page_calls = 0
+        self.root = "selftest-root"
+        self.root_mode = "fresh"
 
 
 class FlakyClient:
@@ -112,6 +115,20 @@ class FlakyClient:
     def manifest_sig(self, share: str, path: str = "") -> tuple[str, int]:
         self._ctl.sig_calls += 1
         return self._inner.manifest_sig(share, path)
+
+    def request(self, op: str, *, body: bytes = b"", **params):
+        if op == "manifest_sig":
+            self._ctl.sig_calls += 1
+        reply, data = self._inner.request(op, body=body, **params)
+        if op == "manifest_sig" and isinstance(reply, dict):
+            reply = dict(reply)
+            if self._ctl.root:
+                reply["root"] = self._ctl.root
+            if self._ctl.root_mode:
+                reply["root_mode"] = self._ctl.root_mode
+            else:
+                reply.pop("root_mode", None)
+        return reply, data
 
     def manifest_page(self, share: str, path: str = "", cursor: int = 0,
                       sig: str | None = None, limit: int = 2000) -> dict:
@@ -999,6 +1016,169 @@ def main() -> int:
               and (meta_local / ".sync" / "local-meta.txt").exists(),
               f"remote_sync_exists={(meta_remote / '.sync').exists()} "
               f"state={task_row(meta_id).get('state')}")
+
+        # ---------------------------------------------------------- 14 切根保护
+        switch_remote = tmp / "switch_remote"
+        switch_remote.mkdir()
+        switch_share = share_store.add("切根保护", str(switch_remote), "write")
+        switch_local = tmp / "switch_local"
+        switch_local.mkdir()
+        switch_file = switch_local / "本地保留.bin"
+        switch_file.write_bytes(b"keep-local")
+        switch_propagate = switch_local / "传播.bin"
+        switch_propagate.write_bytes(b"propagate")
+        switch_task = store.add(name="切根保护", local_path=str(switch_local),
+                                peer_id="p1", share_id=str(switch_share["id"]),
+                                peer_name="假节点", share_name="切根保护",
+                                mode="both")
+        switch_id = str(switch_task["id"])
+        switch_base = state_dir / "fileshare" / "sync" / f"{switch_id}.json"
+
+        def switch_stats() -> dict:
+            return dict(task_row(switch_id).get("stats") or {})
+
+        def switch_stale() -> list[str]:
+            return list(task_row(switch_id).get("stale") or ())
+
+        def switch_base_has(rel: str) -> bool:
+            try:
+                raw = json.loads(switch_base.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+            return rel in raw
+
+        ctl.root, ctl.root_mode = "root-a", "fresh"
+        check("14 切根：首轮推送并记录 root",
+              run_and_wait(switch_id, timeout=60)
+              and (switch_remote / "本地保留.bin").is_file()
+              and (switch_remote / "传播.bin").is_file()
+              and task_row(switch_id).get("remote_root") == "root-a",
+              str(task_row(switch_id).get("remote_root")))
+
+        (switch_remote / "本地保留.bin").unlink()
+        before = switch_stats()
+        ctl.root, ctl.root_mode = "root-b", "carry"
+        check("14 切根 carry：本地不删且重新推送",
+              run_and_wait(switch_id, timeout=60)
+              and switch_file.is_file()
+              and (switch_remote / "本地保留.bin").is_file()
+              and switch_stats()["bytes_out"] > before["bytes_out"]
+              and switch_stats()["deletes"] == before["deletes"],
+              str(switch_stats()))
+
+        (switch_remote / "本地保留.bin").unlink()
+        before = switch_stats()
+        ctl.root, ctl.root_mode = "root-c", "fresh"
+        check("14 切根 fresh：第一轮标记 stale、不删不推",
+              run_and_wait(switch_id, timeout=60)
+              and switch_file.is_file()
+              and not (switch_remote / "本地保留.bin").exists()
+              and switch_stats()["bytes_out"] == before["bytes_out"]
+              and switch_stats()["deletes"] == before["deletes"]
+              and "本地保留.bin" in switch_stale(),
+              f"stats={switch_stats()} stale={switch_stale()}")
+
+        before = switch_stats()
+        check("14 切根 fresh：第二轮仍不推不删",
+              run_and_wait(switch_id, timeout=60)
+              and switch_file.is_file()
+              and not (switch_remote / "本地保留.bin").exists()
+              and switch_stats()["bytes_out"] == before["bytes_out"]
+              and switch_stats()["deletes"] == before["deletes"]
+              and "本地保留.bin" in switch_stale(),
+              f"stats={switch_stats()} stale={switch_stale()}")
+
+        shutil.copy2(switch_file, switch_remote / "本地保留.bin")
+        check("14 stale 解冻：远端出现同名文件后恢复同步",
+              run_and_wait(switch_id, timeout=60)
+              and (switch_remote / "本地保留.bin").is_file()
+              and "本地保留.bin" not in switch_stale(),
+              f"stale={switch_stale()}")
+
+        (switch_remote / "本地保留.bin").unlink()
+        before = switch_stats()
+        ctl.root, ctl.root_mode = "root-d", ""
+        check("14 root_mode 缺失：按 fresh 标记 stale",
+              run_and_wait(switch_id, timeout=60)
+              and switch_file.is_file()
+              and not (switch_remote / "本地保留.bin").exists()
+              and switch_stats()["bytes_out"] == before["bytes_out"]
+              and switch_stats()["deletes"] == before["deletes"]
+              and "本地保留.bin" in switch_stale(),
+              f"stats={switch_stats()} stale={switch_stale()}")
+
+        before = switch_stats()
+        check("14 root_mode 缺失：第二轮仍不推",
+              run_and_wait(switch_id, timeout=60)
+              and switch_file.is_file()
+              and not (switch_remote / "本地保留.bin").exists()
+              and switch_stats()["bytes_out"] == before["bytes_out"]
+              and switch_stats()["deletes"] == before["deletes"],
+              str(switch_stats()))
+
+        (switch_remote / "传播.bin").unlink()
+        before = switch_stats()
+        check("14 root 未变：删除仍传播到本地",
+              run_and_wait(switch_id, timeout=60)
+              and not switch_propagate.exists()
+              and switch_stats()["deletes"] == before["deletes"] + 1
+              and task_row(switch_id).get("remote_root") == "root-d",
+              str(switch_stats()))
+
+        switch_propagate.write_bytes(b"old-peer")
+        ctl.root, ctl.root_mode = "", ""
+        check("14 root 缺失：建立基线并推送",
+              run_and_wait(switch_id, timeout=60)
+              and (switch_remote / "传播.bin").is_file()
+              and switch_base_has("传播.bin"),
+              str(task_row(switch_id).get("remote_root")))
+
+        (switch_remote / "传播.bin").unlink()
+        before = switch_stats()
+        check("14 root 缺失：仍按 delete_local 删除本地",
+              run_and_wait(switch_id, timeout=60)
+              and not switch_propagate.exists()
+              and switch_stats()["deletes"] == before["deletes"] + 1,
+              str(switch_stats()))
+
+        pull_remote = tmp / "pull_switch_remote"
+        pull_remote.mkdir()
+        pull_share = share_store.add("只拉取切根", str(pull_remote), "write")
+        (pull_remote / "拉取.bin").write_bytes(b"pull-only")
+        pull_local = tmp / "pull_switch_local"
+        pull_local.mkdir()
+        pull_task = store.add(name="只拉取切根", local_path=str(pull_local),
+                              peer_id="p1", share_id=str(pull_share["id"]),
+                              peer_name="假节点", share_name="只拉取切根",
+                              mode="pull")
+        pull_id = str(pull_task["id"])
+
+        def pull_stats() -> dict:
+            return dict(task_row(pull_id).get("stats") or {})
+
+        ctl.root, ctl.root_mode = "pull-root-a", "fresh"
+        check("14 只拉取：首轮下拉",
+              run_and_wait(pull_id, timeout=60)
+              and (pull_local / "拉取.bin").is_file()
+              and task_row(pull_id).get("remote_root") == "pull-root-a",
+              str(task_row(pull_id).get("remote_root")))
+
+        (pull_remote / "拉取.bin").unlink()
+        before = pull_stats()
+        ctl.root, ctl.root_mode = "pull-root-b", "carry"
+        check("14 只拉取 carry：本地保留并标记 stale",
+              run_and_wait(pull_id, timeout=60)
+              and (pull_local / "拉取.bin").is_file()
+              and pull_stats()["deletes"] == before["deletes"]
+              and pull_stats()["bytes_out"] == before["bytes_out"]
+              and "拉取.bin" in list(task_row(pull_id).get("stale") or ()),
+              f"stats={pull_stats()} stale={task_row(pull_id).get('stale')}")
+
+        check("14 只拉取 carry：第二轮仍不删",
+              run_and_wait(pull_id, timeout=60)
+              and (pull_local / "拉取.bin").is_file()
+              and pull_stats()["deletes"] == before["deletes"],
+              str(pull_stats()))
 
         # ---------------------------------------------------------- 12 协议增量
         probe = FileshareClient(peers()[0], opener)

@@ -215,7 +215,7 @@ class SyncStore:
     _UPDATABLE = {"name", "local_path", "peer_id", "peer_name", "share_id",
                   "share_name", "remote_path", "mode", "enabled", "error",
                   "last_run", "last_ok", "stats", "state", "waiting_reason",
-                  "next_try", "ignore"}
+                  "next_try", "ignore", "remote_root", "stale"}
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -273,11 +273,14 @@ class SyncStore:
                 clean_stats[key] = max(0, int(stats.get(key) or 0))
             except (TypeError, ValueError):
                 clean_stats[key] = 0
+        stale = row.get("stale") if isinstance(row.get("stale"), list) else []
         return {
             "id": sid, "name": name, "local_path": local_path,
             "peer_id": peer_id, "peer_name": str(row.get("peer_name") or "")[:64],
             "share_id": share_id, "share_name": str(row.get("share_name") or "")[:64],
             "remote_path": _clean_remote(row.get("remote_path") or ""),
+            "remote_root": str(row.get("remote_root") or "")[:64],
+            "stale": sorted({str(rel) for rel in stale if str(rel)}),
             "mode": mode, "enabled": bool(row.get("enabled", True)),
             "ignore": _clean_ignore(row.get("ignore")),
             "created_at": float(row.get("created_at") or time.time()),
@@ -548,16 +551,28 @@ class SyncEngine:
                 raise SyncError("本地目录不存在")
             local = self._scan_local(local_root, base, tid,
                                      tuple(task.get("ignore") or ()))
-            remote = self._scan_remote(client, task, base, tid, len(local))
+            stale = set(task.get("stale") or ())
+            prev_root = str(task.get("remote_root") or "")
+            remote, remote_root, remote_mode = self._scan_remote(
+                client, task, base, tid, len(local))
+            if (remote_root and prev_root and remote_root != prev_root
+                    and writable and remote_mode == "carry"):
+                stale.clear()
+            stale -= set(remote)
             tombstones = self._fetch_tombstones(client, task) if writable else {}
             self._set_scale(tid, len(local), len(remote))
             plan = self._plan(task, client, local_root, local, remote,
-                              base, writable, tombstones)
+                              base, writable, tombstones, stale)
+            plan = self._rewrite_root_plan(
+                plan, prev_root, remote_root,
+                remote_mode, writable, local)
             if plan:
                 self._set_task_state(tid, "transferring")
             self._progress(tid, total=len(plan), done=0)
             max_attempts = self._apply_plan(task, client, local_root, base, plan,
-                                            stats, tid, errors, xfer)
+                                            stats, tid, errors, xfer, stale)
+            if stale != set(task.get("stale") or ()):
+                self.store.update(tid, stale=sorted(stale))
             self._save_base(base_path, base)
             self._save_xfer(tid, xfer)
             now = time.time()
@@ -569,9 +584,12 @@ class SyncEngine:
             else:
                 with self._lock:
                     self._retry.pop(tid, None)
-                self.store.update(tid, last_run=now, last_ok=now, state="idle",
-                                  waiting_reason="", next_try=0.0, error="",
-                                  stats=stats)
+                fields = dict(last_run=now, last_ok=now, state="idle",
+                              waiting_reason="", next_try=0.0, error="",
+                              stats=stats)
+                if remote_root:
+                    fields["remote_root"] = remote_root
+                self.store.update(tid, **fields)
         except _SyncPaused as exc:
             if exc.count:
                 if exc.direction == "in":
@@ -749,14 +767,15 @@ class SyncEngine:
             cursor = nxt
 
     def _fetch_manifest(self, client, task: dict, tid: str):
-        """sig 不变复用内存清单；变化时分页重拉，返回 (rows, count, sig)。"""
+        """sig 不变复用内存清单；变化时分页重拉，返回清单、sig 与远端根标识。"""
         share = str(task["share_id"])
         root = str(task.get("remote_path") or "")
-        sig, count = client.manifest_sig(share, root)
+        sig, count, root_id, root_mode = self._manifest_sig_reply(client, share,
+                                                                  root)
         cached = self._remote_cache.get(tid)
         if (cached and cached.get("sig") == sig
                 and int(cached.get("count") or 0) == int(count)):
-            return cached["entries"], int(count), sig
+            return cached["entries"], int(count), sig, root_id, root_mode
         rows, final_sig = self._fetch_manifest_pages(client, share, root, sig,
                                                      count, tid)
         with self._lock:
@@ -764,19 +783,44 @@ class SyncEngine:
             self._remote_cache[tid] = {"sig": final_sig, "entries": rows,
                                        "count": len(rows), "epoch": epoch,
                                        "at": time.time()}
-        return rows, len(rows), final_sig
+        return rows, len(rows), final_sig, root_id, root_mode
+
+    @staticmethod
+    def _manifest_sig_reply(client, share: str, root: str):
+        """读 manifest_sig 原始应答以保留 root/root_mode；旧客户端退回二元组。"""
+        payload = None
+        call = getattr(client, "_call", None)
+        if call is not None:
+            try:
+                payload, _data = call("manifest_sig",
+                                      {"share": share, "path": root})
+            except TypeError:
+                payload, _data = call("manifest_sig", share=share, path=root)
+        if not isinstance(payload, dict):
+            request = getattr(client, "request", None)
+            if request is not None:
+                reply, _data = request("manifest_sig", body=b"", share=share,
+                                       path=root)
+                payload = reply if isinstance(reply, dict) else None
+        if not isinstance(payload, dict):
+            sig, count = client.manifest_sig(share, root)
+            return str(sig), int(count), "", ""
+        return (str(payload.get("sig") or ""), int(payload.get("count") or 0),
+                str(payload.get("root") or "")[:64],
+                str(payload.get("root_mode") or "").strip().lower())
 
     def _scan_remote(self, client, task: dict, base: dict, tid: str,
-                     scanned: int) -> dict:
+                     scanned: int) -> tuple[dict, str, str]:
         share = str(task["share_id"])
         root = str(task.get("remote_path") or "")
         try:
-            rows, count, _sig = self._fetch_manifest(client, task, tid)
+            rows, count, _sig, root_id, root_mode = self._fetch_manifest(
+                client, task, tid)
         except FileshareError as exc:
             if exc.code == "E_NOTFOUND":
                 if base:                                 # 不把「目录消失」当成远端全删
                     raise SyncError("远端同步目录不存在，本轮跳过") from exc
-                return {}
+                return {}, "", ""
             raise
         entries: dict[str, dict] = {}
         for path, is_dir, size, mtime_ns in rows:
@@ -796,7 +840,7 @@ class SyncEngine:
             entries[rel] = {"hash": digest, "size": size, "mtime_ns": mtime_ns}
             self._progress(tid, phase="scan", done=scanned + len(entries),
                            total=scanned + max(count, len(entries)))
-        return entries
+        return entries, root_id, root_mode
 
     def _fetch_tombstones(self, client, task: dict) -> dict:
         """共享端归档索引里的删除记录：``{路径: {"at", "size"}}``。
@@ -874,13 +918,14 @@ class SyncEngine:
 
     def _plan(self, task: dict, client, local_root: Path, local: dict,
               remote: dict, base: dict, writable: bool,
-              tombstones: dict | None = None) -> list[dict]:
+              tombstones: dict | None = None,
+              stale: set[str] | frozenset[str] = frozenset()) -> list[dict]:
         if not writable:
-            return self._plan_pull(client, task, local, remote, base)
+            return self._plan_pull(client, task, local, remote, base, stale)
         plan: list[dict] = []
         ignore = tuple(task.get("ignore") or ())
         for rel in sorted(set(local) | set(remote) | set(base)):
-            if _ignored(rel, ignore):
+            if _ignored(rel, ignore) or rel in stale:
                 continue
             left, right, prev = local.get(rel), remote.get(rel), base.get(rel)
             if left is not None and right is not None:
@@ -971,11 +1016,12 @@ class SyncEngine:
         return plan
 
     def _plan_pull(self, client, task: dict, local: dict, remote: dict,
-                   base: dict) -> list[dict]:
+                   base: dict,
+                   stale: set[str] | frozenset[str] = frozenset()) -> list[dict]:
         plan: list[dict] = []
         ignore = tuple(task.get("ignore") or ())
         for rel in sorted(set(local) | set(remote) | set(base)):
-            if _ignored(rel, ignore):
+            if _ignored(rel, ignore) or rel in stale:
                 continue
             left, right, prev = local.get(rel), remote.get(rel), base.get(rel)
             if right is not None:
@@ -1000,6 +1046,27 @@ class SyncEngine:
         return plan
 
     @staticmethod
+    def _rewrite_root_plan(plan: list[dict], prev_root: str, root: str,
+                           root_mode: str, writable: bool,
+                           local: dict) -> list[dict]:
+        """接收目录换根时本轮不删本地：carry 改为重推，fresh 标记为不再搬运。"""
+        if not plan or not root or not prev_root or prev_root == root:
+            return plan
+        mode = root_mode if root_mode in ("carry", "fresh") else "fresh"
+        rewritten: list[dict] = []
+        for action in plan:
+            if action.get("op") != "delete_local":
+                rewritten.append(action)
+                continue
+            rel = str(action.get("rel") or "")
+            entry = local.get(rel)
+            if mode == "carry" and writable and entry is not None:
+                rewritten.append({"op": "push", "rel": rel, "local": entry})
+            else:
+                rewritten.append({"op": "stale", "rel": rel})
+        return rewritten
+
+    @staticmethod
     def _conflict(rel: str, left: dict, right: dict) -> dict:
         op = ("conflict_remote_win" if int(right["mtime_ns"]) > int(left["mtime_ns"])
               else "conflict_local_win")
@@ -1008,10 +1075,11 @@ class SyncEngine:
     # ------------------------------------------------------------ 执行计划
     def _apply_plan(self, task: dict, client, local_root: Path, base: dict,
                     plan: list[dict], stats: dict, tid: str,
-                    errors: list[str], xfer: dict) -> int:
+                    errors: list[str], xfer: dict,
+                    stale: set[str] | None = None) -> int:
         phases = {"push": "push", "conflict_local_win": "push", "pull": "pull",
                   "conflict_remote_win": "pull", "delete_local": "delete",
-                  "delete_remote": "delete"}
+                  "delete_remote": "delete", "stale": "scan"}
         max_attempts = 0
         for index, action in enumerate(plan):
             if self._paused(tid):
@@ -1019,8 +1087,12 @@ class SyncEngine:
             phase = phases.get(action["op"], "scan")
             self._progress(tid, phase=phase, done=index)
             try:
-                self._apply_action(task, client, local_root, base, action, stats,
-                                   tid, xfer)
+                if action["op"] == "stale":
+                    if stale is not None:
+                        stale.add(action["rel"])
+                else:
+                    self._apply_action(task, client, local_root, base, action, stats,
+                                       tid, xfer)
                 if action["rel"] in xfer:
                     self._xfer_drop(xfer, action["rel"])
                     self._save_xfer(tid, xfer)

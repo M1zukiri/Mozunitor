@@ -41,6 +41,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mozunitor.app.AppContainer
 import com.mozunitor.app.BuildConfig
 import com.mozunitor.app.R
+import com.mozunitor.app.core.device.RootMode
 import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.security.TlsFingerprint
 
@@ -184,6 +185,46 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (ui.pendingShareRootUri != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::cancelShareRootSelection,
+            title = { Text("已选择新目录") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "新目录：${ui.pendingShareRootName}",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        "该目录里现有文件不会自动出现在原目录；桌面同步任务需要知道怎么处理。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "只拉取的任务：本地文件保留，不会被上传。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.commitShareRoot(RootMode.CARRY) }) {
+                    Text("同步过去")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { viewModel.commitShareRoot(RootMode.FRESH) }) {
+                        Text("只使用新目录")
+                    }
+                    TextButton(onClick = viewModel::cancelShareRootSelection) {
+                        Text("取消")
+                    }
+                }
+            },
+        )
     }
 
     if (ui.pinDialogPanelId != null) {

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.flow.first
 import java.io.File
+import java.security.MessageDigest
 
 private val Context.shareRootDataStore by preferencesDataStore(name = "mozunitor_share_root")
 
@@ -33,6 +34,47 @@ data class ShareRootState(
 
 /** 持久化选择在本轮的处置方式。 */
 internal enum class ShareRootCheck { DEFAULT, USE_SAF, KEEP_FALLBACK, CLEAR }
+
+/** 换接收目录时，桌面同步任务对旧目录本地文件的处理方式。 */
+enum class RootMode(val wire: String) {
+    CARRY("carry"),
+    FRESH("fresh");
+
+    companion object {
+        fun fromWire(value: String?): RootMode? = when (value?.trim()?.lowercase()) {
+            CARRY.wire -> CARRY
+            FRESH.wire -> FRESH
+            else -> null
+        }
+    }
+}
+
+/** 已校验、尚未落盘的新目录。 */
+data class PreparedShareRoot(val uri: Uri, val displayName: String)
+
+/** 应用内部存储的固定根指纹。 */
+internal const val INTERNAL_ROOT_ID = "internal"
+
+/** SAF 根指纹：treeUri 的 SHA-256 前 16 位小写十六进制。 */
+internal fun rootIdFor(treeUri: String?): String {
+    if (treeUri.isNullOrBlank()) return INTERNAL_ROOT_ID
+    return MessageDigest.getInstance("SHA-256")
+        .digest(treeUri.toByteArray(Charsets.UTF_8))
+        .hex()
+        .take(16)
+}
+
+/** 接收后端携带的根身份，随 manifest_sig 应答返回给桌面。 */
+internal interface RootIdentity {
+    val rootId: String
+    val rootMode: RootMode?
+}
+
+internal class IdentifiedShareBackend(
+    delegate: ShareBackend,
+    override val rootId: String,
+    override val rootMode: RootMode?,
+) : ShareBackend by delegate, RootIdentity
 
 /**
  * 只按「持久化授权是否存在」判定失效：目录暂时不可用不算失效，不能删用户的选择。
@@ -82,8 +124,21 @@ class ShareRootStore(context: Context) {
         }
     }
 
-    suspend fun select(uri: Uri): ShareRootState {
+    /** 校验并暂存新目录；落盘由 [commit] 完成，期间当前根不变。 */
+    suspend fun prepare(uri: Uri): PreparedShareRoot {
         resolver.takePersistableUriPermission(uri, FLAGS)
+        if (!usable(uri)) {
+            val current = store.data.first()[TREE_URI]
+            if (current != uri.toString()) release(uri.toString())
+            throw IllegalArgumentException("目录不可读写")
+        }
+        return PreparedShareRoot(uri, displayName(uri))
+    }
+
+    /** 落盘新根与切根方式，此后 [backend] 才切换到新目录。 */
+    suspend fun commit(uri: Uri, mode: RootMode): ShareRootState {
+        resolver.takePersistableUriPermission(uri, FLAGS)
+        if (!usable(uri)) throw IllegalArgumentException("目录不可读写")
 
         val previous = store.data.first()[TREE_URI]
         if (previous != null && previous != uri.toString()) release(previous)
@@ -92,8 +147,21 @@ class ShareRootStore(context: Context) {
         store.edit { prefs ->
             prefs[TREE_URI] = uri.toString()
             prefs[DISPLAY_NAME] = name
+            prefs[ROOT_ID] = rootIdFor(uri.toString())
+            prefs[ROOT_MODE] = mode.wire
         }
         return ShareRootState(displayName = name, treeUri = uri.toString())
+    }
+
+    /** 取消未落盘的选择，释放为它拿到的持久化权限。 */
+    suspend fun cancel(uri: Uri) {
+        val current = store.data.first()[TREE_URI]
+        if (current != uri.toString()) release(uri.toString())
+    }
+
+    /** 释放 prepare 拿到但尚未 commit 的持久化权限。 */
+    fun releasePermission(uri: Uri) {
+        release(uri.toString())
     }
 
     suspend fun reset() {
@@ -106,14 +174,24 @@ class ShareRootStore(context: Context) {
     suspend fun backend(): ShareBackend {
         val state = state()
         val uriString = state.treeUri
-        if (uriString == null || state.unavailable) return FileShareBackend(defaultRoot())
-        return SafShareBackend(appContext, Uri.parse(uriString))
+        if (uriString == null || state.unavailable) {
+            return IdentifiedShareBackend(FileShareBackend(defaultRoot()),
+                                          INTERNAL_ROOT_ID, null)
+        }
+        val prefs = store.data.first()
+        return IdentifiedShareBackend(
+            SafShareBackend(appContext, Uri.parse(uriString)),
+            prefs[ROOT_ID] ?: rootIdFor(uriString),
+            RootMode.fromWire(prefs[ROOT_MODE]),
+        )
     }
 
     private suspend fun clearSelection() {
         store.edit { prefs ->
             prefs.remove(TREE_URI)
             prefs.remove(DISPLAY_NAME)
+            prefs.remove(ROOT_ID)
+            prefs.remove(ROOT_MODE)
         }
     }
 
@@ -141,5 +219,7 @@ class ShareRootStore(context: Context) {
         val FLAGS = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         val TREE_URI = stringPreferencesKey("tree_uri")
         val DISPLAY_NAME = stringPreferencesKey("display_name")
+        val ROOT_ID = stringPreferencesKey("root_id")
+        val ROOT_MODE = stringPreferencesKey("root_mode")
     }
 }

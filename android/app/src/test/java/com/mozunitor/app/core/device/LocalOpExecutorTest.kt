@@ -367,6 +367,26 @@ class LocalOpExecutorTest {
     }
 
     @Test
+    fun `manifest_sig 携带根指纹与切根方式`() = runBlocking {
+        val backend = IdentifiedShareBackend(
+            FileShareBackend(tmp.root), "a1b2c3d4e5f60718", RootMode.CARRY)
+        val executor = LocalOpExecutor(backend, "dev_test000001", "测试节点")
+        val reply = executor.execute("manifest_sig", params(""))
+        assertEquals("a1b2c3d4e5f60718", reply.payload["root"]!!.jsonPrimitive.content)
+        assertEquals("carry", reply.payload["root_mode"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `manifest_sig 未选切根方式时不返回 root_mode`() = runBlocking {
+        val backend = IdentifiedShareBackend(
+            FileShareBackend(tmp.root), "internal", null)
+        val executor = LocalOpExecutor(backend, "dev_test000001", "测试节点")
+        val reply = executor.execute("manifest_sig", params(""))
+        assertEquals("internal", reply.payload["root"]!!.jsonPrimitive.content)
+        assertFalse(reply.payload.containsKey("root_mode"))
+    }
+
+    @Test
     fun `manifest 分页按字节切帧且每帧不超过 512 KiB`() {
         val rows = (0 until 3000).map { index ->
             ManifestRow(
