@@ -50,12 +50,12 @@ class PanelHttpClientTest {
         certSha256 = pin,
     )
 
-    private fun loginSuccess() = MockResponse()
+    private fun loginSuccess(scope: String = "admin") = MockResponse()
         .setResponseCode(200)
         .addHeader("Content-Type", "application/json")
         .addHeader("Set-Cookie", "mozu_session=abc; Path=/; HttpOnly; SameSite=Strict")
         .setBody(
-            """{"ok":true,"scope":"admin","csrf":"csrf-1",""" +
+            """{"ok":true,"scope":"$scope","csrf":"csrf-1",""" +
                 """"node":{"id":"n1","name":"M1"},""" +
                 """"account":{"exists":true,"created":1730000000.5,"rotated":0.0,"username_len":3},""" +
                 """"version":"1.3.13"}""",
@@ -107,6 +107,30 @@ class PanelHttpClientTest {
 
         assertEquals(ApiError.Unauthorized, error)
         assertEquals(SessionState.Error(ApiError.Unauthorized), client.session.value)
+    }
+
+    @Test
+    fun `空口令登录发出请求并接受只读会话`() = runBlocking {
+        server.enqueue(loginSuccess(scope = "read"))
+        val client = PanelHttpClient(panel(), json)
+
+        val error = client.login("m1", "")
+
+        assertNull(error)
+        val state = client.session.value as SessionState.LoggedIn
+        assertEquals("read", state.scope)
+        val recorded = server.takeRequest()
+        assertTrue(recorded.body.readUtf8().contains("\"password\":\"\""))
+    }
+
+    @Test
+    fun `空用户名本地拒绝且不发请求`() = runBlocking {
+        val client = PanelHttpClient(panel(), json)
+
+        val error = client.login("  ", "")
+
+        assertEquals(ApiError.Unauthorized, error)
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
     }
 
     @Test

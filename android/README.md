@@ -12,8 +12,9 @@ Kotlin（Compose Material 3）客户端，登录桌面面板后看总览、进�
 | Gradle / AGP / Kotlin | 8.13 / 8.10.x / 2.1.x，Compose BOM 2025.05.x，OkHttp 4.12.x |
 | 模拟器 | API 36 x86_64（AVD `mozu36`），`emulator -accel-check` 应报 WHPX 可用 |
 
-**工程路径含中文时 Gradle 8.13 的 test worker 会 `ClassNotFoundException`**，先把 worktree 挂到盘符
-（`subst Z: <worktree>`）再从 `***REMOVED***` 构建。
+**工程路径含中文时 Gradle 8.13 的 test worker 会 `ClassNotFoundException`**，先把 `android` 目录
+junction 到纯 ASCII 路径（`New-Item -ItemType Junction -Path C:\mz117 -Target <worktree>\android`），
+再从 `C:\mz117` 构建；`subst` 盘符在部分机器上仍会被 Gradle 解析回物理路径。
 
 ```powershell
 $env:JAVA_HOME='***REMOVED***\.jdks\jdk21.0.13_1'
@@ -29,6 +30,7 @@ $env:ANDROID_HOME='***REMOVED***\AppData\Local\Android\Sdk'
 app/src/main/java/com/mozunitor/app/
   core/        注入容器、网络（每面板 OkHttpClient + CookieJar、CSRF、TOFU pin）、
                auth、model（PanelUrl/ApiError）、security（PinnedTrustManager）、
+               discovery（38090 广播接收与候选表）、
                device（配对、通道客户端、令牌存储、本地 op 执行器）
   feature/     login、panels、overview、links、ops、pair、settings、sync
 ```
@@ -40,6 +42,16 @@ app/src/main/java/com/mozunitor/app/
 - TLS 只认 TOFU SHA-256 叶子指纹，指纹在 `/api/security` 的 `network.tls_fingerprint`（不是顶层）。
 - WebView 只让「HTTPS + 与面板同 host」在主框架内导航（不看端口，`fwd_port` 转发页要用）；
   Basic Auth 与 SSL 放行按端口全等；退出页面清 Cookie 与 WebStorage。
+
+## 局域网发现
+
+「添加面板」对话框打开后监听 UDP 38090 三秒，接收桌面端每 10 秒发一次的公告，列出名称、`ip:端口`、
+版本与指纹前 8 位；点选只预填表单，添加前仍要探测并固定证书。公告按 `id` 去重、按 `ts` 取新、
+30 秒未刷新即移除；只接受 RFC1918/CGNAT/链路本地源，主机地址取数据包源地址。38090 被占用或
+AP 隔离时静默降级为手动输入。细节与测试覆盖见 [`docs/android/DISCOVERY.md`](../docs/android/DISCOVERY.md)。
+
+只读账号可以用「用户名 + 空口令」登录：用户名仍必填，空口令会发给服务端，scope 由服务端返回；
+管理操作按服务端权限禁用。
 
 ## 设备同步
 
@@ -57,7 +69,7 @@ app/src/main/java/com/mozunitor/app/
 
 ## 测试
 
-- 单测：`R:\android\gradlew.bat :app:testDebugUnitTest --rerun-tasks`（当前 323 tests / 38 suites）。
+- 单测：`C:\mz117\gradlew.bat :app:testDebugUnitTest --rerun-tasks`（当前 355 tests / 43 suites）。
 - 真机/模拟器验收：独占 `emulator-5554`；装包会互相覆盖，不要 `pm clear` 别人的面板配置。
 - 服务端在隔离实例上跑（`MOZU_CONFIG` / `MOZU_STATE_DIR` 指向 `temp/`），HTTPS 走
   `adb reverse tcp:18543 tcp:18543` 后连 `https://127.0.0.1:18543`——`10.0.2.2` 不在
@@ -67,5 +79,5 @@ app/src/main/java/com/mozunitor/app/
 
 - 每个 PR 的设计与验收记录在 [`docs/android/`](../docs/android/)：`FOUNDATION.md`（网络与安全底座）、
   `OVERVIEW.md`、`LINKS.md`、`OPS.md`、`PAIRING.md`、`CHANNEL.md`、`SYNC.md`、`SYNC_UI.md`、
-  `DEVICE_API.md`。
+  `DEVICE_API.md`、`DISCOVERY.md`。
 - 迁移计划与契约：`docs/PLAN-ANDROID.md`（本地保留，不入库）。
