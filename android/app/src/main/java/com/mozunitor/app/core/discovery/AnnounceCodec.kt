@@ -98,7 +98,9 @@ internal object SourcePolicy {
             val part = parts[index]
             if (part.isEmpty() || part.length > 3 || part.any { !it.isDigit() }) return null
             if (part.length > 1 && part[0] == '0') return null
-            octets[index] = part.toInt()
+            val value = part.toInt()
+            if (value > 255) return null
+            octets[index] = value
         }
         return octets
     }

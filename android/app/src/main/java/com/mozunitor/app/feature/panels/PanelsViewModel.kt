@@ -70,6 +70,7 @@ class PanelsViewModel(
 
     fun openAdd() {
         _ui.value = PanelsUiState(dialogOpen = true)
+        discovery.clear()
         startScan()
         startTicker()
     }
@@ -80,6 +81,7 @@ class PanelsViewModel(
         scanJob = null
         tickerJob?.cancel()
         tickerJob = null
+        discovery.clear()
         _ui.value = PanelsUiState()
     }
 
@@ -123,6 +125,17 @@ class PanelsViewModel(
                 onSuccess = { probe.probe(it) },
                 onFailure = { Result.failure(it) },
             )
+            if (rawUrl != _ui.value.url) {
+                _ui.update {
+                    it.copy(
+                        probing = false,
+                        probedSha256 = null,
+                        probedPretty = null,
+                        announceMismatch = false,
+                    )
+                }
+                return@launch
+            }
             result.fold(
                 onSuccess = { probed ->
                     _ui.update {

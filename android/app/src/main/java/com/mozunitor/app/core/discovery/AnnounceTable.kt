@@ -28,6 +28,8 @@ internal class AnnounceTable(
         }
     }
 
+    fun clear() = synchronized(lock) { entries.clear() }
+
     fun snapshot(now: Long): List<DiscoveredPanel> = synchronized(lock) {
         val iterator = entries.iterator()
         while (iterator.hasNext()) {

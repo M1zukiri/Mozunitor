@@ -61,6 +61,8 @@ class LanDiscovery(
 
     fun snapshot(): List<DiscoveredPanel> = table.snapshot(clock())
 
+    fun clear() = table.clear()
+
     private fun receiveLoop(socket: DatagramSocket) {
         val buffer = ByteArray(MAX_ANNOUNCE_BYTES + 1)
         while (!socket.isClosed) {
@@ -81,7 +83,7 @@ class LanDiscovery(
     }
 
     companion object {
-        const val SCAN_WINDOW_MS = 3_000L
+        const val SCAN_WINDOW_MS = 11_000L
         private const val RECEIVE_TIMEOUT_MS = 250
         private const val THREAD_NAME = "mozunitor-lan-discovery"
     }

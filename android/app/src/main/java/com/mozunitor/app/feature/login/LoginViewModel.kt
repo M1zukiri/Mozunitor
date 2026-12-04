@@ -93,7 +93,7 @@ class LoginViewModel(
     }
 
     private fun finishLogin(rememberPassword: Boolean) {
-        if (rememberPassword) {
+        if (rememberPassword && _ui.value.password.isNotEmpty()) {
             credentials.savePassword(panel.id, _ui.value.password)
         } else {
             credentials.clear(panel.id)

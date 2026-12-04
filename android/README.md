@@ -69,7 +69,7 @@ AP 隔离时静默降级为手动输入。细节与测试覆盖见 [`docs/androi
 
 ## 测试
 
-- 单测：`C:\mz117\gradlew.bat :app:testDebugUnitTest --rerun-tasks`（当前 355 tests / 43 suites）。
+- 单测：`C:\mz117\gradlew.bat :app:testDebugUnitTest --rerun-tasks`（当前 357 tests / 43 suites）。
 - 真机/模拟器验收：独占 `emulator-5554`；装包会互相覆盖，不要 `pm clear` 别人的面板配置。
 - 服务端在隔离实例上跑（`MOZU_CONFIG` / `MOZU_STATE_DIR` 指向 `temp/`），HTTPS 走
   `adb reverse tcp:18543 tcp:18543` 后连 `https://127.0.0.1:18543`——`10.0.2.2` 不在

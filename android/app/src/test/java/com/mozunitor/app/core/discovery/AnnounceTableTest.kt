@@ -63,6 +63,14 @@ class AnnounceTableTest {
     }
 
     @Test
+    fun `清空后不再返回候选`() {
+        val table = AnnounceTable()
+        table.accept(panel(), 1_000)
+        table.clear()
+        assertTrue(table.snapshot(1_000).isEmpty())
+    }
+
+    @Test
     fun `按名称主机端口稳定排序`() {
         val table = AnnounceTable()
         table.accept(panel(id = "1", name = "beta", host = "192.168.1.10"), 1)

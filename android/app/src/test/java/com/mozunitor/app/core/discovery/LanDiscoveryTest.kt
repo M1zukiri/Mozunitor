@@ -42,6 +42,11 @@ class LanDiscoveryTest {
     }
 
     @Test
+    fun `扫描窗口覆盖一个公告周期`() {
+        assertTrue(LanDiscovery.SCAN_WINDOW_MS > 10_000)
+    }
+
+    @Test
     fun `启动幂等且停止后关闭 socket`() {
         lateinit var created: DatagramSocket
         var createdCount = 0
