@@ -11,6 +11,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.RandomAccessFile
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
@@ -113,8 +114,33 @@ class LocalOpPerfTest {
         val archiveMs = (System.nanoTime() - started) / 1_000_000
         assertEquals(true, archivedOk)
 
+        File(share, "perf.bin").writeBytes(old)
+        started = System.nanoTime()
+        assertEquals(true, store.archive(CopyOnlyBackend(FileShareBackend(share)), "perf.bin"))
+        val copyMs = (System.nanoTime() - started) / 1_000_000
+
+        val huge = File(share, "huge.bin")
+        RandomAccessFile(huge, "rw").use { it.setLength(65L * 1024 * 1024) }
+        started = System.nanoTime()
+        val hugeOk = store.archive(CopyOnlyBackend(FileShareBackend(share)), "huge.bin")
+        val hugeMs = (System.nanoTime() - started) / 1_000_000
+
+        started = System.nanoTime()
+        assertEquals(true, store.archive(FileShareBackend(share), "huge.bin"))
+        val hugeLinkMs = (System.nanoTime() - started) / 1_000_000
+
         println("PR118_PERF archive1MiB=${archiveMs}ms overwriteWrite=${writeMs}ms")
+        println("PR118_LINK link1MiB=${archiveMs}ms copy1MiB=${copyMs}ms")
+        println("PR118_SAF hugeSkip=${!hugeOk} cost=${hugeMs}ms")
+        println("PR118_LINK huge65MiB=${hugeLinkMs}ms")
         assertTrue("archive ${archiveMs}ms >= 5000ms", archiveMs < 5000)
         assertTrue("overwrite write ${writeMs}ms >= 5000ms", writeMs < 5000)
+        assertEquals(false, hugeOk)
+        assertTrue("65 MiB 跳过不应读满文件", hugeMs < 1000)
+        assertTrue("65 MiB 硬链接归档 ${hugeLinkMs}ms >= 1000ms", hugeLinkMs < 1000)
+    }
+
+    private class CopyOnlyBackend(private val delegate: ShareBackend) : ShareBackend by delegate {
+        override fun fileFor(relative: String): File? = null
     }
 }

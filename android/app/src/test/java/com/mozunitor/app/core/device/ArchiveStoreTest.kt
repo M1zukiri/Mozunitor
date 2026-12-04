@@ -163,9 +163,64 @@ class ArchiveStoreTest {
         assertFalse("满一小时后应清理", old.exists())
     }
 
-    private class BrokenReadBackend(delegate: ShareBackend) : ShareBackend by delegate {
+    @Test
+    fun `分段写只在首片归档一次`() = runBlocking {
+        val backend = CountingReadBackend(FileShareBackend(shareRoot))
+        val executor = executor(backend)
+        File(shareRoot, "c.bin").writeText("old!")
+
+        assertEquals(true, executor.execute("write", writeParams("c.bin", 0, 8, "1234".toByteArray())).isOk())
+        assertEquals(1, backend.reads)
+
+        assertEquals(true, executor.execute("write", writeParams("c.bin", 4, 8, "5678".toByteArray())).isOk())
+        assertEquals(1, backend.reads)
+        assertEquals("12345678", File(shareRoot, "c.bin").readText())
+        assertEquals("old!", archived("2026-12-04", "c.bin").readText())
+    }
+
+    @Test
+    fun `归档路径越界被拒`() = runBlocking {
+        val outside = File(tmp.root, "outside.txt").apply { writeText("secret") }
+        val store = ArchiveStore(archiveRoot, clock)
+
+        assertEquals(false, store.archive(FileShareBackend(shareRoot), "../outside.txt"))
+
+        assertFalse("不应创建归档目录", archiveRoot.exists())
+        assertTrue("越界文件不应被移动", outside.exists())
+    }
+
+    @Test
+    fun `大小未知不产出空归档`() = runBlocking {
+        val store = ArchiveStore(archiveRoot, clock)
+        File(shareRoot, "x.bin").writeText("content")
+
+        assertEquals(false, store.archive(ZeroSizeBackend(FileShareBackend(shareRoot)), "x.bin"))
+
+        assertFalse(archived("2026-12-04", "x.bin").exists())
+    }
+
+    private class BrokenReadBackend(private val delegate: ShareBackend) : ShareBackend by delegate {
+        override fun fileFor(relative: String): File? = null
+
         override fun readAt(relative: String, offset: Long, len: Int): ByteArray? =
             throw IOException("模拟归档读取失败")
+    }
+
+    private class CountingReadBackend(private val delegate: ShareBackend) : ShareBackend by delegate {
+        var reads = 0
+
+        override fun fileFor(relative: String): File? = null
+
+        override fun readAt(relative: String, offset: Long, len: Int): ByteArray? {
+            reads++
+            return delegate.readAt(relative, offset, len)
+        }
+    }
+
+    private class ZeroSizeBackend(private val delegate: ShareBackend) : ShareBackend by delegate {
+        override fun fileFor(relative: String): File? = null
+
+        override fun size(relative: String): Long? = 0L
     }
 
     private class MutableClock(

@@ -71,6 +71,9 @@ interface ShareBackend {
 
     /** 递归清单；不是目录时返回空。 */
     fun walk(relative: String): List<ManifestRow>
+
+    /** 共享根落在真实文件系统上时返回对应文件；SAF 根拿不到真实路径，返回 null。 */
+    fun fileFor(relative: String): File? = null
 }
 
 /** 应用私有目录里的共享根，保持 PR-113 之前的全部文件语义。 */
@@ -87,6 +90,8 @@ internal class FileShareBackend(private val root: File) : ShareBackend {
     }
 
     private fun resolve(relative: String): File = SharePaths.resolve(root, relative)
+
+    override fun fileFor(relative: String): File = resolve(relative)
 
     override fun list(relative: String, limit: Int): List<ShareEntry>? {
         val directory = resolve(relative)

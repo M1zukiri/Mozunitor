@@ -1,6 +1,8 @@
 package com.mozunitor.app.core.device
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -392,7 +394,8 @@ class LocalOpExecutor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // 第二道保险：archive() 自身已吞掉失败。
+            // 第二道保险：archive() 自身已吞掉失败；取消仍要向上传播。
+            currentCoroutineContext().ensureActive()
         }
     }
 
