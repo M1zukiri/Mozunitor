@@ -43,9 +43,14 @@ app/src/main/java/com/mozunitor/app/
 
 ## 图标
 
-启动器图标位图在 `app/src/main/res/mipmap-*`，源自桌面仓库的 `static/icon.svg`：16 px 像素画按
-整数倍最近邻放大（前景 12 倍居中放在 108 dp 自适应图层，legacy 方/圆各 5 档），不做抗锯齿；
-改桌面图标后要同步重出这里的前景与 legacy PNG。
+启动器图标位图在 `app/src/main/res/mipmap-*`，由桌面仓库的 `static/icon.svg` 离线生成：16 px
+像素画按整数倍最近邻放大，不做插值。自适应前景在 432 px（108 dp）图层上 16 倍放大后居中
+（256 px 图框 offset 88，不透明内容 bbox `(104,104)-(328,328)` = 224 px = 56 dp）；legacy 方图
+48/72/96/144/192 px，圆版取同源方图按半径 = 边长/2 硬裁切，alpha=0 的像素 RGB 一律清零。
+改桌面图标后同步重出这里的 PNG。
+
+已知限制：hdpi 72 px 不是 16 的整数倍（格宽 4/5 px 交替）；48 px 圆版会把取景框四角裁掉，
+minSdk 26 只走自适应图标，该档不显示；没有提供主题化单色（monochrome）图层。
 
 ## 设备同步
 
