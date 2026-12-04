@@ -97,33 +97,15 @@ object ChannelProtocol {
      * 每帧 total 相同，末帧 final=true。空结果也发一帧 total=0/final=true。
      */
     fun reportFrames(opId: String, payload: JsonObject, data: ByteArray): List<String> {
-        require(payload.toString().toByteArray(Charsets.UTF_8).size <= MAX_PAYLOAD_BYTES) {
-            "payload 超过 512 KiB"
+        if (payload.toString().toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES) {
+            return listOf(errorFrame(opId, "E_LIMIT", "结果超出单帧上限"))
         }
-        require(data.size <= MAX_RESULT_BYTES) { "结果超过 32 MiB" }
+        if (data.size > MAX_RESULT_BYTES) {
+            return listOf(errorFrame(opId, "E_LIMIT", "结果超过 32 MiB"))
+        }
 
         payload.failure()?.let { error ->
-            return listOf(
-                buildJsonObject {
-                    put(
-                        "result",
-                        buildJsonObject {
-                            put("op_id", opId)
-                            put("ok", false)
-                            put(
-                                "error",
-                                buildJsonObject {
-                                    put("code", error.code)
-                                    put("message", error.message)
-                                },
-                            )
-                            put("offset", 0)
-                            put("total", 0)
-                            put("final", true)
-                        },
-                    )
-                }.toString(),
-            )
+            return listOf(errorFrame(opId, error.code, error.message))
         }
 
         if (data.isEmpty()) {
@@ -170,12 +152,33 @@ object ChannelProtocol {
         )
     }.toString()
 
+    /** 失败结果按服务端契约发 `ok: false` + `error`，不带 `data`。 */
+    private fun errorFrame(opId: String, code: String, message: String): String = buildJsonObject {
+        put(
+            "result",
+            buildJsonObject {
+                put("op_id", opId)
+                put("ok", false)
+                put(
+                    "error",
+                    buildJsonObject {
+                        put("code", code)
+                        put("message", message)
+                    },
+                )
+                put("offset", 0)
+                put("total", 0)
+                put("final", true)
+            },
+        )
+    }.toString()
+
     private fun JsonObject.string(key: String): String? =
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     private data class FrameFailure(val code: String, val message: String)
 
-    /** 失败结果按服务端契约发 `ok: false` + `error`，不带 `data`。 */
+    /** 提取 `ok: false` 的失败结果，缺 `code` 时按 `E_IO`。 */
     private fun JsonObject.failure(): FrameFailure? {
         val failed = (this["ok"] as? JsonPrimitive)?.booleanOrNull == false
         if (!failed) return null

@@ -154,7 +154,29 @@ class DeviceBridgeTest {
     }
 
     @Test
-    fun `通道 403 删除本地令牌`() = runBlocking {
+    fun `通道 403 E_DEVICE 删除本地令牌`() = runBlocking {
+        val tokenStore = store()
+        val credentials = credentials()
+        tokenStore.save(credentials)
+        val savedVersion = tokenStore.version.value
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse()
+                .setResponseCode(403)
+                .setBody("""{"error":"设备令牌与设备不匹配","code":"E_DEVICE"}""")
+        }
+
+        val bridge = DeviceBridge({ FileShareBackend(tmp.root) }, tokenStore)
+        bridge.start(credentials)
+
+        awaitTrue { tokenStore.list().isEmpty() }
+        assertTrue(tokenStore.list().isEmpty())
+        assertEquals(savedVersion + 1, tokenStore.version.value)
+        assertNull(bridge.active.value)
+        assertEquals(credentials.deviceId, bridge.rejected.value.single().deviceId)
+    }
+
+    @Test
+    fun `通道普通 403 不删本地令牌`() = runBlocking {
         val tokenStore = store()
         val credentials = credentials()
         tokenStore.save(credentials)
@@ -166,12 +188,15 @@ class DeviceBridgeTest {
 
         val bridge = DeviceBridge({ FileShareBackend(tmp.root) }, tokenStore)
         bridge.start(credentials)
+        awaitPhase(bridge, ChannelPhase.RETRYING)
 
-        awaitTrue { tokenStore.list().isEmpty() }
-        assertTrue(tokenStore.list().isEmpty())
-        assertEquals(savedVersion + 1, tokenStore.version.value)
-        assertNull(bridge.active.value)
-        assertEquals(credentials.deviceId, bridge.rejected.value.single().deviceId)
+        assertEquals(1, tokenStore.list().size)
+        assertEquals(savedVersion, tokenStore.version.value)
+        assertTrue(bridge.rejected.value.isEmpty())
+        assertEquals(credentials.deviceId, bridge.active.value?.deviceId)
+        assertEquals("设备已被禁用", bridge.status.value.lastError)
+        assertTrue(!bridge.status.value.tokenRejected)
+        bridge.stop()
     }
 
     @Test

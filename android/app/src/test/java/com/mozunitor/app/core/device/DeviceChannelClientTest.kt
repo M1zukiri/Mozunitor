@@ -65,6 +65,15 @@ class DeviceChannelClientTest {
         http = OkHttpClient(),
     )
 
+    /** 退避不真等：把时长记下来，循环照跑。 */
+    private fun fastClient(pauses: MutableList<Long>? = null): DeviceChannelClient = DeviceChannelClient(
+        baseUrl = server.url("/").toString(),
+        credentials = credentials(),
+        executor = executor,
+        http = OkHttpClient(),
+        pause = { pauses?.add(it) },
+    )
+
     private suspend fun collect(client: DeviceChannelClient, millis: Long): List<ChannelStatus> =
         coroutineScope {
             val seen = mutableListOf<ChannelStatus>()
@@ -172,6 +181,107 @@ class DeviceChannelClientTest {
         val failed = statuses.lastOrNull { it.phase == ChannelPhase.FAILED }
         assertNotNull(failed)
         assertTrue(failed!!.tokenRejected)
+    }
+
+    @Test
+    fun `403 只重试不删令牌`() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(403).setBody("""{"error":"设备已被禁用"}""")
+        }
+
+        val statuses = collect(fastClient(), 600)
+
+        assertTrue("应持续重试，实际请求 ${server.requestCount}", server.requestCount >= 3)
+        assertTrue(statuses.any { it.phase == ChannelPhase.RETRYING })
+        assertTrue(statuses.none { it.tokenRejected })
+        assertTrue(statuses.none { it.phase == ChannelPhase.FAILED })
+        assertEquals("设备已被禁用", statuses.lastOrNull { it.phase == ChannelPhase.RETRYING }!!.lastError)
+    }
+
+    @Test
+    fun `403 E_DEVICE 终止轮询并标记令牌失效`() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = MockResponse()
+                .setResponseCode(403)
+                .setBody("""{"error":"设备令牌与设备不匹配","code":"E_DEVICE"}""")
+        }
+
+        val statuses = collect(fastClient(), 600)
+
+        val failed = statuses.lastOrNull { it.phase == ChannelPhase.FAILED }
+        assertNotNull(failed)
+        assertTrue(failed!!.tokenRejected)
+        assertEquals("设备令牌与设备不匹配", failed.lastError)
+        assertTrue("E_DEVICE 不应重试", statuses.none { it.phase == ChannelPhase.RETRYING })
+    }
+
+    @Test
+    fun `回报 403 不删令牌`() = runBlocking {
+        val dispatched = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (dispatched.incrementAndGet() == 1) {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"op":{"id":"0123456789abcdef","method":"hello","params":{}}}""")
+                } else {
+                    MockResponse().setResponseCode(403).setBody("""{"error":"设备已被禁用"}""")
+                }
+        }
+
+        val statuses = collect(fastClient(), 800)
+
+        assertTrue(statuses.any { it.phase == ChannelPhase.RETRYING })
+        assertTrue(statuses.none { it.tokenRejected })
+        assertTrue(statuses.none { it.phase == ChannelPhase.FAILED })
+        assertTrue("应尝试回报，实际 ${statuses.map { it.lastReportMillis }}", statuses.any { it.lastReportMillis > 0 })
+    }
+
+    @Test
+    fun `回报 403 E_DEVICE 终止轮询并标记令牌失效`() = runBlocking {
+        val dispatched = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (dispatched.incrementAndGet() == 1) {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"op":{"id":"0123456789abcdef","method":"hello","params":{}}}""")
+                } else {
+                    MockResponse()
+                        .setResponseCode(403)
+                        .setBody("""{"error":"设备令牌与设备不匹配","code":"E_DEVICE"}""")
+                }
+        }
+
+        val statuses = collect(client(), 2_000)
+
+        val failed = statuses.lastOrNull { it.phase == ChannelPhase.FAILED }
+        assertNotNull(failed)
+        assertTrue(failed!!.tokenRejected)
+    }
+
+    @Test
+    fun `429 按服务端 Retry-After 退避三百秒`() = runBlocking {
+        val dispatched = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (dispatched.incrementAndGet() == 1) {
+                    MockResponse()
+                        .setResponseCode(429)
+                        .addHeader("Retry-After", "300")
+                        .setBody("""{"error":"请求过于频繁","code":"E_LIMIT"}""")
+                } else {
+                    MockResponse().setResponseCode(200).setBody("{}")
+                }
+        }
+
+        val pauses = mutableListOf<Long>()
+        val statuses = collect(fastClient(pauses), 600)
+
+        assertTrue("应记下 300 秒退避，实际 $pauses", pauses.contains(300_000L))
+        assertTrue(statuses.any { it.phase == ChannelPhase.RETRYING })
+        assertTrue(statuses.none { it.tokenRejected })
     }
 
     @Test

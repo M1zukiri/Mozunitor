@@ -11,7 +11,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 import java.util.Base64
 
@@ -153,24 +152,38 @@ class ChannelProtocolTest {
     }
 
     @Test
-    fun `payload 超过 512 KiB 被拒绝`() {
+    fun `payload 超过 512 KiB 返回 E_LIMIT 错误帧`() {
         val huge = buildJsonObject { put("blob", "a".repeat(600 * 1024)) }
-        try {
-            ChannelProtocol.reportFrames(opId, huge, ByteArray(0))
-            fail("应当抛出 IllegalArgumentException")
-        } catch (expected: IllegalArgumentException) {
-            assertTrue(expected.message!!.contains("payload"))
-        }
+        val frames = ChannelProtocol.reportFrames(opId, huge, ByteArray(0))
+        assertEquals(1, frames.size)
+        val result = parse(frames.single())["result"]!!.jsonObject
+        assertEquals(opId, result["op_id"]!!.jsonPrimitive.content)
+        assertEquals(false, result["ok"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(0, result["total"]!!.jsonPrimitive.int)
+        assertEquals(true, result["final"]!!.jsonPrimitive.content.toBoolean())
+        val error = result["error"]!!.jsonObject
+        assertEquals("E_LIMIT", error["code"]!!.jsonPrimitive.content)
+        assertEquals("结果超出单帧上限", error["message"]!!.jsonPrimitive.content)
+        assertNull(result["data"])
     }
 
     @Test
-    fun `data 超过 32 MiB 被拒绝`() {
-        try {
-            ChannelProtocol.reportFrames(opId, buildJsonObject { put("ok", true) }, ByteArray(32 * 1024 * 1024 + 1))
-            fail("应当抛出 IllegalArgumentException")
-        } catch (expected: IllegalArgumentException) {
-            assertTrue(expected.message!!.contains("32 MiB"))
-        }
+    fun `data 超过 32 MiB 返回 E_LIMIT 错误帧`() {
+        val frames = ChannelProtocol.reportFrames(
+            opId,
+            buildJsonObject { put("ok", true) },
+            ByteArray(ChannelProtocol.MAX_RESULT_BYTES + 1),
+        )
+        assertEquals(1, frames.size)
+        val result = parse(frames.single())["result"]!!.jsonObject
+        assertEquals(opId, result["op_id"]!!.jsonPrimitive.content)
+        assertEquals(false, result["ok"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(0, result["total"]!!.jsonPrimitive.int)
+        assertEquals(true, result["final"]!!.jsonPrimitive.content.toBoolean())
+        val error = result["error"]!!.jsonObject
+        assertEquals("E_LIMIT", error["code"]!!.jsonPrimitive.content)
+        assertEquals("结果超过 32 MiB", error["message"]!!.jsonPrimitive.content)
+        assertNull(result["data"])
     }
 
     @Test
