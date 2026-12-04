@@ -218,10 +218,9 @@ class DeviceChannelClientTest {
 
     @Test
     fun `回报 403 不删令牌`() = runBlocking {
-        val dispatched = AtomicInteger()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse =
-                if (dispatched.incrementAndGet() == 1) {
+                if (request.body.readUtf8().contains("\"channel\"")) {
                     MockResponse()
                         .setResponseCode(200)
                         .setBody("""{"op":{"id":"0123456789abcdef","method":"hello","params":{}}}""")
