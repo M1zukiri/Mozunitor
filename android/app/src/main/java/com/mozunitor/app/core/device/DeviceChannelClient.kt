@@ -30,8 +30,8 @@ data class ChannelStatus(
 /**
  * 设备令牌长轮询循环：领取 op → 本地执行 → 分片回报。
  *
- * 错误处理以服务端契约为准：401/403 终止；429 按 Retry-After 退避；
- * 409 E_RECONNECT 换通道；400/409/413 的回报直接丢弃，不重发。
+ * 错误处理以服务端契约为准：401 或 403 `E_DEVICE` 终止；其它 403 只重试；
+ * 429 按 Retry-After 退避；409 `E_RECONNECT` 换通道；400/409/413 的回报直接丢弃，不重发。
  */
 class DeviceChannelClient(
     baseUrl: String,
@@ -40,6 +40,7 @@ class DeviceChannelClient(
     private val http: OkHttpClient,
     private val trustManager: PinnedTrustManager? = null,
     initialChannelId: String = ChannelProtocol.newChannelId(),
+    private val pause: suspend (Long) -> Unit = { delay(it) },
 ) {
 
     init {
@@ -84,7 +85,7 @@ class DeviceChannelClient(
                     lastError = e.message ?: "网络错误"
                     channel = ChannelProtocol.newChannelId()
                     emit(onStatus, ChannelPhase.RETRYING)
-                    delay(backoff)
+                    pause(backoff)
                     backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
                     continue
                 }
@@ -109,7 +110,7 @@ class DeviceChannelClient(
 
                     is PollOutcome.Rejected -> {
                         when {
-                            parsed.status == 401 || parsed.status == 403 -> {
+                            parsed.status == 401 || parsed.code == "E_DEVICE" -> {
                                 lastError = parsed.message ?: "设备令牌已失效"
                                 tokenRejected = true
                                 phase = ChannelPhase.FAILED
@@ -117,29 +118,35 @@ class DeviceChannelClient(
                                 return
                             }
 
+                            parsed.status == 403 -> {
+                                lastError = parsed.message ?: "通道被拒绝"
+                                emit(onStatus, ChannelPhase.RETRYING)
+                                pause(RETRY_DELAY_MS)
+                            }
+
                             parsed.status == 429 -> {
                                 lastError = parsed.message ?: "通道请求过于频繁"
                                 emit(onStatus, ChannelPhase.RETRYING)
-                                val seconds = (parsed.retryAfterSeconds ?: 5L).coerceIn(1L, 30L)
-                                delay(seconds * 1_000L)
+                                val seconds = (parsed.retryAfterSeconds ?: 5L).coerceIn(1L, 600L)
+                                pause(seconds * 1_000L)
                             }
 
                             parsed.code == "E_RECONNECT" -> {
                                 lastError = parsed.message ?: "通道已重连"
                                 channel = ChannelProtocol.newChannelId()
                                 emit(onStatus, ChannelPhase.RETRYING)
-                                delay(RECONNECT_DELAY_MS)
+                                pause(RECONNECT_DELAY_MS)
                             }
 
                             parsed.code == "E_NOOP" -> {
                                 lastError = parsed.message ?: "op 已失效"
-                                delay(NOOP_DELAY_MS)
+                                pause(NOOP_DELAY_MS)
                             }
 
                             else -> {
                                 lastError = parsed.message ?: "通道请求被拒绝（${parsed.status}）"
                                 emit(onStatus, ChannelPhase.RETRYING)
-                                delay(backoff)
+                                pause(backoff)
                                 backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
                             }
                         }
@@ -148,7 +155,7 @@ class DeviceChannelClient(
                     is PollOutcome.Malformed -> {
                         lastError = parsed.detail
                         emit(onStatus, ChannelPhase.RETRYING)
-                        delay(MALFORMED_DELAY_MS)
+                        pause(MALFORMED_DELAY_MS)
                     }
                 }
             }
@@ -188,15 +195,23 @@ class DeviceChannelClient(
                         emit(onStatus, ChannelPhase.POLLING)
                         return true
                     }
-                    delay(200L * attempt)
+                    pause(200L * attempt)
                     continue
                 }
                 lastReportMillis = System.currentTimeMillis() - startedAt
                 if (outcome.code in 200..299) break
                 if (outcome.code == 401 || outcome.code == 403) {
-                    lastError = outcome.body.take(200).ifBlank { "设备令牌已失效" }
-                    tokenRejected = true
-                    return false
+                    val rejected = ChannelProtocol.parsePoll(outcome.code, outcome.body, null)
+                        as PollOutcome.Rejected
+                    if (outcome.code == 401 || rejected.code == "E_DEVICE") {
+                        lastError = rejected.message ?: "设备令牌已失效"
+                        tokenRejected = true
+                        return false
+                    }
+                    lastError = rejected.message ?: "通道被拒绝"
+                    emit(onStatus, ChannelPhase.RETRYING)
+                    pause(RETRY_DELAY_MS)
+                    return true
                 }
                 // 400/409/413：该 op 的这次回报被拒，丢弃剩余分片，不重发。
                 lastError = "结果回报被拒绝（${outcome.code}）"
@@ -250,6 +265,7 @@ class DeviceChannelClient(
         private const val RECONNECT_DELAY_MS = 200L
         private const val NOOP_DELAY_MS = 500L
         private const val MALFORMED_DELAY_MS = 500L
+        private const val RETRY_DELAY_MS = 1_000L
         private val JSON = "application/json; charset=utf-8".toMediaType()
     }
 }
