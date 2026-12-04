@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import errno
 import fnmatch
 import hashlib
 import json
@@ -39,6 +40,9 @@ REMOTE_FETCH_ROUNDS = 5
 TOMBSTONE_PAGE_LIMIT = 2000
 TOMBSTONE_MAX = 200000
 IGNORE_MAX = 200
+PAUSE_PROBE_S = 5.0
+PAUSE_WAIT_S = 15.0
+BUSY_BACKOFF_S = (15.0, 30.0, 60.0, 120.0, 300.0)
 
 
 class SyncError(ValueError):
@@ -50,6 +54,15 @@ class _SyncPaused(Exception):
 
     def __init__(self, direction: str = "", count: int = 0):
         super().__init__("任务已暂停")
+        self.direction = direction
+        self.count = max(0, int(count))
+
+
+class _PeerPaused(Exception):
+    """对端把本节点暂停了：中止本轮，等对端恢复后从断点续传。"""
+
+    def __init__(self, direction: str = "", count: int = 0):
+        super().__init__("对端已暂停同步")
         self.direction = direction
         self.count = max(0, int(count))
 
@@ -78,6 +91,15 @@ def _is_waiting_error(exc: Exception) -> bool:
         return True
     status = getattr(exc, "status", None)          # mesh 隧道的 5xx 也算不可达
     return isinstance(status, int) and status >= 500
+
+
+def _is_busy_error(exc: Exception) -> bool:
+    """文件被其他程序占用：本轮跳过，按文件退避，不计任务失败。"""
+    if not isinstance(exc, OSError):
+        return False
+    if getattr(exc, "winerror", None) in (32, 33):
+        return True
+    return getattr(exc, "errno", None) in (errno.EBUSY, errno.ETXTBSY)
 
 
 def _norm(path) -> str:
@@ -197,9 +219,35 @@ def _is_link(path: str) -> bool:
     return bool(attrs & REPARSE_FLAG)
 
 
+def _open_shared_read(path):
+    """以允许改名/删除的方式打开本地文件，避免上传期间锁住其他程序。"""
+    if os.name != "nt":
+        return open(path, "rb")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.restype = wintypes.HANDLE
+    create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.HANDLE)
+    handle = create_file(str(path), 0x80000000, 0x1 | 0x2 | 0x4,
+                         None, 3, 0x80, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        kernel32.CloseHandle(handle)
+        raise
+    return os.fdopen(fd, "rb")
+
+
 def _hash_file(path) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
+    with _open_shared_read(path) as handle:
         while True:
             chunk = handle.read(CHUNK)
             if not chunk:
@@ -384,6 +432,7 @@ class SyncEngine:
         self._remote_cache: dict[str, dict] = {}
         self._tomb_cache: dict[str, dict] = {}
         self._tomb_unsupported: set[str] = set()
+        self._pause_probe: dict[str, tuple[object, float, bool]] = {}
         self._scale: dict[str, int] = {}
         self._progress_map: dict[str, dict] = {}
         self._running: set[str] = set()
@@ -542,6 +591,8 @@ class SyncEngine:
             except Exception as exc:                     # noqa: BLE001 —— 连接类失败
                 return self._wait_task(tid, f"连接失败：{exc}")
             share = self._share(client, task["share_id"])
+            if self._remote_paused(client, tid):
+                return self._wait_paused(tid)
             with self._lock:
                 self._retry.pop(tid, None)
             writable = (str(share.get("access") or "") == "write"
@@ -590,6 +641,14 @@ class SyncEngine:
                 if remote_root:
                     fields["remote_root"] = remote_root
                 self.store.update(tid, **fields)
+        except _PeerPaused as exc:
+            if exc.count:
+                if exc.direction == "in":
+                    stats["bytes_in"] += exc.count
+                else:
+                    stats["bytes_out"] += exc.count
+                self._add_bytes(tid, exc.count)
+            self._wait_paused(tid, stats)
         except _SyncPaused as exc:
             if exc.count:
                 if exc.direction == "in":
@@ -663,6 +722,84 @@ class SyncEngine:
         except (SyncError, OSError):
             return False
         return task is not None and not task.get("enabled", True)
+
+    # ------------------------------------------------------------ 暂停传播
+    def _pause_file(self) -> Path:
+        return self.fileshare_dir / "sync_pause.json"
+
+    def _write_peer_pauses(self, peers: set[str]) -> None:
+        now = time.time()
+        payload = {"version": 1,
+                   "peers": {pid: {"paused": True, "at": now}
+                             for pid in sorted(peers)}}
+        path = self._pause_file()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _refresh_peer_pauses(self) -> None:
+        try:
+            peers = {str(row.get("peer_id") or "") for row in self.store.list()
+                     if not row.get("enabled", True)}
+        except (SyncError, OSError):
+            return
+        self._write_peer_pauses({pid for pid in peers if pid})
+
+    def set_enabled(self, task_id: str, enabled: bool) -> dict:
+        """暂停/继续任务，并把该对端写进本节点的暂停注册表。"""
+        task = self.store.get(str(task_id))
+        if task is None:
+            raise SyncError("没有这个同步任务")
+        self.store.update(task_id, enabled=bool(enabled))
+        self._refresh_peer_pauses()
+        return self.store.get(str(task_id)) or task
+
+    def remove_task(self, task_id: str) -> bool:
+        task = self.store.get(str(task_id))
+        removed = self.store.remove(str(task_id))
+        if removed and task is not None:
+            self._refresh_peer_pauses()
+        return removed
+
+    def _remote_paused(self, client, task_id: str, *,
+                       force: bool = False) -> bool:
+        """问对端是否暂停了本节点；旧对端/网络异常按未暂停处理。"""
+        now = time.time()
+        with self._lock:
+            rec = self._pause_probe.get(task_id)
+            if (rec is not None and rec[0] is client and not force
+                    and now - rec[1] < PAUSE_PROBE_S):
+                return rec[2]
+        try:
+            paused = bool(client.sync_pause())
+        except (FileshareError, OSError, AttributeError):
+            paused = False
+        with self._lock:
+            self._pause_probe[task_id] = (client, now, paused)
+        return paused
+
+    def _wait_paused(self, task_id: str, stats: dict | None = None) -> None:
+        now = time.time()
+        fields = dict(last_run=now, state="waiting",
+                      waiting_reason="对端已暂停同步", error="",
+                      next_try=now + PAUSE_WAIT_S)
+        if stats is not None:
+            fields["stats"] = stats
+        try:
+            self.store.update(task_id, **fields)
+        except (SyncError, OSError):
+            pass
+
+    def _transfer_stop(self, client, task_id: str, direction: str,
+                       count: int) -> None:
+        if self._paused(task_id):
+            raise _SyncPaused(direction, count)
+        if self._remote_paused(client, task_id):
+            raise _PeerPaused(direction, count)
 
     def _peer(self, peer_id: str) -> dict | None:
         try:
@@ -1086,6 +1223,10 @@ class SyncEngine:
                 raise _SyncPaused()
             phase = phases.get(action["op"], "scan")
             self._progress(tid, phase=phase, done=index)
+            record = xfer.get(action["rel"]) or {}
+            if float(record.get("busy_until") or 0) > time.time():
+                self._progress(tid, done=index + 1)
+                continue
             try:
                 if action["op"] == "stale":
                     if stale is not None:
@@ -1099,10 +1240,18 @@ class SyncEngine:
             except _SyncPaused:
                 raise
             except Exception as exc:                     # noqa: BLE001 —— 单文件失败继续
-                errors.append(f"{action['rel']}：{exc}")
-                attempts = self._bump_attempts(xfer, action["rel"], action["op"])
-                max_attempts = max(max_attempts, attempts)
-                self._save_xfer(tid, xfer)
+                if _is_busy_error(exc):
+                    record = xfer.setdefault(action["rel"], {})
+                    tries = min(int(record.get("busy_count") or 0),
+                                len(BUSY_BACKOFF_S) - 1)
+                    record["busy_count"] = tries + 1
+                    record["busy_until"] = time.time() + BUSY_BACKOFF_S[tries]
+                    self._save_xfer(tid, xfer)
+                else:
+                    errors.append(f"{action['rel']}：{exc}")
+                    attempts = self._bump_attempts(xfer, action["rel"], action["op"])
+                    max_attempts = max(max_attempts, attempts)
+                    self._save_xfer(tid, xfer)
             self._progress(tid, done=index + 1, _resume_done=0, _resume_total=0)
         return max_attempts
 
@@ -1228,11 +1377,11 @@ class SyncEngine:
                 xfer.pop(rel, None)
             return 0, ""
         offset = start
-        with open(local_file, "rb") as handle:
+        with _open_shared_read(local_file) as handle:
             handle.seek(offset)
             while offset < size:
-                if tid and self._paused(tid):
-                    raise _SyncPaused("out", offset - start)
+                if tid:
+                    self._transfer_stop(client, tid, "out", offset - start)
                 block = handle.read(min(CHUNK, size - offset))
                 if not block:
                     raise SyncError("本地文件在同步过程中变短")
@@ -1281,8 +1430,8 @@ class SyncEngine:
         digest = hashlib.sha256()
         with open(tmp, "ab" if start else "wb") as handle:
             while written < size:
-                if tid and self._paused(tid):
-                    raise _SyncPaused("in", written - start)
+                if tid:
+                    self._transfer_stop(client, tid, "in", written - start)
                 data, _total, _eof = client.read(share, remote_rel, written,
                                                  min(CHUNK, size - written))
                 if not data:

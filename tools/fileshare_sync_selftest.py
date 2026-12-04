@@ -223,7 +223,7 @@ def main() -> int:
     archive_when: dict = {"at": None}
     archive_copy_on: dict = {"on": False}
 
-    def remember_archive(share: dict, rel: str) -> None:
+    def remember_archive(share: dict, rel: str, link: bool = False) -> None:
         archive_calls.append((str((share or {}).get("id") or ""), str(rel)))
         if str(rel) == "归档异常.txt":
             raise RuntimeError("模拟共享归档失败")

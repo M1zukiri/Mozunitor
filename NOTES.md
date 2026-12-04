@@ -816,3 +816,22 @@
   本次删除方向几乎全是「远端已删 → 删本地」。
 - 文档：本文件上条「未打包、未部署」已更正；部署目录 `个人\Mozunitor\AGENTS.md`、`NOTES.md`
   同轮更新。
+
+## 2026-12-04 · 1.3.16：共享句柄、占用退避、硬链接归档与节点对暂停
+
+- 现象：同步时其它应用读写被共享目录里的文件会报占用；远端拉取覆盖本地时也反复撞「另一个程序正在使用此文件」。
+  根因是 `_push_file` / `_hash_file` 用普通 `open` 整段持读句柄，Windows 下未共享删除权限。
+- A 共享句柄：`sync._open_shared_read` 在 Windows 用 `CreateFileW`（`FILE_SHARE_READ|WRITE|DELETE`）
+  加 `msvcrt.open_osfhandle`，POSIX 直接打开；哈希与上传都走它。
+- C 占用退避：`_is_busy_error` 认 `WinError 32/33` 与 `EBUSY/ETXTBSY`；`_apply_plan` 命中后按文件
+  退避 15/30/60/120/300 s，保留分片，不计 `attempts`，其它文件继续。
+- E 硬链接归档：删除路径的共享端归档改用同卷 `os.link`，归档时间写边车 `.mozu-at`，`tombstones`、
+  `archive_entries`、`prune_archive` 都读边车；跨卷或链接失败回退复制。本地任务归档仍复制。
+- P 暂停传播：暂停是节点对语义。`engine.set_enabled` 原子写 `.state/fileshare/sync_pause.json`，
+  对端每轮与传输中每 5 s 用新 op `sync_pause` 查询；命中后任务进 `waiting`（原因「对端已暂停同步」，
+  15 s 重试）。删除任务走 `engine.remove_task` 同步清注册表；旧版本/设备通道回 `E_OP` 按未暂停降级。
+- 验证：`fileshare_sync_selftest` 112 PASS、`fileshare_snapshot_selftest` 56 PASS、新增
+  `fileshare_handles_selftest` 19 PASS（句柄/退避/硬链接/暂停）；其余 9 个自检 exit 0。
+- 文档：`docs/SPEC-FILESHARE.md`（`sync_pause`、暂停、占用、硬链接）、`docs/android/SYNC.md`、
+  新增 `docs/android/FILESHARE-CONTRACT.md`（给 Android Agent 的协议与文件操作契约）、`README.md`、
+  `AGENTS.md`；版本 1.3.16。打包与双机部署见下条。

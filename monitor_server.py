@@ -256,7 +256,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.15"
+SERVER_VERSION = "Mozunitor/1.3.16"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -3815,7 +3815,7 @@ def _fileshare_restore_mount() -> None:
         FILESHARE_WEBDAV.set_readonly(bool(info.get("readonly")))
 
 
-def _fileshare_archive(share: dict, rel: str) -> None:
+def _fileshare_archive(share: dict, rel: str, link: bool = False) -> None:
     """协议层的破坏性操作前回调：把即将被删/被覆盖的文件复制进共享归档。"""
     try:
         days = int(share.get("archive_days") or 0)
@@ -3832,7 +3832,7 @@ def _fileshare_archive(share: dict, rel: str) -> None:
             return
         from mozunitor.fileshare import snapshot
         snapshot.archive_copy(SECURITY.state_dir, str(share.get("id") or ""),
-                              Path(target), "/".join(parts))
+                              Path(target), "/".join(parts), link=link)
     except Exception as exc:                          # noqa: BLE001 —— 归档失败不能挡删除
         print(f"[文件共享] 归档失败：{type(exc).__name__}: {exc}")
 
@@ -5958,12 +5958,22 @@ class Handler(BaseHTTPRequestHandler):
                           mode=str(payload.get("mode") or "both"),
                           ignore=payload.get("ignore"))
             elif op == "update":
+                task_id = str(payload.get("id") or "")
+                if "enabled" in payload:
+                    if engine is None:
+                        self._send(400, {"ok": False, "error": "同步引擎未启动"})
+                        return
+                    engine.set_enabled(task_id, bool(payload.get("enabled")))
                 fields = {k: payload[k] for k in ("name", "local_path", "remote_path",
-                                                  "mode", "enabled", "ignore")
+                                                  "mode", "ignore")
                           if k in payload}
-                store.update(str(payload.get("id") or ""), **fields)
+                if fields:
+                    store.update(task_id, **fields)
             elif op == "remove":
-                if not store.remove(str(payload.get("id") or "")):
+                task_id = str(payload.get("id") or "")
+                removed = (engine.remove_task(task_id) if engine is not None
+                           else store.remove(task_id))
+                if not removed:
                     self._send(404, {"ok": False, "error": "没有这个同步任务"})
                     return
             elif op == "run":
@@ -6114,7 +6124,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 engine.run_now(task_id)
             else:
-                store.update(task_id, enabled=(op == "resume"))
+                engine.set_enabled(task_id, op == "resume")
         except fileshare_sync.SyncError as exc:
             self._send(400, {"ok": False, "error": str(exc)})
             return

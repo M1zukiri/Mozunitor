@@ -589,6 +589,9 @@ class DeviceFileshareClient:
         rows = [row for row in (payload.get("entries") or []) if isinstance(row, dict)]
         return {"entries": rows, "next": int(payload.get("next") or 0)}
 
+    def sync_pause(self) -> bool:
+        raise FileshareError("E_OP", "手机端共享暂不支持暂停同步")
+
     def part(self, share: str, path: str) -> int:
         payload, _ = self._call("part", {"share": share, "path": path})
         return int(payload.get("offset") or 0)

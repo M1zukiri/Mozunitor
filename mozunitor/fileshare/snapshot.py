@@ -28,6 +28,7 @@ DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 REPARSE_FLAG = 0x400
 PART_SUFFIX = ".mozu-part"
+ARCHIVE_AT_SUFFIX = ".mozu-at"
 MIN_FREE_BYTES = 2 * 1024 ** 3
 MIN_FREE_RATIO = 0.05
 
@@ -479,12 +480,13 @@ def apply_restore(share: dict, state_dir: Path, ts: str, paths: list[str],
 
 # ---------------------------------------------------------------- 归档
 def archive_copy(state_dir: Path, share_id: str, source: Path, rel: str,
-                 *, now: float | None = None) -> str:
+                 *, now: float | None = None, link: bool = False) -> str:
     """把共享内一个文件复制进归档，返回归档根相对路径 ``<share_id>/<日期>/<路径>``。
 
     ``rel`` 决定归档里的存放位置与文件名；重名时在扩展名前追加 ``.<HHMMSS>``，
     同秒再冲突顺延 ``-2``、``-3``…。归档副本的 ``mtime`` 改写为归档动作时间，
-    方便按时间倒序列出与按天清理。``source`` 由调用方保证来自共享根。
+    方便按时间倒序列出与按天清理。``link=True`` 且同卷时用硬链接避免整文件复制，
+    归档时间写进同名 ``*.mozu-at`` 边车；``source`` 由调用方保证来自共享根。
     """
     sid = _check_share_id(share_id)
     rel = _clean_rel(rel)
@@ -514,16 +516,46 @@ def archive_copy(state_dir: Path, share_id: str, source: Path, rel: str,
                 f"{target.stem}.{stamp}-{counter}{target.suffix}")
             counter += 1
         target = candidate
-    try:
-        shutil.copy2(str(src), str(target))
-        os.utime(str(target), (when, when))
-    except OSError as exc:
-        raise SnapshotError(f"归档失败：{exc}") from exc
+    linked = False
+    if link:
+        try:
+            same_volume = os.stat(str(src)).st_dev == os.stat(str(day_root)).st_dev
+        except OSError:
+            same_volume = False
+        if same_volume:
+            try:
+                os.link(str(src), str(target))
+                linked = True
+            except OSError:
+                linked = False
+    if linked:
+        try:
+            side = Path(str(target) + ARCHIVE_AT_SUFFIX)
+            side.write_text(repr(when), "utf-8")
+            os.utime(str(side), (when, when))
+        except OSError:
+            pass
+    else:
+        try:
+            shutil.copy2(str(src), str(target))
+            os.utime(str(target), (when, when))
+        except OSError as exc:
+            raise SnapshotError(f"归档失败：{exc}") from exc
     try:
         stored = target.relative_to(day_root).as_posix()
     except ValueError as exc:                    # 理论上不可达：_safe_join 已校验
         raise SnapshotError("归档路径越界") from exc
     return f"{sid}/{day}/{stored}"
+
+
+def _archive_at(full: Path, st) -> int:
+    side = Path(str(full) + ARCHIVE_AT_SUFFIX)
+    try:
+        if side.is_file():
+            return int(float(side.read_text("utf-8")))
+    except (OSError, ValueError):
+        pass
+    return int(st.st_mtime)
 
 
 def archive_entries(state_dir: Path, share_id: str) -> list[dict]:
@@ -540,9 +572,11 @@ def archive_entries(state_dir: Path, share_id: str) -> list[dict]:
     for day_dir in day_dirs:
         if _is_link(str(day_dir)) or not DAY_RE.match(day_dir.name):
             continue
-        for rel, _full, st in _walk_files(day_dir, skip_parts=False):
+        for rel, full, st in _walk_files(day_dir, skip_parts=False):
+            if rel.endswith(ARCHIVE_AT_SUFFIX):
+                continue
             rows.append({"date": day_dir.name, "path": rel,
-                         "size": int(st.st_size), "at": int(st.st_mtime)})
+                         "size": int(st.st_size), "at": _archive_at(full, st)})
     rows.sort(key=lambda row: (-int(row["at"]), row["path"].lower()))
     return rows
 
@@ -569,11 +603,17 @@ def prune_archive(state_dir: Path, share_id: str, days: int, *,
     if not root.is_dir() or _is_link(str(root)):
         return 0
     removed = 0
-    for _rel, full, st in _walk_files(root, skip_parts=False):
-        if keep_days > 0 and int(st.st_mtime) >= cutoff:
+    for rel, full, st in _walk_files(root, skip_parts=False):
+        if rel.endswith(ARCHIVE_AT_SUFFIX):
+            continue
+        at = _archive_at(full, st)
+        if keep_days > 0 and at >= cutoff:
             continue
         try:
             os.remove(full)
+            side = Path(str(full) + ARCHIVE_AT_SUFFIX)
+            if side.is_file():
+                side.unlink()
         except OSError:
             continue
         removed += 1

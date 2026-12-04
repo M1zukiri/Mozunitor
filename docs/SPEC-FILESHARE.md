@@ -52,6 +52,7 @@
 | `manifest_page` | `share, path, sig?, cursor, limit` | `{ok, entries, sig, next}`；分页读取快照，`next=0` 结束，翻页期间变更返回 `reset` |
 | `part` | `share, path` | `{ok, offset}`；`<path>.mozu-part` 已有字节数，用于断点续传 |
 | `tombstones` | `share, since?, cursor?, limit?` | `{ok, entries:[{path, at, size}], next, total}`；共享归档索引去重后的删除记录，`next=0` 结束 |
+| `sync_pause` | — | `{ok, paused}`；查询请求方节点是否被目标节点暂停（节点对暂停，1.3.16） |
 
 错误统一为 `{ok:false, code, error}`：`E_AUTH`、`E_NOSHARE`、`E_NOTFOUND`、`E_TRAVERSAL`、
 `E_READONLY`、`E_IO`、`E_LIMIT`、`E_OP`。
@@ -219,7 +220,12 @@
   `stale`。`root` 缺失、首轮建立基线、`root` 未变时计划与旧版完全一致。
 - 写入统一「临时文件 + `os.replace`」；本地按远端 mtime 保留；推送后远端无法设 mtime，取回远端
   mtime 对齐本地，保证两侧增量快路径命中。
+- 读取本地文件（哈希与上传）用共享读句柄：Windows 下 `FILE_SHARE_READ|WRITE|DELETE`，其它应用
+  可以同时改名、删除或写入，不再整段传输期间独占文件；POSIX 无强制锁，直接打开。拉取替换或删除
+  撞上 `WinError 32/33`、`EBUSY`、`ETXTBSY` 时按文件退避 15/30/60/120/300 s，保留分片，不计失败。
 - 删除前把被删内容复制进 `.state/fileshare/archive/<task>/<YYYY-MM-DD>/`，保留 30 天并在启动时清理。
+  删除路径的共享端归档优先用同卷硬链接，归档时间写边车 `.mozu-at`，不改原文件 mtime；
+  跨卷或链接失败回退复制。
 - 共享端归档 `.state/fileshare/archive/<共享>/<YYYY-MM-DD>/` 同时充当删除记忆：协议 `tombstones`
   读索引、按 `(path, at)` 去重分页返回，归档写入后立即失效 20 s 缓存；只读共享也可查询。
   它不区分「用户删除」与「同步覆盖」，由调用方只对远端已不存在的路径使用来兜底。
@@ -241,7 +247,13 @@
   （任务级 `next_try`），上线自动继续；`run_now` 绕过退避，但对已暂停（`enabled=false`）的任务返回
   400「任务已暂停，请先继续同步」，不会产生传输。
 - 单文件失败 → `retrying`（`attempts` 累加，最多 5 次后 `error`，但保留进度与分片，下一轮仍会入队）。
-- 本地文件被占用等单文件错误只跳过该文件，任务末尾汇总提示，不中断其它文件。
+- 本地文件被其它应用占用（WinError 32/33、`EBUSY`、`ETXTBSY`）单独走按文件退避
+  15/30/60/120/300 s，保留分片，不计 `attempts`；连续 5 次仍占用才按普通失败处理。
+- 暂停粒度是节点对：暂停任务时把该任务的对端写进 `.state/fileshare/sync_pause.json`
+  （`{"version":1,"peers":{<peer_id>:{"paused":true,"at":...}}}`），同一对端的其它任务也随后失效。
+  对端每轮开始与传输中每 5 s 用 `sync_pause` 查询，命中即把任务置 `waiting`（原因「对端已暂停同步」，
+  15 s 后重试）；恢复时删除该 peer 的注册项，两侧任务自动续传。旧版本或设备通道不支持该 op 时按
+  未暂停处理，不阻塞同步。
 
 ### 7.2 共享级快照与归档
 
@@ -251,7 +263,8 @@
   size+mtime 相同的文件用硬链接，其余复制；跳过符号链接/重解析点与 `*.mozu-part`；
   剩余空间 < 2 GB 或 < 5% 时跳过快照并提示。
 - 归档落 `.state/fileshare/archive/<共享>/<YYYY-MM-DD>/<相对路径>`；协议层在删除、覆盖写、
-  MOVE 覆盖已有目标前回调归档；按 `archive_days` 清理（0=不保留归档）。
+  MOVE 覆盖已有目标前回调归档；按 `archive_days` 清理（0=不保留归档）。删除路径优先用同卷硬链接，
+  归档时间写边车 `.mozu-at`，`tombstones` 与清理都读边车时间；跨卷或链接失败回退复制。
 - 安全恢复：`plan` 返回完整名单（restore=目标缺失，overwrite=内容不同，skip=相同）与 `extra`
   （快照之后新增、不会被删除）；`restore` 只接受确认后的 paths，覆盖前先归档当前内容。
 - 调度：后台每 300 s 巡检每个共享，按 `snapshot_hours` 决定是否建快照，并按 `snapshot_keep`、
@@ -272,6 +285,8 @@
   本轮不写墓碑、不更新快照。
 - 桌面侧 `DeviceFileshareClient` 与 `FileshareClient` 方法集相同，`SyncEngine` 的算法不改：
   只是把文件操作换成一个经通道往返的客户端（`mozunitor/fileshare/device_channel.py`）。
+  `tombstones` 由手机实现；`sync_pause` 在设备通道上暂回 `E_OP`，桌面按未暂停降级。
+  Android 侧的文件句柄、占用退避、硬链接归档与暂停对齐见 `docs/android/FILESHARE-CONTRACT.md`。
 - 通道传输的是分片而非整文件：单次结果 512 KiB 分片，通道请求体上限 **2 MiB**，其余 POST 端点仍是
   **64 KiB**（`monitor_server.py` 的 `do_POST` 按路径取上限）。
 - 设备作用域 API（只挂 network 入口，`Authorization: Bearer mozd_...`）：

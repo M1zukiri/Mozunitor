@@ -32,6 +32,7 @@ MANIFEST_CACHE_MAX = 4
 TOMBSTONE_PAGE_LIMIT = 2000
 TOMBSTONE_PAGE_MAX = 5000
 TOMBSTONE_TTL_S = 20.0
+SYNC_PAUSE_FILE = "sync_pause.json"
 
 
 class FileshareError(RuntimeError):
@@ -190,6 +191,20 @@ def _manifest_record(share: dict, target: str, rel: str) -> dict:
 
 
 # ---------------------------------------------------------------- 服务端
+def _paused_peers(state_dir) -> set[str]:
+    """本节点暂停了哪些对端：``.state/fileshare/sync_pause.json`` 里的 peer id。"""
+    path = Path(state_dir) / "fileshare" / SYNC_PAUSE_FILE
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return set()
+    peers = data.get("peers") if isinstance(data, dict) else None
+    if not isinstance(peers, dict):
+        return set()
+    return {str(key) for key, row in peers.items()
+            if isinstance(row, dict) and row.get("paused", True)}
+
+
 def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
               archive=None, state_dir=None) -> tuple[dict, bytes]:
     op = str(req.get("op") or "")
@@ -199,8 +214,13 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
         return {"ok": True, "shares": store.public_list()}, b""
     if op not in ("list", "stat", "read", "write", "mkdir", "move", "delete", "hash",
                   "manifest", "manifest_sig", "manifest_page", "part",
-                  "tombstones"):
+                  "tombstones", "sync_pause"):
         raise FileshareError("E_OP", f"未知操作：{op}")
+
+    if op == "sync_pause":
+        if state_dir is None:
+            raise FileshareError("E_OP", "该节点未启用暂停传播")
+        return {"ok": True, "paused": peer_id in _paused_peers(state_dir)}, b""
 
     share, target = store.resolve(str(req.get("share") or ""), str(req.get("path") or ""))
     rel = str(req.get("path") or "")
@@ -382,7 +402,7 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
 
     if op == "delete":
         if os.path.exists(target):
-            _archive_safe(archive, share, rel)
+            _archive_safe(archive, share, rel, link=True)
         if os.path.isdir(target):
             os.rmdir(target)
         else:
@@ -471,12 +491,12 @@ def _invalidate_tombstones(share_id: str) -> None:
             _TOMB_CACHE.pop(key, None)
 
 
-def _archive_safe(callback, share: dict, rel: str) -> None:
+def _archive_safe(callback, share: dict, rel: str, *, link: bool = False) -> None:
     """覆盖/删除前通知共享级归档；归档失败不能影响协议主流程。"""
     if callback is None:
         return
     try:
-        callback(share, str(rel))
+        callback(share, str(rel), link=link)
     except Exception:                              # noqa: BLE001 —— 归档尽力而为
         pass
     _invalidate_tombstones(str(share.get("id") or ""))
@@ -604,6 +624,11 @@ class FileshareClient:
         """返回远端 ``.mozu-part`` 已写入的字节数，没有分片返回 0。"""
         reply, _ = self.request("part", share=share, path=path)
         return int(reply.get("offset") or 0)
+
+    def sync_pause(self) -> bool:
+        """本节点是否被对端暂停；旧对端没有该 op，抛 E_OP 由调用方降级。"""
+        reply, _ = self.request("sync_pause")
+        return bool(reply.get("paused"))
 
     def stat(self, share: str, path: str) -> dict:
         reply, _ = self.request("stat", share=share, path=path)

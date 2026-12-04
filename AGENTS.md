@@ -9,7 +9,7 @@ domains: -
 contexts: -
 -->
 
-Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.15**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）；1.3.15 修正远端删除被同步反复推回的问题，并加同步任务级排除规则。
+Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.16**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）；1.3.15 修正远端删除被同步反复推回的问题，并加同步任务级排除规则；1.3.16 同步读取改为共享句柄、占用按文件退避、删除归档硬链接、暂停按节点对生效。
 
 全局基线见 `~/.dsh/AGENTS.md`（第 0 节 profile 取用协议）。本文件只记本项目硬约束与坑；使用说明见 `README.md`，设计依据与实测见 `docs/SPEC.md`，进度见 `NOTES.md`。
 
@@ -75,6 +75,9 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 托盘只认双击：pystray 在 win32 上**单击**（`WM_LBUTTONUP`，`_win32.py:200`）就调用默认项，所以默认项不能直接绑 `show_window`；`app.tray_double_click()` 按 `GetDoubleClickTime` 判定，`tools\app_shell_selftest.py` 守着这条。
 - 启动形态：`--background`（开机自启的 `Startup\Mozunitor.lnk` 里带）建隐藏窗口、不置前，也不给已有实例发 `show`；「开机时启动 / 后台启动」存 `.state/app-prefs.json`，快捷方式由 `mozunitor/startup.py` 写（`MOZU_NO_AUTOSTART=1` 时只拒绝写入）。
 - 生产部署：本机 `Mozunitor-prod\`（托盘 exe + `start-mozunitor.cmd` + 自启动快捷方式），M1K `***REMOVED***\`（计划任务 `Mozunitor` 指向同一启动脚本，`RunLevel=HighestAvailable`，脚本带 `--background`）。真实 `services.json` 与 `.state` 只存在部署目录。
+- 同步读文件必须走 `sync._open_shared_read`：Windows 下 `CreateFileW` 要显式声明 `argtypes`/`restype` 并传 `FILE_SHARE_READ|WRITE|DELETE`，否则整段传输独占文件，其它应用改名/删除报 32。`_is_busy_error` 只认 `WinError 32/33` 与 `EBUSY/ETXTBSY`，别把 `EACCES` 一律当归类。
+- 暂停是「节点对」语义：`engine.set_enabled` 同时改 `sync_pause.json`，对端用 `sync_pause` 查；只改 `enabled` 会出现一侧停、另一侧继续写。`sync_pause.json` 必须原子写，删除任务走 `engine.remove_task` 才会清注册表。
+- 归档硬链接只用于删除路径（`archive_copy(..., link=True)`），归档时间写 `.mozu-at` 边车；`archive_entries`/`prune_archive` 读边车，`utime` 硬链接目标会改原文件 mtime。
 - M1K 的开机自启是计划任务，不是启动目录快捷方式：「设置 → 启动」的两个开关只写 `Startup\Mozunitor.lnk`，在 M1K 上切它会建出重复快捷方式、取消也停不掉任务。
 
 ## 保活与节点互联
@@ -99,8 +102,9 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
   改过 `app.py` 的托盘/IPC 再加 `python tools\app_shell_selftest.py`（不建窗口，桩测点击判定与参数解析）；
   1.3 文件共享再加 `python tools\fileshare_selftest.py`（双实例经隧道读写、WebDAV 语义、只读/越界拒绝、
   真实隧道下同步上传/拉取/删除/冲突）与 `python tools\fileshare_webdav_selftest.py`（假 peer 的代理方法集）、
-  `python tools\fileshare_sync_selftest.py`（假 peer 的同步引擎：冲突/归档/只拉取/离线/断点续传）、
-  `python tools\fileshare_snapshot_selftest.py`（快照去重、安全恢复、归档清理、磁盘保护）；改过 `.ps1`
+  `python tools\fileshare_sync_selftest.py`（假 peer 的同步引擎：冲突/归档/只拉取/离线/断点续传/墓碑/排除规则）、
+  `python tools\fileshare_snapshot_selftest.py`（快照去重、安全恢复、归档清理、磁盘保护）、
+  `python tools\fileshare_handles_selftest.py`（共享句柄、占用退避、硬链接归档、节点对暂停）；改过 `.ps1`
   再跑 `python tools\check_bom.py`。
   前端改动跑 `python tools\ui_mesh_check.py` 与 `python tools\ui_fileshare_check.py`（Playwright/Edge，
   含 1440×900 与 1280×720 无横向溢出断言）；`mesh_discovery_selftest.py` 覆盖发现→红点→添加设备窗口→
