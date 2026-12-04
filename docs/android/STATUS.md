@@ -59,10 +59,10 @@
 - 合并后：`fileshare_sync_selftest` 112 PASS、`device_sync_selftest` 全通过、`Y:\android` `--rerun-tasks` BUILD SUCCESSFUL 2m、
   APK 13,559,025 B `DA5F5D5A…D2691`（与 worktree 产物一致）。
 - **真机端到端（2026-11-29 17:07–17:19，<phone>:<port>，debug 包 DA5F5D5A…D2691）**：任务 da04b
-  （emote_path=fresh115，本地 alpha.txt 16 B + beta.txt 15 B）→ 首轮 push ytes_out=31，设备内部根两文件齐全；
-  切根到 SAF mozu-share 选「只使用新目录」→ 两轮 run 均 stale=["alpha.txt","beta.txt"]、ytes_out 仍是 31、
+  （emote_path=fresh115，本地 alpha.txt 16 B + beta.txt 15 B）→ 首轮 push ytes_out=31，设备内部根两文件齐全；
+  切根到 SAF mozu-share 选「只使用新目录」→ 两轮 run 均 stale=["alpha.txt","beta.txt"]、ytes_out 仍是 31、
   本地文件完好、SAF 根下 resh115 为空（**没搬运**）；再切回内部存储并选「同步过去」→ emote_root 从 `internal`
-  变为 `32c14cfaa125c749`、stale 清空、ytes_out 31 → **62**、SAF 根下出现 alpha.txt(16) 与 beta.txt(15)、
+  变为 `32c14cfaa125c749`、stale 清空、ytes_out 31 → **62**、SAF 根下出现 alpha.txt(16) 与 beta.txt(15)、
   `deletes: 0`（**桌面重传生效，本地一个都没删**）。已 恢复默认、任务 `enabled=false`。
   已知观察：切根瞬间桌面那一轮会停在 `scanning` 60–90 s（桥 restart + 90 s 超时的原有行为），随后正常完成。
 
