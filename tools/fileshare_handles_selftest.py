@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -22,8 +24,10 @@ except (AttributeError, OSError, ValueError):
     pass
 
 from mozunitor.fileshare import protocol, snapshot  # noqa: E402
+from mozunitor.fileshare.shares import ShareStore  # noqa: E402
 from mozunitor.fileshare.sync import (  # noqa: E402
-    SyncEngine, SyncStore, _hash_file, _is_busy_error, _open_shared_read)
+    SyncEngine, SyncStore, _clear_readonly, _hash_file, _is_busy_error,
+    _open_shared_read)
 
 PASSED = 0
 FAILED = 0
@@ -84,6 +88,17 @@ def main() -> int:
         check("A 懒哈希与共享句柄一致",
               _hash_file(moved) == hashlib.sha256(b"hello sharing").hexdigest())
 
+        # ------------------------------------------------------ 只读目标覆盖
+        ro = local / "readonly.txt"
+        ro.write_bytes(b"old")
+        os.chmod(ro, stat.S_IREAD)
+        _clear_readonly(ro)
+        check("R 只读位可清除", bool(os.stat(ro).st_mode & stat.S_IWRITE))
+        fresh = local / "readonly.new"
+        fresh.write_bytes(b"new")
+        os.replace(fresh, ro)
+        check("R 只读目标可被替换", ro.read_bytes() == b"new")
+
         # ------------------------------------------------------ 占用退避
         busy = BusyClient()
         store = SyncStore(state / "sync.json")
@@ -117,6 +132,8 @@ def main() -> int:
         check("C 非占用异常不算 busy",
               not _is_busy_error(ValueError("x"))
               and _is_busy_error(OSError(errno.EBUSY, "busy")))
+        check("C 远端 E_BUSY 视为占用",
+              _is_busy_error(protocol.FileshareError("E_BUSY", "busy")))
 
         # ------------------------------------------------------ 归档硬链接
         arc_src = local / "arc.txt"
@@ -170,6 +187,30 @@ def main() -> int:
         reply, _ = protocol._dispatch({"op": "sync_pause"}, None, "p1", {},
                                       state_dir=state)
         check("P 删除任务后清掉暂停记录", reply.get("paused") is False)
+
+        # --------------------------------------------------- 服务端只读目标
+        ro_root = state / "ro-share"
+        ro_root.mkdir()
+        (state / "ro-shares.json").write_text(
+            json.dumps({"version": 1, "shares": [
+                {"id": SHARE_ID, "name": "ro", "path": str(ro_root),
+                 "access": "write"}]}),
+            encoding="utf-8")
+        ro_store = ShareStore(state / "ro-shares.json")
+        ro_file = ro_root / "ro.txt"
+        ro_file.write_bytes(b"x")
+        os.chmod(ro_file, stat.S_IREAD)
+        protocol._dispatch({"op": "delete", "share": SHARE_ID, "path": "ro.txt"},
+                           ro_store, "p", {}, state_dir=state)
+        check("R 服务端可删除只读文件", not ro_file.exists())
+        ro_dst = ro_root / "ro2.txt"
+        ro_dst.write_bytes(b"old")
+        os.chmod(ro_dst, stat.S_IREAD)
+        protocol._dispatch({"op": "write", "share": SHARE_ID, "path": "ro2.txt",
+                            "offset": 0, "total": 3, "_body": b"new"},
+                           ro_store, "p", {}, state_dir=state)
+        check("R 服务端可覆盖只读文件",
+              ro_dst.read_bytes() == b"new" and os.access(ro_dst, os.W_OK))
 
     print(f"\n{PASSED} PASS / {FAILED} FAIL")
     return 1 if FAILED else 0

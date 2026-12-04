@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import threading
 import time
 from pathlib import Path
@@ -95,11 +96,23 @@ def _is_waiting_error(exc: Exception) -> bool:
 
 def _is_busy_error(exc: Exception) -> bool:
     """文件被其他程序占用：本轮跳过，按文件退避，不计任务失败。"""
+    if isinstance(exc, FileshareError):
+        return exc.code == "E_BUSY"
     if not isinstance(exc, OSError):
         return False
     if getattr(exc, "winerror", None) in (32, 33):
         return True
     return getattr(exc, "errno", None) in (errno.EBUSY, errno.ETXTBSY)
+
+
+def _clear_readonly(path) -> None:
+    """Windows 上只读目标无法被 os.replace/os.remove 覆盖，先去掉只读位。"""
+    try:
+        mode = os.stat(path).st_mode
+        if not mode & stat.S_IWRITE:
+            os.chmod(path, mode | stat.S_IWRITE)
+    except OSError:
+        pass
 
 
 def _norm(path) -> str:
@@ -1324,6 +1337,7 @@ class SyncEngine:
         if op == "delete_local":
             if local_file.exists():
                 self._archive_local(str(task["id"]), rel, local_file)
+                _clear_readonly(local_file)
                 os.remove(local_file)
             base.pop(rel, None)
             stats["deletes"] += 1
@@ -1450,6 +1464,7 @@ class SyncEngine:
                                      offset=written, size=size,
                                      mtime_ns=mtime_ns, sha256=sha256)
                 self._progress(tid, _resume_done=written, _resume_total=size)
+        _clear_readonly(local_file)
         os.replace(tmp, local_file)
         if mtime_ns:
             try:

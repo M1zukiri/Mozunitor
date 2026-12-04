@@ -78,6 +78,8 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 同步读文件必须走 `sync._open_shared_read`：Windows 下 `CreateFileW` 要显式声明 `argtypes`/`restype` 并传 `FILE_SHARE_READ|WRITE|DELETE`，否则整段传输独占文件，其它应用改名/删除报 32。`_is_busy_error` 只认 `WinError 32/33` 与 `EBUSY/ETXTBSY`，别把 `EACCES` 一律当归类。
 - 暂停是「节点对」语义：`engine.set_enabled` 同时改 `sync_pause.json`，对端用 `sync_pause` 查；只改 `enabled` 会出现一侧停、另一侧继续写。`sync_pause.json` 必须原子写，删除任务走 `engine.remove_task` 才会清注册表。
 - 归档硬链接只用于删除路径（`archive_copy(..., link=True)`），归档时间写 `.mozu-at` 边车；`archive_entries`/`prune_archive` 读边车，`utime` 硬链接目标会改原文件 mtime。
+- 服务端 `write`/`move`/`delete` 前必须 `protocol._clear_readonly(target)`：Windows 只读目标让 `os.replace`/`os.remove` 报 `WinError 5`，协议回 `E_IO` 后每轮重试都不会好，退避也无效。
+- 协议 `_dispatch` 的 `PermissionError` 只在 `winerror in (32, 33)` 时回 `E_BUSY`，其余（含 5）回 `E_IO`；同步端 `_is_busy_error` 同时认 `FileshareError("E_BUSY")`，不要把 `EACCES` 当占用。
 - M1K 的开机自启是计划任务，不是启动目录快捷方式：「设置 → 启动」的两个开关只写 `Startup\Mozunitor.lnk`，在 M1K 上切它会建出重复快捷方式、取消也停不掉任务。
 
 ## 保活与节点互联

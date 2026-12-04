@@ -830,8 +830,14 @@
 - P 暂停传播：暂停是节点对语义。`engine.set_enabled` 原子写 `.state/fileshare/sync_pause.json`，
   对端每轮与传输中每 5 s 用新 op `sync_pause` 查询；命中后任务进 `waiting`（原因「对端已暂停同步」，
   15 s 重试）。删除任务走 `engine.remove_task` 同步清注册表；旧版本/设备通道回 `E_OP` 按未暂停降级。
+- R 只读目标：拉取 `os.replace` 与本地删除 `os.remove` 前先清只读位。Windows 上目标带 `ReadOnly`
+  会报 `WinError 5`（不是 32/33），不退避、每轮重试同一个文件；M1K 实测卡在
+  `***REMOVED***\hust-design\.git\objects\fe\…`。
+- 共享冲突分类：服务端 `open` 撞上其他程序独占时也是 `PermissionError`（winerror 32），原先被
+  统一映射成 `E_IO`「没有权限」，任务每轮失败。协议改为 winerror 32/33 → `E_BUSY`，同步端
+  `_is_busy_error` 认 `E_BUSY` 并按占用退避；M1K 实测卡在 `.git/objects` 的对象文件。
 - 验证：`fileshare_sync_selftest` 112 PASS、`fileshare_snapshot_selftest` 56 PASS、新增
-  `fileshare_handles_selftest` 19 PASS（句柄/退避/硬链接/暂停）；其余 9 个自检 exit 0。
+  `fileshare_handles_selftest` 21 PASS（句柄/只读/退避/硬链接/暂停）；其余 9 个自检 exit 0。
 - 文档：`docs/SPEC-FILESHARE.md`（`sync_pause`、暂停、占用、硬链接）、`docs/android/SYNC.md`、
   新增 `docs/android/FILESHARE-CONTRACT.md`（给 Android Agent 的协议与文件操作契约）、`README.md`、
   `AGENTS.md`；版本 1.3.16。打包与双机部署见下条。
@@ -850,3 +856,21 @@
 - 发现两侧互为镜像的任务：`f490bb`（Desktop\Sync ↔ M1K 5a0b42）与 `b1e7c4`（***REMOVED*** ↔ 本机 2fc61c）
   互相回灌，本机 `Sync` 已涨到 258,277 个文件；f490bb files=68,667、out≈42.0 GB、conflicts=63，
   b1e7c4 files=181,002、in≈80.6 GB、conflicts=66。两个任务当前都停着，待定保留哪一侧。
+
+## 2026-12-05 · 只保留 M1K 任务；只读目标与 E_BUSY 修正
+
+- 保留 M1K `b1e7c4`，删除本机 `f490bb`（`POST /api/fileshare/sync {"op":"remove"}`），
+  `sync_pause.json` 清空，`b1e7c4` 随即恢复。
+- 恢复后卡在 `hust-design/.git/objects/...`、`MiaCode.../.git/objects/...`：目标带只读位，
+  `os.replace`/`os.remove` 报 `WinError 5`，协议回 `E_IO`，每轮重试都不会好。
+- 修复：同步端 `_clear_readonly`（拉取替换、删除本地前）；协议端 `_clear_readonly`
+  （`write` 替换、`move` 目标、`delete` 删除前）；`PermissionError` 只在 winerror 32/33 回
+  `E_BUSY`，其余回 `E_IO`；`_is_busy_error` 同时认 `FileshareError("E_BUSY")`。
+- 测试：`fileshare_handles_selftest` 24 PASS（新增服务端删/覆盖只读文件两项）、
+  `fileshare_sync_selftest` 112 PASS。
+- 构建：28,817,075 字节（`2C3C7540…127C`）→ 28,817,208 字节（`8F0D2045…BB87`）→
+  终版 **28,818,055 字节（SHA256 `BFBCC86C1BFE99E2F93BE8DE6B75BCE0916E3A7533942F1ECF7FC72C2778595FF`）**，
+  双机部署，`/api/setup/status` 均为 1.3.16。
+- 结果：`b1e7c4` 越过只读对象，`state=idle`、error 空、files=181,019、deletes=24,335。
+- 坑：M1K 面板启动期间看护进程会再拉起一份，出现 4 个 `Mozunitor` 进程（两组实例）；
+  需等 8090 起来后按启动时间杀掉晚起的一组，否则两个实例都会跑同步引擎。

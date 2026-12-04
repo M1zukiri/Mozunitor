@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import socket
+import stat
 import threading
 import time
 from pathlib import Path
@@ -376,6 +377,7 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
         empty = offset == 0 and total == 0 and not body
         done = empty or (bool(total) and offset + len(body) >= total)
         if done:
+            _clear_readonly(target)
             os.replace(part, target)
             _invalidate_manifest(share["id"])
         return {"ok": True, "offset": offset + len(body), "done": done}, b""
@@ -396,6 +398,7 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
             raise FileshareError("E_NOTFOUND", "目标目录不存在")
         if os.path.exists(dst):
             _archive_safe(archive, dst_share, str(req.get("to") or ""))
+        _clear_readonly(dst)
         os.replace(target, dst)
         _invalidate_manifest(share["id"])
         return {"ok": True}, b""
@@ -406,6 +409,7 @@ def _dispatch(req: dict, store: ShareStore, peer_id: str, node: dict,
         if os.path.isdir(target):
             os.rmdir(target)
         else:
+            _clear_readonly(target)
             os.remove(target)
         _invalidate_manifest(share["id"])
         return {"ok": True}, b""
@@ -461,8 +465,11 @@ def serve_connection(conn: socket.socket, *, store: ShareStore, peer_id: str,
                 reply, body = _err(exc.code, exc.message), b""
             except FileNotFoundError:
                 reply, body = _err("E_NOTFOUND", "路径不存在"), b""
-            except PermissionError:
-                reply, body = _err("E_IO", "没有权限"), b""
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) in (32, 33):
+                    reply, body = _err("E_BUSY", "文件被占用"), b""
+                else:
+                    reply, body = _err("E_IO", "没有权限"), b""
             except OSError as exc:
                 reply, body = _err("E_IO", f"{type(exc).__name__}: {exc}"), b""
             if audit is not None:
@@ -489,6 +496,16 @@ def _invalidate_tombstones(share_id: str) -> None:
     with _TOMB_LOCK:
         for key in [item for item in _TOMB_CACHE if item[1] == share_id]:
             _TOMB_CACHE.pop(key, None)
+
+
+def _clear_readonly(path: str) -> None:
+    """Windows 上只读目标无法被替换/删除，先去掉只读位。"""
+    try:
+        st = os.stat(path)
+        if not st.st_mode & stat.S_IWRITE:
+            os.chmod(path, st.st_mode | stat.S_IWRITE)
+    except OSError:
+        pass
 
 
 def _archive_safe(callback, share: dict, rel: str, *, link: bool = False) -> None:

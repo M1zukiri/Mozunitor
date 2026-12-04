@@ -218,11 +218,14 @@
   `fresh`、`root_mode` 缺失、未知值或只拉取任务改为 `stale`，把路径记入任务行 `stale`，后续轮次
   跳过该路径，既不删本地也不再推送；远端出现同名文件时自动解冻。再次切根且选择 `carry` 时清空
   `stale`。`root` 缺失、首轮建立基线、`root` 未变时计划与旧版完全一致。
-- 写入统一「临时文件 + `os.replace`」；本地按远端 mtime 保留；推送后远端无法设 mtime，取回远端
+- 写入统一「临时文件 + `os.replace`」；目标带只读位时先清位再替换/删除（同步端与共享端协议
+  `write`/`move`/`delete` 都做；Windows 只读文件会让 `os.replace`/`os.remove` 报 `WinError 5`）。
+  本地按远端 mtime 保留；推送后远端无法设 mtime，取回远端
   mtime 对齐本地，保证两侧增量快路径命中。
 - 读取本地文件（哈希与上传）用共享读句柄：Windows 下 `FILE_SHARE_READ|WRITE|DELETE`，其它应用
   可以同时改名、删除或写入，不再整段传输期间独占文件；POSIX 无强制锁，直接打开。拉取替换或删除
   撞上 `WinError 32/33`、`EBUSY`、`ETXTBSY` 时按文件退避 15/30/60/120/300 s，保留分片，不计失败。
+  服务端读/哈希遇到共享冲突回 `E_BUSY`（不是 `E_IO`），同步端同样按占用退避。
 - 删除前把被删内容复制进 `.state/fileshare/archive/<task>/<YYYY-MM-DD>/`，保留 30 天并在启动时清理。
   删除路径的共享端归档优先用同卷硬链接，归档时间写边车 `.mozu-at`，不改原文件 mtime；
   跨卷或链接失败回退复制。
