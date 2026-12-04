@@ -100,7 +100,9 @@ object ChannelProtocol {
         if (payload.toString().toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES) {
             return listOf(errorFrame(opId, "E_LIMIT", "结果超出单帧上限"))
         }
-        require(data.size <= MAX_RESULT_BYTES) { "结果超过 32 MiB" }
+        if (data.size > MAX_RESULT_BYTES) {
+            return listOf(errorFrame(opId, "E_LIMIT", "结果超过 32 MiB"))
+        }
 
         payload.failure()?.let { error ->
             return listOf(errorFrame(opId, error.code, error.message))

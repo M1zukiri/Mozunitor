@@ -107,7 +107,7 @@
 ## 已知 gap（不阻塞合并，需记录）
 
 - pr-101 perf：debug 包在模拟器上冷启动 3.3–3.8 s，未达「< 3 s」目标；release/真机已达标（322 ms）。
-- 通道 401/403 后 `DeviceBridge` 只停通道、不清令牌：已由 pr-111 修（`_rejected` 记录 + 删令牌 + 卡片「令牌失效」）。
+- 通道 401 或 403 `E_DEVICE` 后 `DeviceBridge` 只停通道、不清令牌：已由 pr-111 修（`_rejected` 记录 + 删令牌 + 卡片「令牌失效」）。
 - 真机 read 方向已由 pr-113 补验（SAF `mozu-share`，7 文件 3,145,931 B 哈希一致）；私有根 read 只有单测/selftest。
 - `TlsFingerprint.matches()` 大小写敏感（`TlsFingerprint.kt:30-31`）。
 - 106b：设备 API 的 409 判定非原子、任务删除竞态回 400、同目录多任务冲突重复、冲突文件名可能含旧设备名。

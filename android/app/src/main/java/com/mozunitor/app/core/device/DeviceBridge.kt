@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
  * 共享根由 [provideShareBackend] 在每次 start 时解析：SAF 选择存在 DataStore 里，
  * 切换目录后调用 [restart] 让新根生效。解析失败时通道进入 FAILED 并清空 active。
  *
- * 通道因 401/403 终止时删除该设备的本地令牌；网络、429、409 与证书错误保留令牌。
+ * 通道因 401 或 403 `E_DEVICE` 终止时删除该设备的本地令牌；其它 403、网络、429、409 与证书错误保留令牌。
  * 被拒凭据记入 [rejected]，删除令牌后仍保留，直到重新配对或 [clearRejected]。
  */
 class DeviceBridge(
@@ -45,7 +45,7 @@ class DeviceBridge(
 
     private val _rejected = MutableStateFlow<List<DeviceCredentials>>(emptyList())
 
-    /** 本进程内收到 401/403 的设备凭据；配对页据此显示失效卡片。 */
+    /** 本进程内收到 401 或 403 `E_DEVICE` 的设备凭据；配对页据此显示失效卡片。 */
     val rejected: StateFlow<List<DeviceCredentials>> = _rejected.asStateFlow()
 
     private var scope: CoroutineScope? = null

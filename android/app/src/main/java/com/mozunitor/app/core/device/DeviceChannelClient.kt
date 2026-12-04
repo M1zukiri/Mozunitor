@@ -174,13 +174,7 @@ class DeviceChannelClient(
         emit(onStatus, ChannelPhase.WORKING)
 
         val reply = executor.execute(op.method, op.params)
-        val frames = try {
-            ChannelProtocol.reportFrames(op.id, reply.payload, reply.data)
-        } catch (e: IllegalArgumentException) {
-            lastError = e.message ?: "结果超过上限"
-            emit(onStatus, ChannelPhase.POLLING)
-            return true
-        }
+        val frames = ChannelProtocol.reportFrames(op.id, reply.payload, reply.data)
 
         for (frame in frames) {
             var attempt = 0
