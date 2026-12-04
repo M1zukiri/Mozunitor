@@ -54,7 +54,7 @@ feature/
 
 ## 会话与 CSRF
 
-- 登录 `POST /api/session/login`，请求体 `{"username","password"}`，成功后保存响应里的 `csrf` 与 `scope`，状态机进入 `LoggedIn`。
+- 登录 `POST /api/session/login`，请求体 `{"username","password"}`：用户名必填，口令可为空——空口令表示只读进入，`scope` 由服务端返回 `read`；成功后保存响应里的 `csrf` 与 `scope`，状态机进入 `LoggedIn`。
 - 除 GET/HEAD/OPTIONS 外的请求自动补 `X-Mozunitor-CSRF`；调用方已设置同名头时不覆盖。
 - 注销 `POST /api/session/logout` 后无论服务端返回什么都在本地清空 Cookie 与 CSRF。
 - 401 清会话回登录；403 按响应体是否包含 `CSRF` 区分令牌失效与权限不足；409 表示重启锁未释放。

@@ -3,7 +3,7 @@
 ## 基线
 
 - 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
-  当前顶提交 `c036f83`。
+  当前顶提交 `a6a3231`。
 - 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
 - 决策流：`decisions.tsv`（repo 根，不提交）。
 - 每个 PR 独立 worktree：`..\Mozunitor-pr<编号>`，分支 `pr/<编号>`，owner + 两个 verifier。
@@ -36,6 +36,10 @@
 | 113 | `..\Mozunitor-pr113` | `S:` | `owner-pr113` | 已合并（`37fbb01`） |
 | 114 | `..\Mozunitor-pr114` | `R:` | `owner-pr114` | 已合并（`3a6e76a`）；diff 两轮 + gate 模拟器补充取证，真机已补一轮 |
 | 115 | `..\Mozunitor-pr115` | `R:` | `owner-pr115` | 已合并（`c036f83`）；diff 无 Blocker/High + gate PASS；root 补两处 Nit 与模拟器 commit 分支复验 |
+| 116 | `..\Mozunitor-pr116` | `R:` | `owner-pr116` | 已合并（`c9a6176`）；diff PASS + gate PASS；root 判前景 42 dp 偏小，两轮放大后 13 倍收敛 |
+| 117 | `..\Mozunitor-pr117` | `S:` | `owner-pr117` | 已合并（`eec62ee`）；diff 1 High（扫描窗口 3 s < 公告 10 s）+ 1 Medium 已修；gate 未回，模拟器注播全链路已验 |
+| 118 | `..\Mozunitor-pr118` | `T:` | `owner-pr118` | 已合并（`63b2840`）；diff 1 High（大文件复制撞 90 s）+ 2 Medium 已修（硬链接 + 64 MiB 阈值 + 随机临时名 + size 校验） |
+| 119 | `..\Mozunitor-pr119` | `U:` | `owner-pr119` | 已合并（`488a14f`）；diff 3 High 全是文档/注释未同步，已补；32 MiB 也改回帧 |
 
 ## 环境
 
@@ -134,3 +138,5 @@
   `ShareRootStore` 两阶段与 `SettingsViewModel` 无自动测试（无 Robolectric/Compose UI 基建）。
 - pr-115：真机 fresh 两轮 + carry 桌面重传已于 2026-11-29 17:07–17:19 补跑（`<phone>:<port>`）：fresh 两轮 `stale=[alpha,beta]`、`bytes_out` 停在 31；carry 轮 `bytes_out` 31→62、SAF 根出现两文件、`deletes:0`。
 - pr-115：切根瞬间桌面那一轮会停在 `scanning` 60–90 s（桥 restart 后客户端重建 + 90 s 超时），随后自动完成；UI 上表现为「已切换但状态一会儿不动」。
+- `MockWebServer` 按「请求序号」分派的用例在全量并发下 flaky：首个 poll 偶发 IO 失败后 dispatcher 永远给 403，op 永不执行。按请求体形状分派（poll 含 `"channel"`、回报含 `"op_id"`）后稳定；`DeviceChannelClientTest` 的 403 用例即此。
+- 桌面端 1.3.16 新增 `sync_pause` op（`protocol.py:217,220`、`device_channel.py:592`），Android 未实现；桌面 `sync.py:779-780` 捕获 `FileshareError` 后按未暂停处理，只让「节点对暂停」在手机上不生效，低风险已记 `STATUS.md`。
