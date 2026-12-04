@@ -104,6 +104,7 @@
 - `mkdir` 幂等；同名文件的存在报 `E_IO`。
 - `move` 覆盖已存在的目标，目标目录必须存在。
 - `delete` 只删单层，目录非空时报 `E_IO`。
+- `write`/`move`/`delete` 改动已存在的文件前，先把旧版本归档到应用私有目录 `filesDir/share-archive/<yyyy-MM-dd>/<共享根相对路径>`；归档尽力而为，失败只记日志、主操作照常返回 `ok`，细节见 `docs/android/ARCHIVE.md`。
 - `hash` 流式读取 SHA-256，不在内存里整文件加载。
 - `manifest` 递归收集文件，跳过 `.sync` 目录、符号链接与 `.mozu-part`，路径用 `/` 分隔；默认上限 20000 条；结果按实际编码字节截到 384 KiB 以内，被截断时置 `truncated: true`。
 - `manifest_sig` 与 `manifest_page` 共用同一份清单：含目录（目录 `size=0`、`mtime_ns=0`），按 `path` 排序；`sig` 是逐条 `path + NUL + size + NUL + mtime_ns + LF` 的 SHA-256，与桌面端一致；清单缓存 30 秒，本地写操作后立即失效。`manifest_sig` 另返回 `root`（接收根指纹）与 `root_mode`（`carry`/`fresh`，无切根历史时省略）。
@@ -182,3 +183,4 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 - `move` 优先用 `DocumentsContract.moveDocument`，provider 不支持时退化为流式复制后删除，大文件移动会多一次全量 IO。
 - SAF 侧覆盖写不是原子操作：先写临时名再删旧改名，改名失败可能留下 `.mozu-move-<随机>` 残留文件，需要手动清理。
 - 选择目录后不校验可用空间；空间不足在写入时以 `E_IO` 暴露。
+- 旧版本归档只在手机私有目录保留 30 天，没有恢复入口；过期即删。

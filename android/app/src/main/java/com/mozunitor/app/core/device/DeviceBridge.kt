@@ -35,6 +35,7 @@ class DeviceBridge(
     private val provideShareBackend: suspend () -> ShareBackend,
     private val store: DeviceTokenStore? = null,
     private val tombstones: TombstoneStore? = null,
+    private val archive: ArchiveStore? = null,
 ) {
 
     private val _status = MutableStateFlow(ChannelStatus())
@@ -107,6 +108,7 @@ class DeviceBridge(
                         nodeId = credentials.deviceId,
                         nodeName = credentials.deviceName,
                         tombstones = tombstones,
+                        archive = archive,
                     )
                 } catch (e: CancellationException) {
                     throw e
