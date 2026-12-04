@@ -41,6 +41,17 @@ app/src/main/java/com/mozunitor/app/
 - WebView 只让「HTTPS + 与面板同 host」在主框架内导航（不看端口，`fwd_port` 转发页要用）；
   Basic Auth 与 SSL 放行按端口全等；退出页面清 Cookie 与 WebStorage。
 
+## 图标
+
+启动器图标位图在 `app/src/main/res/mipmap-*`，由桌面仓库的 `static/icon.svg` 离线生成：16 px
+像素画按整数倍最近邻放大，不做插值。自适应前景在 432 px（108 dp）图层上 13 倍放大后居中
+（208 px 图框 offset 112，不透明内容 bbox `(125,125)-(307,307)` = 182 px = 45.5 dp，外接圆
+64.3 dp < 66 dp 不被裁角）；legacy 方图 48/72/96/144/192 px，圆版取同源方图按半径 = 边长/2
+硬裁切，alpha=0 的像素 RGB 一律清零。改桌面图标后同步重出这里的 PNG。
+
+已知限制：hdpi 72 px 不是 16 的整数倍（格宽 4/5 px 交替）；48 px 圆版会把取景框四角裁掉，
+minSdk 26 只走自适应图标，该档不显示；没有提供主题化单色（monochrome）图层。
+
 ## 设备同步
 
 - 配对：桌面 `POST /api/pair/start` 取码 → 手机 `POST /api/pair/complete` 换 `mozd_` 令牌。
