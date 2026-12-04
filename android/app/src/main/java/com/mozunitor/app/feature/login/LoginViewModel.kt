@@ -54,12 +54,9 @@ class LoginViewModel(
     fun login() {
         val state = _ui.value
         if (state.loading) return
-        if (state.username.isBlank()) {
-            _ui.update { it.copy(error = "请输入用户名") }
-            return
-        }
-        if (state.password.isEmpty()) {
-            _ui.update { it.copy(error = "请输入口令") }
+        val inputError = loginInputError(state.username)
+        if (inputError != null) {
+            _ui.update { it.copy(error = inputError) }
             return
         }
         viewModelScope.launch {
@@ -96,7 +93,7 @@ class LoginViewModel(
     }
 
     private fun finishLogin(rememberPassword: Boolean) {
-        if (rememberPassword) {
+        if (rememberPassword && _ui.value.password.isNotEmpty()) {
             credentials.savePassword(panel.id, _ui.value.password)
         } else {
             credentials.clear(panel.id)
@@ -116,3 +113,6 @@ class LoginViewModel(
         }
     }
 }
+
+internal fun loginInputError(username: String): String? =
+    if (username.isBlank()) "请输入用户名" else null

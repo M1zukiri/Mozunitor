@@ -10,10 +10,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -27,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -41,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mozunitor.app.AppContainer
+import com.mozunitor.app.core.discovery.DiscoveredPanel
 import com.mozunitor.app.core.model.PanelConfig
 import com.mozunitor.app.core.model.SessionState
 import com.mozunitor.app.core.security.TlsFingerprint
@@ -115,6 +120,8 @@ fun PanelsScreen(
             onNameChange = viewModel::setName,
             onUrlChange = viewModel::setUrl,
             onUsernameChange = viewModel::setUsername,
+            onSelectDiscovered = viewModel::selectDiscovered,
+            onRescan = viewModel::rescan,
             onProbe = viewModel::probeFingerprint,
             onConfirm = viewModel::confirmAdd,
             onDismiss = viewModel::closeAdd,
@@ -256,6 +263,8 @@ private fun AddPanelDialog(
     onNameChange: (String) -> Unit,
     onUrlChange: (String) -> Unit,
     onUsernameChange: (String) -> Unit,
+    onSelectDiscovered: (DiscoveredPanel) -> Unit,
+    onRescan: () -> Unit,
     onProbe: () -> Unit,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
@@ -264,8 +273,18 @@ private fun AddPanelDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (state.probed) "确认证书指纹" else "添加面板") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 if (!state.probed) {
+                    if (!state.scanUnavailable) {
+                        DiscoverySection(
+                            state = state,
+                            onRescan = onRescan,
+                            onSelect = onSelectDiscovered,
+                        )
+                    }
                     OutlinedTextField(
                         value = state.name,
                         onValueChange = onNameChange,
@@ -299,6 +318,22 @@ private fun AddPanelDialog(
                         style = MaterialTheme.typography.bodyMedium,
                         fontFamily = FontFamily.Monospace,
                     )
+                    if (state.announceMismatch) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.Warning,
+                                contentDescription = null,
+                                modifier = Modifier.height(14.dp),
+                                tint = MaterialTheme.colorScheme.secondary,
+                            )
+                            Text(
+                                "广播与证书指纹不一致，以证书为准",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.padding(start = 6.dp),
+                            )
+                        }
+                    }
                 }
                 if (state.probing) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -323,6 +358,89 @@ private fun AddPanelDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
+}
+
+@Composable
+private fun DiscoverySection(
+    state: PanelsUiState,
+    onRescan: () -> Unit,
+    onSelect: (DiscoveredPanel) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(onClick = onRescan, enabled = !state.scanning) {
+            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.height(18.dp))
+            Text("扫描局域网", modifier = Modifier.padding(start = 4.dp))
+        }
+        if (state.scanning) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(modifier = Modifier.height(14.dp), strokeWidth = 2.dp)
+                Text(
+                    "扫描中…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+        }
+    }
+    state.discovered.forEach { panel ->
+        DiscoveredRow(panel = panel, onClick = { onSelect(panel) })
+    }
+    if (!state.scanning && state.scannedOnce && state.discovered.isEmpty()) {
+        Text(
+            "未发现可添加的面板，可在下方手动输入地址。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    Text(
+        "或手动输入地址",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun DiscoveredRow(panel: DiscoveredPanel, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(panel.name, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        panel.version,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
+                }
+                Text(
+                    "${panel.host}:${panel.port}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                panel.tlsFp.take(8).uppercase(),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
 }
 
 internal enum class PanelAction { OPEN_OVERVIEW, LOGOUT, LOGIN }

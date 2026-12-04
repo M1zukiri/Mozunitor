@@ -65,7 +65,7 @@ class PanelHttpClient(
     val isLoggedIn: Boolean get() = _session.value is SessionState.LoggedIn
 
     suspend fun login(username: String, password: String): ApiError? = withContext(Dispatchers.IO) {
-        if (username.isBlank() || password.isEmpty()) {
+        if (username.isBlank()) {
             return@withContext ApiError.Unauthorized
         }
         _session.value = SessionState.LoggingIn

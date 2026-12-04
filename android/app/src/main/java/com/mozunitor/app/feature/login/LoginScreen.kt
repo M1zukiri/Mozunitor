@@ -137,6 +137,11 @@ fun LoginScreen(
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
+            Text(
+                "口令留空可只读查看",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(
                     checked = ui.rememberPassword,
