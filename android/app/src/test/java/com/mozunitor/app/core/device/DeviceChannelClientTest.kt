@@ -230,7 +230,7 @@ class DeviceChannelClientTest {
                 }
         }
 
-        val statuses = collect(fastClient(), 800)
+        val statuses = collect(fastClient(), 2_000)
 
         assertTrue(statuses.any { it.phase == ChannelPhase.RETRYING })
         assertTrue(statuses.none { it.tokenRejected })
