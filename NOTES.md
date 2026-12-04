@@ -835,3 +835,18 @@
 - 文档：`docs/SPEC-FILESHARE.md`（`sync_pause`、暂停、占用、硬链接）、`docs/android/SYNC.md`、
   新增 `docs/android/FILESHARE-CONTRACT.md`（给 Android Agent 的协议与文件操作契约）、`README.md`、
   `AGENTS.md`；版本 1.3.16。打包与双机部署见下条。
+
+## 2026-12-04 · 1.3.16 打包与双机部署
+
+- 构建：`dist\Mozunitor.exe` 首版 28,817,192 字节（SHA256 `B44FD3D1…78FA`）；补「扫描每 256 个目录、
+  清单每页查暂停」后重建为 28,816,225 字节（SHA256 `D106507F…F328`），两台机器终版一致。
+- 本机：IPC 纯文本 `quit` 停旧实例 → 留 `Mozunitor-1.3.15.exe` → 换包、`VERSION.txt` 1.3.16 →
+  WMI 拉起 `start-mozunitor.cmd`；`/api/setup/status` 报 1.3.16。`icacls` 收紧 `.state` 仍超时 60 s，
+  面板约 3 分钟后才可用（预存问题）。
+- M1K：scp 到 `Mozunitor-1.3.16b.tmp` → IPC quit → `Move-Item` 覆盖 → `schtasks /run /tn Mozunitor`；
+  同 SHA256，版本 1.3.16。
+- 暂停实测：本机 `f490bb` 置 `enabled=false` 后注册表写入 `m1zukiri`，M1K `b1e7c4` 15 s 内转
+  `waiting`（原因「对端已暂停同步」）。重启后本机任务仍 paused、M1K 仍 waiting，注册表持久化有效。
+- 发现两侧互为镜像的任务：`f490bb`（Desktop\Sync ↔ M1K 5a0b42）与 `b1e7c4`（***REMOVED*** ↔ 本机 2fc61c）
+  互相回灌，本机 `Sync` 已涨到 258,277 个文件；f490bb files=68,667、out≈42.0 GB、conflicts=63，
+  b1e7c4 files=181,002、in≈80.6 GB、conflicts=66。两个任务当前都停着，待定保留哪一侧。

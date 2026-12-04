@@ -823,7 +823,11 @@ class SyncEngine:
         """os.scandir 递归收集元数据；hash 只从 base 快路径复用，不在这里读内容。"""
         entries: dict[str, dict] = {}
         stack: list[tuple[str, str]] = [(str(root), "")]
+        dirs = 0
         while stack:
+            if dirs % 256 == 0 and self._paused(tid):
+                raise _SyncPaused()
+            dirs += 1
             current, prefix = stack.pop()
             try:
                 with os.scandir(current) as it:
@@ -869,6 +873,8 @@ class SyncEngine:
         cursor = 0
         rounds = 0
         while True:
+            if self._paused(tid):
+                raise _SyncPaused()
             reply = client.manifest_page(share, root, cursor=cursor, sig=sig,
                                          limit=MANIFEST_PAGE_LIMIT)
             if reply.get("reset"):
