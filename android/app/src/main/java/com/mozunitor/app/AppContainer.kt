@@ -2,6 +2,7 @@ package com.mozunitor.app
 
 import android.content.Context
 import com.mozunitor.app.core.auth.CredentialStore
+import com.mozunitor.app.core.device.ArchiveStore
 import com.mozunitor.app.core.device.DeviceBridge
 import com.mozunitor.app.core.device.DeviceTokenStore
 import com.mozunitor.app.core.device.ShareRootStore
@@ -45,6 +46,9 @@ class AppContainer(context: Context) {
     /** 删除记忆与清单快照；放在应用私有目录，跟随共享根切换清空。 */
     val tombstones: TombstoneStore = TombstoneStore(File(appContext.filesDir, BRIDGE_STATE_DIR))
 
+    /** 旧版本归档；固定在应用私有目录，不随共享根切换。 */
+    val archives: ArchiveStore = ArchiveStore(appContext)
+
     /**
      * 进程级设备桥：Activity 与 ViewModel 只驱动 start/stop，不自己 new，
      * 否则配置变更会留下带令牌的旧长轮询任务。
@@ -53,6 +57,7 @@ class AppContainer(context: Context) {
         provideShareBackend = { shareRoots.backend() },
         store = deviceTokens,
         tombstones = tombstones,
+        archive = archives,
     )
 
     init {

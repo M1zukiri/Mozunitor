@@ -1,6 +1,8 @@
 package com.mozunitor.app.core.device
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -56,6 +58,7 @@ class LocalOpExecutor(
     private val shareId: String = DEFAULT_SHARE_ID,
     private val shareName: String = DEFAULT_SHARE_NAME,
     private val tombstones: TombstoneStore? = null,
+    private val archive: ArchiveStore? = null,
 ) {
 
     /** 兼容应用私有目录的调用点与既有测试。 */
@@ -64,7 +67,8 @@ class LocalOpExecutor(
         nodeId: String,
         nodeName: String,
         tombstones: TombstoneStore? = null,
-    ) : this(FileShareBackend(root), nodeId, nodeName, tombstones = tombstones)
+        archive: ArchiveStore? = null,
+    ) : this(FileShareBackend(root), nodeId, nodeName, tombstones = tombstones, archive = archive)
 
     init {
         backend.ensureRoot()
@@ -188,7 +192,7 @@ class LocalOpExecutor(
         }
     }
 
-    private fun write(params: JsonObject): OpReply {
+    private suspend fun write(params: JsonObject): OpReply {
         val path = params.path()
         val offset = params.long("offset").coerceAtLeast(0)
         val total = params.long("total").coerceAtLeast(0)
@@ -197,6 +201,7 @@ class LocalOpExecutor(
         if (total > 0 && offset + body.size > total) return fail("E_LIMIT", "写入超出声明长度")
 
         if (!backend.isDirectory(parentOf(path))) return fail("E_NOTFOUND", "目标目录不存在")
+        if (offset == 0L && backend.isFile(path)) archiveBefore(path)
 
         val part = path + PART_SUFFIX
         if (offset == 0L) backend.truncate(part)
@@ -223,12 +228,13 @@ class LocalOpExecutor(
         return ok()
     }
 
-    private fun move(params: JsonObject): OpReply {
+    private suspend fun move(params: JsonObject): OpReply {
         val source = params.path()
         if (!backend.exists(source)) return fail("E_NOTFOUND", "源路径不存在")
         val destination = params.string("to").orEmpty()
         backend.checkPath(destination)
         if (!backend.isDirectory(parentOf(destination))) return fail("E_NOTFOUND", "目标目录不存在")
+        if (backend.isFile(destination)) archiveBefore(destination)
         backend.move(source, destination)
         touch()
         return ok()
@@ -240,6 +246,7 @@ class LocalOpExecutor(
         if (!backend.exists(path)) return fail("E_NOTFOUND", "路径不存在")
         val file = backend.isFile(path)
         val size = if (file) backend.size(path) ?: 0L else 0L
+        if (file) archiveBefore(path)
         if (!backend.delete(path)) return fail("E_IO", "删除失败（目录可能非空）")
         if (file) tombstones?.record(path, System.currentTimeMillis() / 1000, size)
         touch()
@@ -377,6 +384,19 @@ class LocalOpExecutor(
             digest.update('\n'.code.toByte())
         }
         return digest.digest().hex()
+    }
+
+    /** 归档失败不能阻断主操作；取消仍要向上传播。 */
+    private suspend fun archiveBefore(path: String) {
+        val store = archive ?: return
+        try {
+            store.archive(backend, path)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 第二道保险：archive() 自身已吞掉失败；取消仍要向上传播。
+            currentCoroutineContext().ensureActive()
+        }
     }
 
     private fun touch() {
