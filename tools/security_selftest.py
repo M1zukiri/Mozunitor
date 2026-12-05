@@ -498,7 +498,7 @@ class PairingTests(unittest.TestCase):
             store = pairing.DeviceStore(path)
             first, token1 = store.register("手机", fingerprint="fp", scope="write",
                                            device_key="stable-key_1")
-            time.sleep(0.01)
+            time.sleep(0.05)
             second, token2 = store.register("新名字", fingerprint="fp2", scope="read",
                                             device_key="stable-key_1")
             check("配对：同 device_key 复用设备 id", first["id"] == second["id"])
