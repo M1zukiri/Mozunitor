@@ -116,7 +116,7 @@
 - `write`/`move`/`delete` 改动已存在的文件前，先把旧版本归档到应用私有目录 `filesDir/share-archive/<yyyy-MM-dd>/<共享根相对路径>`；归档尽力而为，失败只记日志、主操作照常返回 `ok`，细节见 `docs/android/ARCHIVE.md`。归档时刻写进 `<归档文件>.mozu-at` 边车（epoch 秒）；`delete` 的边车时间与删除记忆的 `at` 用同一个值。
 - `hash` 流式读取 SHA-256，不在内存里整文件加载。
 - `manifest` 递归收集文件，跳过 `.sync` 目录、符号链接与 `.mozu-part`，路径用 `/` 分隔；默认上限 20000 条；结果按实际编码字节截到 384 KiB 以内，被截断时置 `truncated: true`。
-- `manifest_sig` 与 `manifest_page` 共用同一份清单：含目录（目录 `size=0`、`mtime_ns=0`），按 `path` 排序；`sig` 是逐条 `path + NUL + size + NUL + mtime_ns + LF` 的 SHA-256，与桌面端一致；清单缓存 30 秒，本地写操作后立即失效。`manifest_sig` 另返回 `root`（接收根指纹）与 `root_mode`（`carry`/`fresh`，无切根历史时省略）。
+- `manifest_sig` 与 `manifest_page` 共用同一份清单：含目录（目录 `size=0`、`mtime_ns=0`），按 `path` 排序；`sig` 是逐条 `path + NUL + size + NUL + mtime_ns + LF` 的 SHA-256，与桌面端一致；清单缓存 5 秒，本地写操作后立即失效。`manifest_sig` 另返回 `root`（接收根指纹）与 `root_mode`（`carry`/`fresh`，无切根历史时省略）。
 - `manifest_page` 的 `limit` 缺省 2000、范围 1–20000；每页按编码后 384 KiB 预算切分，`next` 指向下一页游标，末页为 0；传入的 `sig` 与当前不一致时返回 `{ok:true, reset:true, sig}`，桌面据此从头重拉。
 
 ### 接收目录

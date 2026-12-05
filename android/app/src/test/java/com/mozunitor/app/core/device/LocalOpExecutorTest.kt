@@ -47,6 +47,9 @@ class LocalOpExecutorTest {
     private fun LocalOpExecutor.OpReply.tombstonePaths(): List<String> =
         payload["entries"]!!.jsonArray.map { it.jsonObject["path"]!!.jsonPrimitive.content }
 
+    private fun LocalOpExecutor.OpReply.manifestPaths(): List<String> =
+        payload["entries"]!!.jsonArray.map { it.jsonObject["path"]!!.jsonPrimitive.content }
+
     private fun params(
         path: String,
         share: String = LocalOpExecutor.DEFAULT_SHARE_ID,
@@ -285,6 +288,66 @@ class LocalOpExecutorTest {
         val capped = executor.execute("manifest", params("") { put("limit", 1) })
         assertEquals(1, capped.payload["entries"]!!.jsonArray.size)
         assertEquals(true, capped.payload["truncated"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun `清单缓存 TTL 为 5 秒`() {
+        assertEquals(5_000L, LocalOpExecutor.MANIFEST_TTL_MS)
+    }
+
+    @Test
+    fun `5 秒内重复清单只扫描一次`() = runBlocking {
+        var now = 1_000_000L
+        val backend = CountingWalkBackend(FileShareBackend(tmp.root))
+        val executor = LocalOpExecutor(
+            backend, "dev_test000001", "测试节点", clock = { now },
+        )
+        File(tmp.root, "a.txt").writeText("a")
+
+        executor.execute("manifest", params(""))
+        now += 4_999
+        File(tmp.root, "b.txt").writeText("bb")
+        val reply = executor.execute("manifest", params(""))
+
+        assertEquals(1, backend.walks)
+        assertEquals(listOf("a.txt"), reply.manifestPaths())
+    }
+
+    @Test
+    fun `超过 TTL 后清单重扫`() = runBlocking {
+        var now = 1_000_000L
+        val backend = CountingWalkBackend(FileShareBackend(tmp.root))
+        val executor = LocalOpExecutor(
+            backend, "dev_test000001", "测试节点", clock = { now },
+        )
+        File(tmp.root, "a.txt").writeText("a")
+
+        executor.execute("manifest", params(""))
+        now += 5_001
+        File(tmp.root, "b.txt").writeText("bb")
+        val reply = executor.execute("manifest", params(""))
+
+        assertEquals(2, backend.walks)
+        assertEquals(listOf("a.txt", "b.txt"), reply.manifestPaths())
+    }
+
+    @Test
+    fun `epoch 变化立即失效清单缓存`() = runBlocking {
+        var now = 1_000_000L
+        val backend = CountingWalkBackend(FileShareBackend(tmp.root))
+        val executor = LocalOpExecutor(
+            backend, "dev_test000001", "测试节点", clock = { now },
+        )
+        File(tmp.root, "a.txt").writeText("a")
+
+        executor.execute("manifest", params(""))
+        File(tmp.root, "sub").mkdirs()
+        File(tmp.root, "sub/new.txt").writeText("new")
+        executor.execute("mkdir", params("sub"))
+        val reply = executor.execute("manifest", params(""))
+
+        assertEquals(2, backend.walks)
+        assertEquals(listOf("a.txt", "sub/new.txt"), reply.manifestPaths())
     }
 
     @Test
@@ -744,6 +807,17 @@ class LocalOpExecutorTest {
         "dev_test000001",
         "测试节点",
     )
+
+    private class CountingWalkBackend(private val delegate: ShareBackend) : ShareBackend by delegate {
+
+        var walks = 0
+            private set
+
+        override fun walk(relative: String): List<ManifestRow> {
+            walks++
+            return delegate.walk(relative)
+        }
+    }
 
     private class FailingBackend(
         private val delegate: ShareBackend,
