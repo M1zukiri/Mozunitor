@@ -893,3 +893,16 @@
 - 打包：首构建 28,829,375 字节 `5C214680…` 部署后发现 `POST /api/fileshare/conflict` 未登记，
   `authz` 回 405；补 `authz.py` 路由后重建 **28,830,866 字节 `D35CE467…F6D56F`**，双机部署，
   `/api/setup/status` 均 1.3.17；M1K 启动又出现两组进程，等 8090 起来后杀掉晚起一组。
+
+## 2026-12-05 公开仓库同步（含安卓客户端）
+
+- 把 `feat/1.2-mesh` 从 `5c12780` 推到 `7be6618`，共 116 个提交；远端首次包含安卓客户端
+  （`android/` Kotlin + Compose 工程）与 `docs/android/` 设计与验收记录。
+- README 新增「安卓客户端」章节（面板发现、只读登录、总览与服务入口、操作与历史、设备桥、
+  构建与验收命令）；目录表补 `android/`。
+- 推送前做了一次历史脱敏：手机/面板/对端地址、测试口令、本机路径与用户名在 116 个未推送提交里
+  全部替换为 `<phone>`/`<panel>`/`<test-pass>`/`***REMOVED***`/`<admin>` 等占位；含控制字节的
+  `STATUS.md` 版本用 blob 级字节替换补齐。推送用 `--force-with-lease`（指定旧值 `5c12780`）。
+- 脱敏后复验：`git log -S` 对地址、口令、路径、用户名均为 0 命中；Android 单测与
+  `security_selftest` 在脱敏后的工作树上通过。
+- 仍本地保留：`decisions.tsv`（编排决策日志）与 `docs/PLAN-ANDROID.md`（迁移计划），按约定不入库。
