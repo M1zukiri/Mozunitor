@@ -492,6 +492,48 @@ class PairingTests(unittest.TestCase):
             check("配对：吊销后拒绝", store.verify(token) is None)
             check("配对：列表隐藏哈希", all("token_hash" not in d for d in store.list()))
 
+    def test_device_key_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "devices.json"
+            store = pairing.DeviceStore(path)
+            first, token1 = store.register("手机", fingerprint="fp", scope="write",
+                                           device_key="stable-key_1")
+            time.sleep(0.01)
+            second, token2 = store.register("新名字", fingerprint="fp2", scope="read",
+                                            device_key="stable-key_1")
+            check("配对：同 device_key 复用设备 id", first["id"] == second["id"])
+            check("配对：复用后旧 token 失效", store.verify(token1) is None)
+            check("配对：复用后新 token 有效",
+                  (store.verify(token2) or {}).get("id") == first["id"])
+            check("配对：复用更新名称与 scope",
+                  second["name"] == "新名字" and second["scope"] == "read")
+            check("配对：复用刷新 rotated", second.get("rotated", 0) > first["created"])
+            check("配对：返回记录不含 device_key",
+                  "device_key" not in first and "device_key" not in second)
+
+            other, _ = store.register("手机", fingerprint="fp", scope="write",
+                                      device_key="other-key")
+            check("配对：不同 device_key 换新 id", other["id"] != first["id"])
+
+            store.revoke(first["id"])
+            time.sleep(0.01)
+            again, _ = store.register("手机", fingerprint="fp", scope="write",
+                                      device_key="stable-key_1")
+            check("配对：已吊销记录不复用", again["id"] != first["id"])
+
+            long_key = "a" * 70
+            cut_a, _ = store.register("手机", device_key=long_key)
+            cut_b, _ = store.register("手机", device_key=long_key + "b" * 10)
+            check("配对：device_key 截断到 64 位", cut_a["id"] == cut_b["id"])
+
+            bad_a, _ = store.register("手机", device_key="bad key!")
+            bad_b, _ = store.register("手机", device_key="bad key!")
+            check("配对：非法 device_key 按空处理", bad_a["id"] != bad_b["id"])
+            raw = json.loads(path.read_text(encoding="utf-8"))["devices"]
+            bad = [d for d in raw if d["id"] in (bad_a["id"], bad_b["id"])]
+            check("配对：非法 device_key 按空入库",
+                  len(bad) == 2 and all(d["device_key"] == "" for d in bad))
+
     def test_state_pair_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
             st = security_state.SecurityState(Path(tmp), port=8097, lockout_s=30)
@@ -518,6 +560,29 @@ class PairingTests(unittest.TestCase):
             r = st.authorize(method="GET", path="/api/state", headers=hdr,
                              client_ip="127.0.0.1", loopback=True)
             check("配对：吊销后 401", r.status == 401, str(r.status))
+
+    def test_state_pairing_device_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = security_state.SecurityState(Path(tmp), port=8097, lockout_s=30)
+            st.complete_setup("password123", client_ip="127.0.0.1")
+            code1 = st.start_pairing(client_ip="127.0.0.1")["code"]
+            first, token1 = st.complete_pairing(code1, "手机", "fp-1",
+                                                device_key="stable-key",
+                                                client_ip="10.0.0.5")
+            code2 = st.start_pairing(client_ip="127.0.0.1")["code"]
+            second, token2 = st.complete_pairing(code2, "手机", "fp-1",
+                                                 device_key="stable-key",
+                                                 client_ip="10.0.0.5")
+            check("配对：state 透传 device_key 并复用 id",
+                  first["id"] == second["id"])
+            r = st.authorize(method="GET", path="/api/state",
+                             headers=_hdr(Authorization="Bearer " + token1),
+                             client_ip="127.0.0.1", loopback=True)
+            check("配对：state 复用后旧 token 失效", r.status == 401, str(r.status))
+            r = st.authorize(method="GET", path="/api/state",
+                             headers=_hdr(Authorization="Bearer " + token2),
+                             client_ip="127.0.0.1", loopback=True)
+            check("配对：state 复用后新 token 有效", r.status == 200, str(r.status))
 
     def test_pair_complete_rate_limited(self):
         with tempfile.TemporaryDirectory() as tmp:

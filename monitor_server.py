@@ -5638,6 +5638,7 @@ class Handler(BaseHTTPRequestHandler):
             device, token = SECURITY.complete_pairing(
                 str(payload.get("code") or ""), str(payload.get("name") or "手机"),
                 str(payload.get("fingerprint") or ""),
+                device_key=str(payload.get("device_key") or ""),
                 client_ip=self._client_ip(), ua=self._ua())
         except SecurityAuthError as exc:
             self._auth_error(exc)

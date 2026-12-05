@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -17,6 +18,13 @@ CODE_TTL_S = 300.0
 PAIR_CODE_LEN = 8
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"     # 去掉易混淆的 I/O/0/1
 DEVICE_SCOPES = ("read", "write")
+DEVICE_KEY_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def normalize_device_key(value) -> str:
+    """device_key 只用于复用身份：截断到 64 位，非法字符一律当空。"""
+    key = str(value or "").strip()[:64]
+    return key if DEVICE_KEY_RE.fullmatch(key) else ""
 
 
 class PairingError(Exception):
@@ -107,23 +115,37 @@ class DeviceStore:
         os.replace(tmp, self.path)
         harden_file(self.path)
 
-    def register(self, name: str, fingerprint: str = "",
-                 scope: str = "write") -> tuple[dict, str]:
+    def register(self, name: str, fingerprint: str = "", scope: str = "write",
+                 device_key: str = "") -> tuple[dict, str]:
         scope = scope if scope in DEVICE_SCOPES else "read"
+        key = normalize_device_key(device_key)
         token = new_token()
-        record = {"id": "dev_" + secrets.token_hex(6),
-                  "name": str(name or "设备")[:40],
-                  "fingerprint": str(fingerprint or "")[:128], "scope": scope,
-                  "token_hash": hash_token(token), "created": time.time(),
-                  "last_seen": 0.0, "revoked": False}
+        now = time.time()
         with self._lock:
-            self._devices.append(record)
+            matches = [r for r in self._devices
+                       if key and r.get("device_key") == key
+                       and not r.get("revoked")]
+            if matches:
+                record = max(matches, key=lambda r: float(r.get("created") or 0.0))
+                record["token_hash"] = hash_token(token)
+                record["name"] = str(name or "设备")[:40]
+                record["scope"] = scope
+                record["last_seen"] = now
+                record["rotated"] = now
+            else:
+                record = {"id": "dev_" + secrets.token_hex(6),
+                          "name": str(name or "设备")[:40],
+                          "fingerprint": str(fingerprint or "")[:128], "scope": scope,
+                          "token_hash": hash_token(token), "created": now,
+                          "last_seen": 0.0, "revoked": False, "device_key": key}
+                self._devices.append(record)
             self._save()
         return self._public(record), token
 
     @staticmethod
     def _public(record: dict) -> dict:
-        return {k: v for k, v in record.items() if k != "token_hash"}
+        return {k: v for k, v in record.items()
+                if k not in ("token_hash", "device_key")}
 
     def verify(self, token: str) -> dict | None:
         token = str(token or "")

@@ -10,6 +10,7 @@ import com.mozunitor.app.core.security.SecureClientFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.CookieJar
@@ -30,12 +31,13 @@ sealed interface PairingResult {
 /**
  * 用桌面面板生成的一次性配对码换设备令牌。
  *
- * `POST /api/pair/complete` 只接受 `{code, name, fingerprint}`，不需要管理员会话，
+ * `POST /api/pair/complete` 只接受 `{code, name, fingerprint, device_key}`，不需要管理员会话，
  * 因此手机端不保存、也不传输面板的管理员口令。令牌不写日志。
  */
 class PairingClient(
     private val panel: PanelConfig,
     private val json: Json,
+    private val deviceKeys: DeviceKeySource,
 ) {
 
     init {
@@ -78,7 +80,12 @@ class PairingClient(
         val name = deviceName.trim().ifBlank { DEFAULT_DEVICE_NAME }
         val payload = json.encodeToString(
             PairCompleteRequest.serializer(),
-            PairCompleteRequest(code = code, name = name, fingerprint = panel.certSha256),
+            PairCompleteRequest(
+                code = code,
+                name = name,
+                fingerprint = panel.certSha256,
+                deviceKey = deviceKeys.key(),
+            ),
         )
         val outcome = call("/api/pair/complete", payload)
         if (!outcome.isSuccessful) throw StepFailure(statusError(outcome))
@@ -139,6 +146,7 @@ class PairingClient(
         val code: String,
         val name: String,
         val fingerprint: String,
+        @SerialName("device_key") val deviceKey: String,
     )
 
     @Serializable
