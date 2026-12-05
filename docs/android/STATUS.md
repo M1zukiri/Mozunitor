@@ -1,6 +1,6 @@
 # Android 迁移状态
 
-更新时间：2026-12-05 14:30 +08:00
+更新时间：2026-12-05 15:04 +08:00
 
 - 契约：D1–D6 已批准（`decisions.tsv` 第一行）。
 - 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `6654e87`
@@ -256,6 +256,15 @@
 - 发现列表 UI 缺陷（mid，待修）：候选行把版本号挤进窄列后逐字竖排（`M / o / z / u / n / i / t / o / r / 1.3.15`），
   地址 `<panel>:18543` 被折成 `192.168.56.41:1` + `8543`，指纹 `85ADB9CE` 溢出到列外；
   扫描窗口结束后顶部提示「未发现可添加的面板，可在下方手动输入地址」，但列表里仍有条目（文案与状态不符）。
+
+## 性能与可读性修补（2026-12-05）
+
+- 传输块按客户端区分：`mozunitor/fileshare/protocol.py` 的 `MAX_CHUNK` 改为 4 MiB 且 `FileshareClient.chunk = MAX_CHUNK`（TCP/WebDAV 对端），`mozunitor/fileshare/device_channel.py` 新增 `DEVICE_MAX_CHUNK = 1 MiB`、`DeviceFileshareClient.chunk = DEVICE_MAX_CHUNK`（设备通道单块 1 MiB，base64 后约 1.37 MiB，仍低于请求体 2 MiB 上限）；`sync.py` 的 `_push_file`/`_pull_file`/归档回读改用局部 `chunk = getattr(client, "chunk", CHUNK)`。
+- 续传门槛独立成 `RESUME_MIN = 1 MiB`（`sync.py:24`），与块大小解耦，避免把「是否值得记录分片」和「一次读多大」绑在一起；`tools/fileshare_sync_selftest.py` 的 `FlakyClient` 显式 `chunk = CHUNK` 以保住 1 MiB 粒度的中断/续传用例。
+- 门禁：`fileshare_sync_selftest` 112 PASS / 0 FAIL、`device_sync_selftest` 全部通过（改动后重跑）。
+- 发现列表候选行改为三行：名称 + 版本、地址、指纹各占一行，修掉版本号竖排、地址折行丢字符、指纹溢出卡片三处可读性问题；真机截图核实（`android/.../feature/panels/PanelsScreen.kt`，`temp/ug.png` 三条候选均完整显示）。
+- 提交：`2d5276c perf(fileshare): raise tcp chunk to 4 MiB and keep device chunk at 1 MiB`、`780b380 fix(android): keep discovery candidate rows readable`；APK 13,618,721 B、SHA256 `3681DE140F345168CBEEED1FD9BDFC1FC7194CD516E0E16A7AD6D23BE9DC163F`。
+- 未实测：4 MiB 块在真实 TCP 对端（桌面↔桌面/WebDAV）上的吞吐提升；设备通道仍 1 MiB（受 2 MiB 请求体限制），吞吐未变。
 
 ## 卡点
 
