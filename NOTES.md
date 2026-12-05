@@ -905,4 +905,5 @@
   `STATUS.md` 版本用 blob 级字节替换补齐。推送用 `--force-with-lease`（指定旧值 `5c12780`）。
 - 脱敏后复验：`git log -S` 对地址、口令、路径、用户名均为 0 命中；Android 单测与
   `security_selftest` 在脱敏后的工作树上通过。
+- 随后把 main 快进到同一提交（3489c7e..80f785b，纯 fast-forward、无 merge commit），首页默认分支已显示 1.3.17 与安卓客户端。
 - 仍本地保留：`decisions.tsv`（编排决策日志）与 `docs/PLAN-ANDROID.md`（迁移计划），按约定不入库。
