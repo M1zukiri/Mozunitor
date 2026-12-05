@@ -183,6 +183,37 @@ $k.Close(); Restart-Service WebClient -Force
 
 文件共享的传输、协议与安全边界见 [SPEC-FILESHARE](docs/SPEC-FILESHARE.md)。
 
+## 安卓客户端
+
+`android/` 是手机端，Kotlin + Compose，单 `app` 模块（`com.mozunitor.app`），与桌面端共用一套接口：
+面板发现、TOFU 指纹、只读/管理员会话、服务入口、操作与历史、设备桥与文件同步。
+
+- **添加面板**：自动发现局域网内广播的节点（UDP 38090），点选即预填地址；首次连接按 TOFU 固定
+  证书指纹，与面板「安全」页显示的一致才保存。
+- **登录**：用户名必填，口令可留空——空口令进入只读会话（`scope=read`），写操作按钮禁用；口令
+  正确才是管理员。会话 Cookie 只存在内存。
+- **总览与服务入口**：查看分组服务状态；声明为 `link` 的入口可在应用内 WebView 打开（要求同主机
+  HTTPS），也可按面板开关交给系统浏览器。
+- **操作与历史**：停止 / 重启、自定义 op 表单、最近操作记录；锁冲突时显示服务端原话。
+- **设备桥**：手机作为同步对端与桌面配对，用配对码换 `mozd_` 令牌；共享目录可选应用内部存储或
+  SAF 目录；任务可暂停 / 继续 / 立即同步，冲突集中列在「同步」页；删除记忆来自桌面端归档索引，
+  远端删掉的文件不会被反复推回。
+
+构建需要 JDK 21 与 Android SDK 36：
+
+```powershell
+cd android
+.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --rerun-tasks
+```
+
+不要省略 `--rerun-tasks`：工程放在 `subst` 盘符上时，增量构建可能产出缺类的 dex。发布签名读取
+`android/keystore.properties`（不入库），细节见 [android/README.md](android/README.md)。
+
+验收脚本：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\android_selftest.ps1`，
+自动挑空闲盘符、跑单测与构建、打印 APK 大小与 SHA256。
+
+客户端现状与验收记录在 [docs/android/STATUS.md](docs/android/STATUS.md)。
+
 ## 构建
 
 **便携版 exe**（PyInstaller，需在 Windows 上执行）：
@@ -229,6 +260,7 @@ docs/SPEC-1.2.md          1.2 节点互联与服务接入 SPEC
 docs/SERVICE-INTERFACE.md 服务 interface 契约（Agent 接入用）
 docs/MESH-TUNNEL.md       mesh 隧道使用与排查
 services.example.json     配置模板（含 interface/mesh 示例）
+android/                  安卓客户端（Kotlin + Compose，独立 Gradle 工程）
 ```
 
 ## 许可证
