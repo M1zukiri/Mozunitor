@@ -9,7 +9,7 @@ domains: -
 contexts: -
 -->
 
-Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.16**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）；1.3.15 修正远端删除被同步反复推回的问题，并加同步任务级排除规则；1.3.16 同步读取改为共享句柄、占用按文件退避、删除归档硬链接、暂停按节点对生效。
+Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.17**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）；1.3.15 修正远端删除被同步反复推回的问题，并加同步任务级排除规则；1.3.16 同步读取改为共享句柄、占用按文件退避、删除归档硬链接、暂停按节点对生效；1.3.17 冲突面板分组/筛选/着色 diff + 行内处置（保留当前 / 用副本覆盖当前，覆盖前归档）。
 
 全局基线见 `~/.dsh/AGENTS.md`（第 0 节 profile 取用协议）。本文件只记本项目硬约束与坑；使用说明见 `README.md`，设计依据与实测见 `docs/SPEC.md`，进度见 `NOTES.md`。
 
@@ -80,6 +80,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 归档硬链接只用于删除路径（`archive_copy(..., link=True)`），归档时间写 `.mozu-at` 边车；`archive_entries`/`prune_archive` 读边车，`utime` 硬链接目标会改原文件 mtime。
 - 服务端 `write`/`move`/`delete` 前必须 `protocol._clear_readonly(target)`：Windows 只读目标让 `os.replace`/`os.remove` 报 `WinError 5`，协议回 `E_IO` 后每轮重试都不会好，退避也无效。
 - 协议 `_dispatch` 的 `PermissionError` 只在 `winerror in (32, 33)` 时回 `E_BUSY`，其余（含 5）回 `E_IO`；同步端 `_is_busy_error` 同时认 `FileshareError("E_BUSY")`，不要把 `EACCES` 当占用。
+- 冲突处置只走 `mozunitor/fileshare/conflicts.py`：`targets` 用 realpath 前缀 + 文件名正则挡越界与伪副本；`use_copy` 必须先归档当前文件、清只读位，再 `os.replace`；`keep_current` 先归档副本再删。`POST /api/fileshare/conflict` 的 `root` 只认扫描根 key（`share:<id>` / `sync:<task_id>`），审计写 `fileshare_conflict`。
 - M1K 的开机自启是计划任务，不是启动目录快捷方式：「设置 → 启动」的两个开关只写 `Startup\Mozunitor.lnk`，在 M1K 上切它会建出重复快捷方式、取消也停不掉任务。
 
 ## 保活与节点互联
@@ -106,7 +107,8 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
   真实隧道下同步上传/拉取/删除/冲突）与 `python tools\fileshare_webdav_selftest.py`（假 peer 的代理方法集）、
   `python tools\fileshare_sync_selftest.py`（假 peer 的同步引擎：冲突/归档/只拉取/离线/断点续传/墓碑/排除规则）、
   `python tools\fileshare_snapshot_selftest.py`（快照去重、安全恢复、归档清理、磁盘保护）、
-  `python tools\fileshare_handles_selftest.py`（共享句柄、占用退避、硬链接归档、节点对暂停）；改过 `.ps1`
+  `python tools\fileshare_handles_selftest.py`（共享句柄、占用退避、硬链接归档、节点对暂停）、
+  `python tools\fileshare_conflict_selftest.py`（冲突副本处置：覆盖/保留/只读/越界）；改过 `.ps1`
   再跑 `python tools\check_bom.py`。
   前端改动跑 `python tools\ui_mesh_check.py` 与 `python tools\ui_fileshare_check.py`（Playwright/Edge，
   含 1440×900 与 1280×720 无横向溢出断言）；`mesh_discovery_selftest.py` 覆盖发现→红点→添加设备窗口→

@@ -878,3 +878,18 @@
   （1.41 GB）；Unity 包里名字含 conflict 的 35 个正常文件保留（引擎命名正则只认 `.conflict-<名>-日期`）。
 - 收敛：base 115,043、本机 115,060（余下 17 个全是 `.sync` 元数据）、M1K 115,944（PowerShell 含
   junction）、`base_not_local=0`，两端 conflicts=0，`b1e7c4` 在 idle/scanning 间巡检、无 error。
+
+## 2026-12-05 · 1.3.17：冲突面板重做与行内处置
+
+- 面板按扫描根分组、组内按副本时间倒序；支持搜索与「文本 / 二进制 / 当前文件缺失」筛选；
+  任务行的「冲突 N」改成本机现存副本计数，不再读累计 `stats.conflicts`。
+- diff 改成带新旧行号的着色网格；详情头方向改为「冲突副本 → 当前文件」，避免把 `+` 侧读反。
+- 行内处置走 `POST /api/fileshare/conflict`：`keep_current` 先归档副本再删；`use_copy` 先归档当前文件、
+  清只读位，再用副本原子覆盖。扫描根只认 `share:<id>` / `sync:<task_id>`，动作写 `fileshare_conflict` 审计。
+- 代码：新增 `mozunitor/fileshare/conflicts.py`（路径校验、归档、覆盖/保留）；`_fileshare_conflict_roots`
+  带 `archive_id`；GET 回 `total/truncated`；前端打开面板每 10 s 刷新，关闭即停。
+- 验证：新增 `tools/fileshare_conflict_selftest.py`（12 项，覆盖覆盖/保留/只读/缺失/越界）。
+- 验证：13 个自检全部 exit 0；`ui_fileshare_check.py` 74/74（新增冲突列表、着色差异、行内按钮断言）。
+- 打包：首构建 28,829,375 字节 `5C214680…` 部署后发现 `POST /api/fileshare/conflict` 未登记，
+  `authz` 回 405；补 `authz.py` 路由后重建 **28,830,866 字节 `D35CE467…F6D56F`**，双机部署，
+  `/api/setup/status` 均 1.3.17；M1K 启动又出现两组进程，等 8090 起来后杀掉晚起一组。

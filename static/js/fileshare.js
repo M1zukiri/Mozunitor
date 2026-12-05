@@ -19,8 +19,10 @@ let MOUNT_ERROR = '';   // 最近一次挂载/卸载失败原因
 let SYNC_TARGET = null; // 发起同步任务的远端共享 {peer_id,peer_name,share_id,share_name}
 let SHARE_EDIT_ID = null; // 非空 = 共享表单处于编辑态
 let SNAP = null;        // 快照面板：{id,name,snapshots,loaded,error}
-let CONF = { rows: [], roots: [], error: '', loading: false,
+let CONF = { rows: [], roots: [], error: '', loading: false, truncated: false,
+             total: 0, query: '', filter: 'all', busy: false, actionError: '',
              detail: null, detailError: '', selected: '' };  // 冲突副本面板
+let CONF_TIMER = null;    // 面板打开时的冲突轮询
 let PAIR = null;        // 最近一次配对码 {code,url,fingerprint,expires_at}；只留在页面内存
 let PAIR_ERROR = '';    // 生成配对码失败原因（后端 error 原文）
 let DEVICES = null;     // /api/devices 的设备清单；null = 还没读到
@@ -61,39 +63,167 @@ function accessBadge(access) {
 
 /* ---------------------------------------------------------------- 冲突副本 */
 
+function conflictKey(c) { return `${c.root}|${c.path}`; }
+
+function formatStamp(stamp) {
+  const m = String(stamp || '').match(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/);
+  return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}` : String(stamp || '');
+}
+
 function conflictsHTML() {
   if (CONF.error) {
     return `<div class="empty fs-unavailable">冲突读取失败：${esc(CONF.error)}</div>`;
   }
-  if (CONF.loading) return '<div class="empty">正在扫描冲突副本…</div>';
-  if (!CONF.rows.length) return '<div class="empty">没有冲突副本</div>';
-  return CONF.rows.map((c) => {
-    const orig = c.original_info || {};
-    const info = orig.exists
-      ? `当前文件 ${fmtSize(orig.size)}`
-      : '当前文件不存在';
-    const kind = c.kind === 'binary' ? '二进制' : '文本';
-    const sel = CONF.selected === `${c.root}|${c.path}` ? ' fs-conflict-row--sel' : '';
-    return `<button type="button" class="fs-conflict-row${sel}"
-        data-fs-conflict-root="${esc(c.root)}"
-        data-fs-conflict-path="${esc(c.path)}">
-        <span class="fs-conflict-name">${esc(c.path)}</span>
-        <span class="fs-conflict-meta">${esc(c.root_label)} · 副本 ${fmtSize(c.size)}
-          · ${esc(info)} · ${kind} · ${esc(c.stamp)}</span>
-      </button>`;
+  if (CONF.loading && !CONF.rows.length) return '<div class="empty">正在扫描冲突副本…</div>';
+  const q = CONF.query.trim().toLowerCase();
+  const rows = CONF.rows.filter((c) => {
+    if (CONF.filter === 'text' && c.kind !== 'text') return false;
+    if (CONF.filter === 'binary' && c.kind !== 'binary') return false;
+    if (CONF.filter === 'missing' && (c.original_info || {}).exists !== false) return false;
+    return !q || `${c.path} ${c.root_label}`.toLowerCase().includes(q);
+  });
+  if (!rows.length) {
+    return `<div class="empty">${CONF.rows.length ? '没有匹配的冲突副本' : '没有冲突副本'}</div>`;
+  }
+  const groups = new Map();
+  for (const c of rows) {
+    if (!groups.has(c.root_label)) groups.set(c.root_label, []);
+    groups.get(c.root_label).push(c);
+  }
+  return [...groups.entries()].map(([label, list]) => {
+    list.sort((a, b) => String(b.stamp || '').localeCompare(String(a.stamp || ''))
+      || a.path.localeCompare(b.path));
+    return '<div class="fs-conflict-group"><div class="fs-conflict-group-head">'
+      + `<span>${esc(label)}</span><span class="count">${list.length}</span></div>`
+      + list.map(conflictRowHTML).join('') + '</div>';
   }).join('');
+}
+
+function conflictRowHTML(c) {
+  const orig = c.original_info || {};
+  const missing = orig.exists === false;
+  const kind = c.kind === 'binary' ? '二进制' : '文本';
+  const sel = CONF.selected === conflictKey(c) ? ' fs-conflict-row--sel' : '';
+  const slash = c.path.lastIndexOf('/');
+  const name = slash >= 0 ? c.path.slice(slash + 1) : c.path;
+  const dir = slash >= 0 ? c.path.slice(0, slash) : '';
+  return `<button type="button" class="fs-conflict-row${sel}"
+      data-fs-conflict-root="${esc(c.root)}"
+      data-fs-conflict-path="${esc(c.path)}">
+      <span class="fs-conflict-name">${esc(name)}</span>
+      ${dir ? `<span class="fs-conflict-dir">${esc(dir)}</span>` : ''}
+      <span class="fs-conflict-tags">
+        <span class="badge badge--${c.kind === 'binary' ? 'info' : 'ok'}">${kind}</span>
+        ${missing ? '<span class="badge badge--warning">当前文件缺失</span>' : ''}
+        <span class="badge">${fmtSize(c.size)}</span>
+        <span class="fs-conflict-time">${formatStamp(c.stamp)}</span>
+      </span>
+    </button>`;
+}
+
+function diffHTML(text) {
+  if (!text) return '';
+  let oldNo = 0;
+  let newNo = 0;
+  const out = [];
+  for (const raw of text.split('\n')) {
+    let cls = 'ctx';
+    let on = '';
+    let nn = '';
+    let sign = ' ';
+    let body = raw;
+    const hunk = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunk) {
+      oldNo = Number(hunk[1]);
+      newNo = Number(hunk[2]);
+      cls = 'hunk';
+      body = raw;
+    } else if (raw.startsWith('+++') || raw.startsWith('---')
+               || raw.startsWith('diff ') || raw.startsWith('index ')) {
+      cls = 'meta';
+    } else if (raw.startsWith('+')) {
+      cls = 'add'; sign = '+'; nn = newNo++; body = raw.slice(1);
+    } else if (raw.startsWith('-')) {
+      cls = 'del'; sign = '-'; on = oldNo++; body = raw.slice(1);
+    } else if (raw.startsWith(' ')) {
+      on = oldNo++; nn = newNo++; body = raw.slice(1);
+    }
+    out.push(`<div class="fs-diff-line fs-diff-${cls}">`
+      + `<span class="fs-diff-ln">${on}</span><span class="fs-diff-ln">${nn}</span>`
+      + `<span class="fs-diff-sign">${sign}</span><code>${esc(body)}</code></div>`);
+  }
+  return `<div class="fs-diff">${out.join('')}</div>`;
 }
 
 function conflictDetailHTML() {
   if (CONF.detailError) return `<p class="fs-err">${esc(CONF.detailError)}</p>`;
   const d = CONF.detail;
-  if (!d) return '<div class="empty">点一行查看与当前文件的差异</div>';
+  if (!d) return '<div class="empty">点一行查看副本与当前文件的差异</div>';
+  const exists = !!d.original_exists;
   const head = `<div class="fs-conflict-dhead"><strong>${esc(d.name)}</strong>
-    <span class="hint">当前文件 ${esc(d.original)}（${fmtSize(d.original_size)}）
-      vs 冲突副本（${fmtSize(d.size)}）</span></div>`;
-  if (d.note) return head + `<p class="hint">${esc(d.note)}</p>`;
-  return head + `<pre class="fs-diff">${esc(d.diff || '（没有差异）')}</pre>`
+    <span class="hint">冲突副本（${fmtSize(d.size)}） → 当前文件 ${esc(d.original)}
+      ${exists ? `（${fmtSize(d.original_size)}）` : '（不存在）'}</span></div>`;
+  const actions = `<div class="fs-conflict-actions">
+      <button type="button" class="btn btn-sm btn-primary" data-fs-conflict-act="use_copy"
+        ${CONF.busy ? 'disabled' : ''}>用副本覆盖当前</button>
+      <button type="button" class="btn btn-sm danger" data-fs-conflict-act="keep_current"
+        ${CONF.busy || !exists ? 'disabled' : ''}>保留当前，删除副本</button>
+      <button type="button" class="btn btn-sm" data-fs-conflict-copy>复制路径</button>
+      ${CONF.busy ? '<span class="hint">处理中…</span>' : ''}
+    </div>` + (CONF.actionError ? `<p class="fs-err">${esc(CONF.actionError)}</p>` : '');
+  if (d.note) return head + actions + `<p class="hint">${esc(d.note)}</p>`;
+  return head + actions + diffHTML(d.diff)
     + (d.truncated ? '<p class="hint">差异过长，已截断。</p>' : '');
+}
+
+async function conflictAction(op) {
+  const d = CONF.detail;
+  if (!d || CONF.busy) return;
+  const useCopy = op === 'use_copy';
+  const ok = await askConfirm({
+    title: useCopy ? `用副本覆盖「${d.original}」？` : `删除副本「${d.name}」？`,
+    message: useCopy
+      ? '当前文件先归档到共享归档目录，再用副本内容覆盖。'
+      : '当前文件保留，冲突副本删除；副本先归档。',
+    code: useCopy ? 'FILESHARE_CONFLICT_USE_COPY' : 'FILESHARE_CONFLICT_KEEP_CURRENT',
+    badge: '冲突',
+    detail: useCopy ? '覆盖后不能从面板撤销。' : '需要恢复时到归档目录取回。',
+    ok: useCopy ? '覆盖' : '删除副本',
+    danger: useCopy,
+  });
+  if (!ok) return;
+  CONF.busy = true;
+  CONF.actionError = '';
+  renderConflicts();
+  try {
+    const r = await authFetch('/api/fileshare/conflict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op, root: d.root, path: d.path }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok || body.ok === false) throw new Error(body.error || `HTTP ${r.status}`);
+    toast(useCopy ? '已用副本覆盖当前文件' : '已删除冲突副本');
+    CONF.detail = null;
+    CONF.selected = '';
+    await loadConflicts(true);
+  } catch (e) {
+    CONF.actionError = String(e);
+  } finally {
+    CONF.busy = false;
+    renderConflicts();
+  }
+}
+
+async function copyConflictPath() {
+  const d = CONF.detail;
+  if (!d) return;
+  try {
+    await navigator.clipboard.writeText(d.full_path || d.path);
+    toast('已复制路径');
+  } catch (e) {
+    toast('复制失败，请手动选择路径');
+  }
 }
 
 function renderConflicts() {
@@ -102,7 +232,7 @@ function renderConflicts() {
   const detail = $('#fs-conflict-detail');
   if (detail) detail.innerHTML = conflictDetailHTML();
   const count = $('#fs-conflict-count');
-  if (count) count.textContent = String(CONF.rows.length);
+  if (count) count.textContent = `${CONF.rows.length}${CONF.truncated ? '+' : ''}`;
 }
 
 async function loadConflicts(force = false) {
@@ -116,8 +246,14 @@ async function loadConflicts(force = false) {
     if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
     CONF.rows = Array.isArray(d.conflicts) ? d.conflicts : [];
     CONF.roots = Array.isArray(d.roots) ? d.roots : [];
+    CONF.truncated = !!d.truncated;
+    CONF.total = Number(d.total) || CONF.rows.length;
     if (!force && CONF.rows.length && !CONF.selected) {
       CONF.selected = '';
+    }
+    if (CONF.selected && !CONF.rows.some((c) => conflictKey(c) === CONF.selected)) {
+      CONF.selected = '';
+      CONF.detail = null;
     }
   } catch (e) {
     CONF.error = String(e);
@@ -128,22 +264,41 @@ async function loadConflicts(force = false) {
   }
 }
 
+function stopConflictPoll() {
+  if (CONF_TIMER) {
+    clearInterval(CONF_TIMER);
+    CONF_TIMER = null;
+  }
+}
+
+function startConflictPoll() {
+  stopConflictPoll();
+  CONF_TIMER = setInterval(() => {
+    const section = $('#fs-conflicts');
+    if (section && !section.hidden && !CONF.loading) loadConflicts(true);
+  }, 10000);
+}
+
 async function openConflicts() {
   const section = $('#fs-conflicts');
   if (!section) return;
   section.hidden = false;
   CONF.detail = null;
   CONF.detailError = '';
+  CONF.actionError = '';
   renderConflicts();
+  startConflictPoll();
   await loadConflicts(true);
 }
 
 function closeConflicts() {
   const section = $('#fs-conflicts');
   if (section) section.hidden = true;
+  stopConflictPoll();
   CONF.selected = '';
   CONF.detail = null;
   CONF.detailError = '';
+  CONF.actionError = '';
   renderConflicts();
 }
 
@@ -151,6 +306,7 @@ async function showConflictDetail(root, path) {
   CONF.selected = `${root}|${path}`;
   CONF.detail = null;
   CONF.detailError = '';
+  CONF.actionError = '';
   renderConflicts();
   try {
     const q = `root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`;
@@ -401,7 +557,7 @@ function syncStatsHTML(t) {
   if (st.bytes_in != null || st.bytes_out != null) {
     bits.push(`↓ ${fmtSize(st.bytes_in)} ↑ ${fmtSize(st.bytes_out)}`);
   }
-  if (st.conflicts) bits.push(`冲突 ${esc(st.conflicts)}`);
+  if (st.conflicts) bits.push(`累计冲突 ${esc(st.conflicts)}`);
   if (st.deletes) bits.push(`删除 ${esc(st.deletes)}`);
   return bits.length ? `<div class="fs-task-stats">${bits.join(' · ')}</div>` : '';
 }
@@ -914,7 +1070,7 @@ function skeletonHTML() {
     + '<div id="fs-status"></div>'
     + '<div class="fs-conflict-bar">'
     + '<button type="button" class="btn btn-sm" id="fs-conflicts-open">冲突副本</button>'
-    + '<span class="hint">列出共享与同步目录里由同步产生的 *.conflict-* 副本，可查看与当前文件的文本差异。</span>'
+    + '<span class="hint">列出共享与同步目录里的 *.conflict-* 副本；可查看差异，并选择保留当前或用副本覆盖。</span>'
     + '</div>'
     + '<div class="fs-cols">'
     + '<section class="fs-col">'
@@ -932,8 +1088,16 @@ function skeletonHTML() {
     + '<div class="fs-col-head"><h3>冲突副本</h3><span class="count" id="fs-conflict-count"></span>'
     + '<button type="button" class="btn btn-sm" id="fs-conflicts-refresh">刷新</button>'
     + '<button type="button" class="btn btn-sm" id="fs-conflicts-close">关闭</button></div>'
+    + '<div class="fs-conflict-toolbar">'
+    + '<input type="search" id="fs-conflict-search" placeholder="搜索路径或目录" autocomplete="off" spellcheck="false">'
+    + '<select id="fs-conflict-filter">'
+    + '<option value="all">全部</option><option value="text">文本</option>'
+    + '<option value="binary">二进制</option><option value="missing">当前文件缺失</option></select>'
+    + '<span class="hint">每 10 秒自动刷新</span></div>'
+    + '<div class="fs-conflict-body">'
     + '<div class="fs-conflict-list" id="fs-conflict-list"></div>'
     + '<div class="fs-conflict-detail" id="fs-conflict-detail"></div>'
+    + '</div>'
     + '<p class="fs-msg" id="fs-conflict-msg" role="status"></p>'
     + '</section>'
     + '<section class="fs-snap" id="fs-snap" hidden>'
@@ -1433,6 +1597,9 @@ function onClick(e) {
   if (e.target.closest('#fs-conflicts-open')) return openConflicts();
   if (e.target.closest('#fs-conflicts-close')) return closeConflicts();
   if (e.target.closest('#fs-conflicts-refresh')) return loadConflicts(true);
+  const confAct = e.target.closest('[data-fs-conflict-act]');
+  if (confAct) return conflictAction(confAct.dataset.fsConflictAct);
+  if (e.target.closest('[data-fs-conflict-copy]')) return copyConflictPath();
   const confRow = e.target.closest('[data-fs-conflict-path]');
   if (confRow) {
     return showConflictDetail(confRow.dataset.fsConflictRoot,
@@ -1504,6 +1671,20 @@ export function bindFileshare() {
   if (BOUND) return;
   BOUND = true;
   document.addEventListener('click', onClick);
+  document.addEventListener('input', (e) => {
+    if (!fileshareOpen()) return;
+    if (e.target && e.target.id === 'fs-conflict-search') {
+      CONF.query = e.target.value;
+      renderConflicts();
+    }
+  });
+  document.addEventListener('change', (e) => {
+    if (!fileshareOpen()) return;
+    if (e.target && e.target.id === 'fs-conflict-filter') {
+      CONF.filter = e.target.value;
+      renderConflicts();
+    }
+  });
   document.addEventListener('keydown', (e) => {
     if (!fileshareOpen()) return;
     if (e.key === 'Escape') {

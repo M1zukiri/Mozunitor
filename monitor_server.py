@@ -41,6 +41,7 @@ from mozunitor.mesh.discovery import Discovery, DiscoveryOptions
 from mozunitor.fileshare import limit as fileshare_limit
 from mozunitor.fileshare import sync as fileshare_sync
 from mozunitor.fileshare import sync_peers as fileshare_sync_peers
+from mozunitor.fileshare import conflicts as fileshare_conflicts
 from mozunitor.fileshare import mount as fileshare_mount
 from mozunitor.fileshare import protocol as fileshare_protocol
 from mozunitor.fileshare import webdav as fileshare_webdav
@@ -256,7 +257,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.16"
+SERVER_VERSION = "Mozunitor/1.3.17"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -3507,9 +3508,7 @@ def _fileshare_shares_view() -> list[dict]:
     return rows
 
 
-_CONFLICT_NAME_RE = re.compile(
-    r"^(?P<base>.+?)\.conflict-(?P<label>.+)-(?P<date>\d{8})-(?P<time>\d{6})"
-    r"(?P<ext>\.[^.]*)?$")
+_CONFLICT_NAME_RE = fileshare_conflicts.CONFLICT_NAME_RE
 _CONFLICT_DIFF_LIMIT = 400
 _CONFLICT_DIFF_BYTES = 2 * 1024 * 1024
 
@@ -3518,23 +3517,24 @@ def _fileshare_conflict_roots() -> list[dict]:
     roots: list[dict] = []
     seen: set[str] = set()
 
-    def add(key: str, label: str, kind: str, path: str) -> None:
+    def add(key: str, label: str, kind: str, path: str, archive_id: str = "") -> None:
         if not path or not os.path.isdir(path):
             return
         norm = os.path.normcase(os.path.realpath(path))
         if norm in seen:
             return
         seen.add(norm)
-        roots.append({"key": key, "label": label, "kind": kind, "path": path})
+        roots.append({"key": key, "label": label, "kind": kind, "path": path,
+                      "archive_id": archive_id or key.replace(":", "")})
 
     for share in FILESHARE_STORE.list():
         add(f"s:{share['id']}", str(share.get("name") or share["id"]),
-            "share", str(share.get("path") or ""))
+            "share", str(share.get("path") or ""), str(share["id"]))
     store = FILESHARE_SYNC_STORE
     if store is not None:
         for task in store.list():
             add(f"t:{task['id']}", str(task.get("name") or task["id"]),
-                "sync", str(task.get("local_path") or ""))
+                "sync", str(task.get("local_path") or ""), str(task["id"]))
     return roots
 
 
@@ -3702,6 +3702,7 @@ def _fileshare_conflict_detail(root_key: str, rel: str) -> dict:
         "root": root["key"], "root_label": root["label"], "path": rel,
         "name": name, "original": orig_name, "kind": _fileshare_content_kind(full),
         "size": int(os.path.getsize(full)), "mtime": float(os.path.getmtime(full)),
+        "full_path": full,
         "original_exists": os.path.isfile(orig_full), "original_size": 0,
         "original_mtime": 0.0, "diff": "", "truncated": False, "note": "",
     }
@@ -3734,6 +3735,18 @@ def _fileshare_conflict_detail(root_key: str, rel: str) -> dict:
     if not result["diff"]:
         result["note"] = "两侧内容相同（可能只是时间戳不同）"
     return result
+
+
+def _fileshare_conflict_apply(root_key: str, rel: str, op: str, *,
+                              roots: list[dict] | None = None,
+                              state_dir: str | None = None) -> dict:
+    root = {r["key"]: r for r in (roots if roots is not None else _fileshare_conflict_roots())}.get(str(root_key))
+    if root is None:
+        raise fileshare_protocol.FileshareError("E_NOTFOUND", "没有这个共享或同步目录")
+    return fileshare_conflicts.apply(
+        root["path"], rel, op,
+        archive_id=str(root.get("archive_id") or str(root_key).replace(":", "")),
+        state_dir=state_dir or SECURITY.state_dir)
 
 
 def _fileshare_mount_view() -> dict:
@@ -6016,7 +6029,25 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"ok": False, "error": str(exc)})
             return
         self._send(200, {"ok": True, "roots": roots,
-                         "conflicts": rows, "truncated": truncated})
+                         "conflicts": rows, "total": len(rows),
+                         "truncated": truncated})
+
+    def _handle_fileshare_conflict_post(self, payload: dict) -> None:
+        root = str(payload.get("root") or "")
+        rel = str(payload.get("path") or "")
+        op = str(payload.get("op") or "")
+        try:
+            result = _fileshare_conflict_apply(root, rel, op)
+        except fileshare_protocol.FileshareError as exc:
+            self._send(404 if exc.code == "E_NOTFOUND" else 400,
+                       {"ok": False, "error": exc.message})
+            return
+        except OSError as exc:
+            self._send(500, {"ok": False, "error": f"处理冲突失败：{exc}"})
+            return
+        SECURITY.audit.write("fileshare_conflict", action=op, root=root, path=rel,
+                             ip=self._client_ip())
+        self._send(200, {"ok": True, **result})
 
     def _handle_fileshare_conflict_get(self, query: dict) -> None:
         root = str((query.get("root") or [""])[0])
@@ -6565,6 +6596,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/fileshare/limit":
             self._handle_fileshare_limit()
+            return
+        if path == "/api/fileshare/conflict":
+            self._handle_fileshare_conflict_post(payload)
             return
         if path == "/api/fileshare/sync":
             self._handle_fileshare_sync(payload)

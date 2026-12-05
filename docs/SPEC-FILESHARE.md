@@ -138,8 +138,9 @@
 | `/api/fileshare/limit` | GET / POST | 读取单文件上限；POST 经 UAC 提权写入并重启 WebClient，随后重挂盘符 |
 | `/api/fileshare/sync` | GET / POST | 读取同步任务与进度；POST 做 `add/update/remove/run`（`run` 异步触发；已暂停的任务返回 400，不产生传输） |
 | `/api/fileshare/snapshot` | GET / POST | GET 列快照；POST `create/remove/plan/restore`（restore 需带确认后的 paths） |
-| `/api/fileshare/conflicts` | GET | 扫描本机共享与同步目录，列出 `*.conflict-*` 副本与当前文件元数据 |
+| `/api/fileshare/conflicts` | GET | 扫描本机共享与同步目录，列出 `*.conflict-*` 副本与当前文件元数据（附扫描根、`total`、`truncated`） |
 | `/api/fileshare/conflict` | GET | 单个冲突副本详情：大小/时间/类型与文本 unified diff（二进制或超限给说明） |
+| `/api/fileshare/conflict` | POST | `{root, path, op}`：`keep_current` 删除副本、`use_copy` 用副本覆盖当前（当前先归档）；审计 `fileshare_conflict` |
 
 `/api/fileshare/state` 的响应：
 
@@ -234,8 +235,12 @@
   它不区分「用户删除」与「同步覆盖」，由调用方只对远端已不存在的路径使用来兜底。
 - 只拉取（`mode=pull` 或远端只读）：以远端为准覆盖本地，不上传、不删除远端；远端删除仍传播到本地
   并归档；本地删除在该模式下不处理。切根选 `carry` 时无法上传，改为 `stale`：本地文件保留，不会被上传。
-- 冲突查看：「冲突副本」面板扫描共享与同步目录里的 `*.conflict-*`，列出副本与当前文件的大小/时间，
-  点行按需请求 `/api/fileshare/conflict`，文本文件给 unified diff，二进制或超过 2 MB 只给说明。
+- 冲突查看：「冲突副本」面板扫描共享与同步目录里的 `*.conflict-*`，按扫描根分组、按时间倒序，
+  支持搜索与「文本/二进制/当前文件缺失」筛选；任务行的冲突数改为本机现存副本数（不再是累计统计）。
+  点行按需请求 `/api/fileshare/conflict`，文本文件给带新旧行号的着色 diff，二进制或超过 2 MB 只给说明。
+  行内 `keep_current` 删除副本（副本先归档），`use_copy` 用副本覆盖当前文件（当前文件先归档、清只读位，
+  再原子替换）；两个动作都走 `POST /api/fileshare/conflict` 并写 `fileshare_conflict` 审计。
+  面板打开时每 10 秒刷新，关闭即停。
 - 进度：阶段（scan/pull/push/delete）、done/total、累计字节、粗略速率，随 `/api/fileshare/state`
   的 `sync.tasks[].progress` 上报；`/api/fileshare/sync` 另有 GET 与 `add/update/remove/run`。
 

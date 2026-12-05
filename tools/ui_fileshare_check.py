@@ -531,10 +531,13 @@ def main() -> int:
                       "conflict-demo.conflict-node-a-20260101-000000.txt" in conflict_text,
                       conflict_text[:140])
                 page.locator("#fs-conflict-list .fs-conflict-row").first.click()
-                page.wait_for_selector("#fs-conflict-detail pre.fs-diff", timeout=10000)
-                diff_text = page.inner_text("#fs-conflict-detail pre.fs-diff")
+                page.wait_for_selector("#fs-conflict-detail .fs-diff", timeout=10000)
+                diff_text = page.inner_text("#fs-conflict-detail .fs-diff")
                 check("冲突：差异含当前与旧内容",
                       "current" in diff_text and "old" in diff_text, diff_text[:160])
+                check("冲突：行内处置按钮",
+                      page.locator('#fs-conflict-detail [data-fs-conflict-act="use_copy"]').is_visible()
+                      and page.locator('#fs-conflict-detail [data-fs-conflict-act="keep_current"]').is_visible())
                 page.screenshot(path=str(tmp / "fileshare-conflicts.png"))
                 page.click("#fs-conflicts-close")
                 close_window(page)
