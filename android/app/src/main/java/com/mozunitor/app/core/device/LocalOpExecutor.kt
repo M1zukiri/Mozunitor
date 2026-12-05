@@ -1,5 +1,6 @@
 package com.mozunitor.app.core.device
 
+import android.system.ErrnoException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -11,6 +12,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.nio.file.FileSystemException
 import java.security.MessageDigest
 import java.util.Base64
 
@@ -43,6 +45,36 @@ internal fun pageManifest(
 }
 
 internal const val MANIFEST_PAGE_BUDGET_BYTES = 384 * 1024
+
+/** rename/delete 步骤的占用：桌面端据此退避重试，写入空间的错误不走这里。 */
+internal fun isBusyError(error: Throwable): Boolean {
+    var current: Throwable? = error
+    repeat(MAX_CAUSE_DEPTH) {
+        val cause = current ?: return false
+        when (cause) {
+            is SecurityException -> return true
+            is ErrnoException -> return isBusyErrno(cause.errno)
+            is FileSystemException ->
+                if (cause.reason?.contains("busy", ignoreCase = true) == true) return true
+        }
+        val message = cause.message
+        if (message != null &&
+            (message.contains("Device or resource busy", ignoreCase = true) ||
+                message.contains("Text file busy", ignoreCase = true))
+        ) {
+            return true
+        }
+        current = cause.cause
+    }
+    return false
+}
+
+internal fun isBusyErrno(errno: Int): Boolean = errno == EACCES || errno == EBUSY || errno == ETXTBSY
+
+private const val MAX_CAUSE_DEPTH = 8
+private const val EACCES = 13
+private const val EBUSY = 16
+private const val ETXTBSY = 26
 
 /**
  * 在本地共享根执行 mozf1 子集。错误以 `{ok:false, code, error}` 的 payload 返回，
@@ -97,6 +129,8 @@ class LocalOpExecutor(
         }
     } catch (e: CancellationException) {
         throw e
+    } catch (e: BusyFailure) {
+        fail("E_BUSY", "目标被占用")
     } catch (e: PathRejected) {
         fail(e.code, e.message)
     } catch (e: IllegalArgumentException) {
@@ -211,7 +245,7 @@ class LocalOpExecutor(
         val empty = offset == 0L && total == 0L && body.isEmpty()
         val done = empty || (total > 0 && offset + body.size >= total)
         if (done) {
-            backend.move(part, path)
+            busyGuarded { backend.move(part, path) }
             touch()
         }
         return ok {
@@ -235,7 +269,7 @@ class LocalOpExecutor(
         backend.checkPath(destination)
         if (!backend.isDirectory(parentOf(destination))) return fail("E_NOTFOUND", "目标目录不存在")
         if (backend.isFile(destination)) archiveBefore(destination)
-        backend.move(source, destination)
+        busyGuarded { backend.move(source, destination) }
         touch()
         return ok()
     }
@@ -246,9 +280,10 @@ class LocalOpExecutor(
         if (!backend.exists(path)) return fail("E_NOTFOUND", "路径不存在")
         val file = backend.isFile(path)
         val size = if (file) backend.size(path) ?: 0L else 0L
-        if (file) archiveBefore(path)
-        if (!backend.delete(path)) return fail("E_IO", "删除失败（目录可能非空）")
-        if (file) tombstones?.record(path, System.currentTimeMillis() / 1000, size)
+        val at = System.currentTimeMillis() / 1000
+        if (file) archiveBefore(path, at)
+        if (!busyGuarded { backend.delete(path) }) return fail("E_IO", "删除失败（目录可能非空）")
+        if (file) tombstones?.record(path, at, size)
         touch()
         return ok()
     }
@@ -387,10 +422,10 @@ class LocalOpExecutor(
     }
 
     /** 归档失败不能阻断主操作；取消仍要向上传播。 */
-    private suspend fun archiveBefore(path: String) {
+    private suspend fun archiveBefore(path: String, at: Long? = null) {
         val store = archive ?: return
         try {
-            store.archive(backend, path)
+            store.archive(backend, path, at)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -398,6 +433,17 @@ class LocalOpExecutor(
             currentCoroutineContext().ensureActive()
         }
     }
+
+    private inline fun <T> busyGuarded(block: () -> T): T =
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isBusyError(e)) throw BusyFailure() else throw e
+        }
+
+    private class BusyFailure : RuntimeException()
 
     private fun touch() {
         epoch++

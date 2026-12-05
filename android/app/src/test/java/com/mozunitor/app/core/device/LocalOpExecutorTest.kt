@@ -21,6 +21,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Base64
@@ -605,6 +606,129 @@ class LocalOpExecutorTest {
         val page = store.page(0.0, 0, 10)
         assertEquals(listOf("smoke/a.txt"), page.entries.map { it.path })
         assertEquals(4L, page.entries.single().size)
+    }
+
+    @Test
+    fun `写入目标被占用回 E_BUSY 并保留暂存`() = runBlocking {
+        val executor = busyExecutor(failMove = true)
+        File(tmp.root, "a.txt").writeText("old")
+
+        val reply = executor.execute("write", writeParams("a.txt", 0, 3, "new".toByteArray()))
+
+        assertFailure(reply, "E_BUSY")
+        assertEquals("new", File(tmp.root, "a.txt.mozu-part").readText())
+        assertEquals("old", File(tmp.root, "a.txt").readText())
+    }
+
+    @Test
+    fun `写入空间不足仍是 E_IO`() = runBlocking {
+        val executor = busyExecutor(failWrite = true) { IOException("write failed: No space left on device") }
+
+        val reply = executor.execute("write", writeParams("a.txt", 0, 3, "new".toByteArray()))
+
+        assertFailure(reply, "E_IO")
+    }
+
+    @Test
+    fun `覆盖目标的 SecurityException 回 E_BUSY`() = runBlocking {
+        val executor = busyExecutor(failMove = true) { SecurityException("目标被占用") }
+
+        val reply = executor.execute("write", writeParams("a.txt", 0, 3, "new".toByteArray()))
+
+        assertFailure(reply, "E_BUSY")
+        assertEquals("new", File(tmp.root, "a.txt.mozu-part").readText())
+    }
+
+    @Test
+    fun `删除目标被占用回 E_BUSY`() = runBlocking {
+        val executor = busyExecutor(failDelete = true) { SecurityException("目标被占用") }
+        File(tmp.root, "b.txt").writeText("b")
+
+        val reply = executor.execute("delete", params("b.txt"))
+
+        assertFailure(reply, "E_BUSY")
+        assertTrue(File(tmp.root, "b.txt").exists())
+    }
+
+    @Test
+    fun `改名目标被占用回 E_BUSY`() = runBlocking {
+        val executor = busyExecutor(failMove = true)
+        File(tmp.root, "m.txt").writeText("m")
+
+        val reply = executor.execute("move", params("m.txt", block = { put("to", "n.txt") }))
+
+        assertFailure(reply, "E_BUSY")
+        assertTrue(File(tmp.root, "m.txt").exists())
+        assertFalse(File(tmp.root, "n.txt").exists())
+    }
+
+    @Test
+    fun `创建目录失败仍是 E_IO`() = runBlocking {
+        val executor = busyExecutor(failMkdirs = true) { SecurityException("没有权限") }
+
+        assertFailure(executor.execute("mkdir", params("d")), "E_IO")
+    }
+
+    @Test
+    fun `占用判定只认占用类错误`() {
+        assertTrue(isBusyErrno(13))
+        assertTrue(isBusyErrno(16))
+        assertTrue(isBusyErrno(26))
+        assertFalse(isBusyErrno(5))
+        assertFalse(isBusyErrno(28))
+        assertTrue(isBusyError(IOException("rename failed: Device or resource busy")))
+        assertTrue(isBusyError(IOException("rename failed: Text file busy")))
+        assertFalse(isBusyError(IOException("write failed: No space left on device")))
+        assertFalse(isBusyError(IOException("write failed: I/O error")))
+    }
+
+    private fun busyExecutor(
+        failMove: Boolean = false,
+        failDelete: Boolean = false,
+        failMkdirs: Boolean = false,
+        failWrite: Boolean = false,
+        error: () -> Exception = { IOException("rename failed: Device or resource busy") },
+    ): LocalOpExecutor = LocalOpExecutor(
+        FailingBackend(
+            FileShareBackend(tmp.root),
+            failMove = failMove,
+            failDelete = failDelete,
+            failMkdirs = failMkdirs,
+            failWrite = failWrite,
+            error = error,
+        ),
+        "dev_test000001",
+        "测试节点",
+    )
+
+    private class FailingBackend(
+        private val delegate: ShareBackend,
+        private val failMove: Boolean = false,
+        private val failDelete: Boolean = false,
+        private val failMkdirs: Boolean = false,
+        private val failWrite: Boolean = false,
+        private val error: () -> Exception = { IOException("rename failed: Device or resource busy") },
+    ) : ShareBackend by delegate {
+
+        override fun move(from: String, to: String) {
+            if (failMove) throw error()
+            delegate.move(from, to)
+        }
+
+        override fun delete(relative: String): Boolean {
+            if (failDelete) throw error()
+            return delegate.delete(relative)
+        }
+
+        override fun mkdirs(relative: String): Boolean {
+            if (failMkdirs) throw error()
+            return delegate.mkdirs(relative)
+        }
+
+        override fun writeAt(relative: String, offset: Long, bytes: ByteArray) {
+            if (failWrite) throw error()
+            delegate.writeAt(relative, offset, bytes)
+        }
     }
 
     private fun stateStore(): TombstoneStore =

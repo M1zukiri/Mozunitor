@@ -106,7 +106,7 @@
 - `mkdir` 幂等；同名文件的存在报 `E_IO`。
 - `move` 覆盖已存在的目标，目标目录必须存在。
 - `delete` 只删单层，目录非空时报 `E_IO`。
-- `write`/`move`/`delete` 改动已存在的文件前，先把旧版本归档到应用私有目录 `filesDir/share-archive/<yyyy-MM-dd>/<共享根相对路径>`；归档尽力而为，失败只记日志、主操作照常返回 `ok`，细节见 `docs/android/ARCHIVE.md`。
+- `write`/`move`/`delete` 改动已存在的文件前，先把旧版本归档到应用私有目录 `filesDir/share-archive/<yyyy-MM-dd>/<共享根相对路径>`；归档尽力而为，失败只记日志、主操作照常返回 `ok`，细节见 `docs/android/ARCHIVE.md`。归档时刻写进 `<归档文件>.mozu-at` 边车（epoch 秒）；`delete` 的边车时间与删除记忆的 `at` 用同一个值。
 - `hash` 流式读取 SHA-256，不在内存里整文件加载。
 - `manifest` 递归收集文件，跳过 `.sync` 目录、符号链接与 `.mozu-part`，路径用 `/` 分隔；默认上限 20000 条；结果按实际编码字节截到 384 KiB 以内，被截断时置 `truncated: true`。
 - `manifest_sig` 与 `manifest_page` 共用同一份清单：含目录（目录 `size=0`、`mtime_ns=0`），按 `path` 排序；`sig` 是逐条 `path + NUL + size + NUL + mtime_ns + LF` 的 SHA-256，与桌面端一致；清单缓存 30 秒，本地写操作后立即失效。`manifest_sig` 另返回 `root`（接收根指纹）与 `root_mode`（`carry`/`fresh`，无切根历史时省略）。
@@ -130,7 +130,7 @@
 - 桥启动前校验 `persistedUriPermissions` 与 `DocumentFile.canRead/canWrite`：只有持久化授权确实不在时才清掉选择、提示「目录权限已失效，已回落默认接收目录」；授权还在但 provider 暂时查不到（SD 卡未挂载、provider 刚重启）只回落本次使用并保留选择，提示「所选目录暂时不可用」，等下次启动重试。
 - 切根用 `DeviceBridge.restart()` 停掉旧通道再起新通道：切换是低频动作，op 路径上不必每帧读 DataStore，清单缓存也随新根自然重建；未配对时 `restart()` 是空操作。代价是切换瞬间在途 op 失败，桌面重试即可。
 - 读写走 `ContentResolver.openFileDescriptor` + `ParcelFileDescriptor.AutoCloseInputStream/AutoCloseOutputStream`，按 1 MiB 分块，不整文件读入内存；数据流单一所有者，关闭流即关闭描述符（`truncate` 例外，立即 `close()`）。
-- 覆盖写（`write` 提交与 `move` 覆盖目标）先写 `<目标>.mozu-move-<随机>` 或 `.mozu-part`，成功后才删旧、改名；SAF 没有原子替换，失败可能留下临时文件。
+- 覆盖写（`write` 提交与 `move` 覆盖目标）按「临时件 → 旧目标改名 `<目标>.mozu-bak` → 临时件改名目标 → 删 `.mozu-bak`」替换；任一步失败把 `.mozu-bak` 改回目标名、删除临时件并抛出原异常，不在目标上就地截断。SAF 的 rename 与删除不是同一事务，极端断电可能留下 `.mozu-bak` 或 `.mozu-move-<随机>` 残留。
 
 ### 路径校验
 
@@ -160,7 +160,8 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 | `E_SHAPE` | 参数类型不对、`data` 不是合法 base64 |
 | `E_NOTFOUND` | 路径或目标目录不存在 |
 | `E_LIMIT` | 读写长度、清单条数超限 |
-| `E_IO` | 权限、磁盘、删除非空目录等 IO 失败 |
+| `E_BUSY` | `write` 提交改名、`move`、`delete` 遇到目标被占用（`EACCES` 仅限改名/删除、`EBUSY`/`ETXTBSY`、`Device or resource busy`/`Text file busy`、SAF `SecurityException`）；暂存 `.mozu-part` 保留，桌面按 15 s→5 min 退避重试 |
+| `E_IO` | 权限、磁盘、`ENOSPC`/`EIO`、删除非空目录等 IO 失败；`mkdir` 的 `SecurityException` 也在这里 |
 | `E_OP` | 不在白名单内的 op |
 
 通道级失败：401 或 403 `E_DEVICE` 需要重新配对（本地令牌由 `DeviceBridge` 自动删除），其它 403 只重试、不删令牌；429 只退避；`E_RECONNECT`/`E_NOOP` 属于协议内重试。分片被 400/413 拒绝后不能重发同一片——该 op 的结果已无法按 offset 装配，客户端丢弃剩余分片，桌面侧按超时处理。
@@ -183,6 +184,6 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 - 目录删除不单独记墓碑，目录里的文件在下一轮清单重算时按消失处理。
 - SAF 的 `mtime` 由 provider 上报，部分 provider 精度较低或恒为 0，清单会出现 mtime 抖动；同步侧仍按 size + mtime 判定候选。
 - `move` 优先用 `DocumentsContract.moveDocument`，provider 不支持时退化为流式复制后删除，大文件移动会多一次全量 IO。
-- SAF 侧覆盖写不是原子操作：先写临时名再删旧改名，改名失败可能留下 `.mozu-move-<随机>` 残留文件，需要手动清理。
+- SAF 侧覆盖写分三步（旧目标改名 `.mozu-bak`、临时件改名目标、删备份），rename 与删除不是同一事务；进程在两步之间终止会留下 `.mozu-bak`，改名失败也可能留下 `.mozu-move-<随机>` 残留，需要手动清理。
 - 选择目录后不校验可用空间；空间不足在写入时以 `E_IO` 暴露。
 - 旧版本归档只在手机私有目录保留 30 天，没有恢复入口；过期即删。

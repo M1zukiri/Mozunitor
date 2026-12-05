@@ -75,6 +75,44 @@ internal object SafPaths {
 internal fun temporaryMoveName(target: String, nonce: Long = System.nanoTime()): String =
     "$target.mozu-move-${nonce.toString(36)}"
 
+/**
+ * SAF 覆盖替换的三步：旧目标改名 `.mozu-bak` → 临时件改名目标 → 删备份。
+ * 任一步失败把备份改回目标名并抛原异常；[discardTemp] 只对可丢的副本调用。
+ */
+internal object SafAtomicReplace {
+
+    fun <T> commit(
+        backup: T?,
+        temp: T,
+        targetName: String,
+        backupName: String,
+        rename: (T, String) -> Boolean,
+        delete: (T) -> Boolean,
+        discardTemp: (T) -> Unit = { delete(it) },
+    ) {
+        var backedUp = false
+        var placed = false
+        try {
+            if (backup != null) {
+                if (!rename(backup, backupName)) throw IOException("覆盖目标失败")
+                backedUp = true
+            }
+            if (!rename(temp, targetName)) throw IOException("无法替换目标文件")
+            placed = true
+            if (backup != null && !delete(backup)) throw IOException("删除备份失败")
+        } catch (e: Exception) {
+            if (backedUp && backup != null) {
+                runCatching { if (!rename(backup, targetName)) throw IOException("回滚目标失败") }
+                    .onFailure { e.addSuppressed(it) }
+            }
+            if (!placed) {
+                runCatching { discardTemp(temp) }.onFailure { e.addSuppressed(it) }
+            }
+            throw e
+        }
+    }
+}
+
 internal class SafShareBackend(
     private val context: Context,
     private val treeUri: Uri,
@@ -209,28 +247,43 @@ internal class SafShareBackend(
         }.getOrNull()
         if (moved == null) {
             if (source.isDirectory) throw IOException("移动目录失败")
-            copyAndDelete(source, destinationParent, destinationName)
+            replaceFile(source, existing, destinationParent, destinationName)
             return
         }
         val movedDocument = DocumentFile.fromSingleUri(context, moved) ?: throw IOException("移动失败")
         requireUnderTree(movedDocument)
-        if (existing != null && !existing.delete()) throw IOException("覆盖目标失败")
-        if (movedDocument.name != destinationName && !movedDocument.renameTo(destinationName)) {
+        if (existing != null) {
+            SafAtomicReplace.commit(
+                backup = existing,
+                temp = movedDocument,
+                targetName = destinationName,
+                backupName = destinationName + BACKUP_SUFFIX,
+                rename = { document, name -> document.renameTo(name) },
+                delete = { document -> document.delete() },
+                discardTemp = {},
+            )
+        } else if (movedDocument.name != destinationName && !movedDocument.renameTo(destinationName)) {
             if (movedDocument.isDirectory) throw IOException("重命名失败")
             copyAndDelete(movedDocument, destinationParent, destinationName)
         }
     }
 
-    /** 覆盖已有文件：先写临时名，成功后再删旧、改名，避免中途失败丢掉旧版本。 */
+    /** 覆盖已有文件：临时件 → 旧目标改名 `.mozu-bak` → 临时件改名目标 → 删备份。 */
     private fun replaceFile(
         source: DocumentFile,
-        existing: DocumentFile,
+        existing: DocumentFile?,
         destinationParent: DocumentFile,
         destinationName: String,
     ) {
         val temp = copyInto(source, destinationParent, temporaryMoveName(destinationName))
-        if (!existing.delete()) throw IOException("覆盖目标失败")
-        if (!temp.renameTo(destinationName)) throw IOException("无法替换目标文件")
+        SafAtomicReplace.commit(
+            backup = existing,
+            temp = temp,
+            targetName = destinationName,
+            backupName = destinationName + BACKUP_SUFFIX,
+            rename = { document, name -> document.renameTo(name) },
+            delete = { document -> document.delete() },
+        )
         if (!source.delete()) throw IOException("删除源文件失败")
     }
 
@@ -339,5 +392,6 @@ internal class SafShareBackend(
 
     companion object {
         private const val MIME_TYPE = "application/octet-stream"
+        private const val BACKUP_SUFFIX = ".mozu-bak"
     }
 }
