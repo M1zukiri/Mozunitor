@@ -21,6 +21,7 @@ from pathlib import Path
 from .protocol import FileshareError, SYNC_META_DIR
 
 CHUNK = 1024 * 1024
+RESUME_MIN = 1024 * 1024
 MODES = ("both", "pull")
 PART_SUFFIX = ".mozu-part"
 SCAN_INTERVAL_S = 2.0
@@ -1361,7 +1362,8 @@ class SyncEngine:
                    rel: str = "") -> tuple[int, str]:
         """上传本地文件；返回 (本次新传字节数, 从 0 起传的完整 sha256 或 "")。"""
         start = 0
-        resumable = bool(xfer is not None and rel and size > CHUNK)
+        chunk = int(getattr(client, "chunk", CHUNK) or CHUNK)
+        resumable = bool(xfer is not None and rel and size > RESUME_MIN)
         if resumable:
             record = xfer.get(rel) or {}
             same = (str(record.get("dir") or "") == "up"
@@ -1402,7 +1404,7 @@ class SyncEngine:
             while offset < size:
                 if tid:
                     self._transfer_stop(client, tid, "out", offset - start)
-                block = handle.read(min(CHUNK, size - offset))
+                block = handle.read(min(chunk, size - offset))
                 if not block:
                     raise SyncError("本地文件在同步过程中变短")
                 digest.update(block)
@@ -1425,7 +1427,8 @@ class SyncEngine:
         local_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = local_file.with_name(local_file.name + PART_SUFFIX)
         start = 0
-        resumable = bool(xfer is not None and rel and size > CHUNK)
+        chunk = int(getattr(client, "chunk", CHUNK) or CHUNK)
+        resumable = bool(xfer is not None and rel and size > RESUME_MIN)
         if resumable:
             record = xfer.get(rel) or {}
             same = (str(record.get("dir") or "") == "down"
@@ -1453,7 +1456,7 @@ class SyncEngine:
                 if tid:
                     self._transfer_stop(client, tid, "in", written - start)
                 data, _total, _eof = client.read(share, remote_rel, written,
-                                                 min(CHUNK, size - written))
+                                                 min(chunk, size - written))
                 if not data:
                     raise SyncError("远端文件提前结束")
                 handle.write(data)
@@ -1609,10 +1612,11 @@ class SyncEngine:
                                       f"{target.suffix}")
         share = str(task["share_id"])
         try:
+            chunk = int(getattr(client, "chunk", CHUNK) or CHUNK)
             with open(target, "wb") as handle:
                 offset = 0
                 while True:
-                    data, _total, eof = client.read(share, remote_rel, offset, CHUNK)
+                    data, _total, eof = client.read(share, remote_rel, offset, chunk)
                     if not data:
                         break
                     handle.write(data)

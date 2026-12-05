@@ -18,7 +18,7 @@ from .shares import ShareError, ShareStore
 
 PROTO = 1
 MAX_HEADER = 8 * 1024 * 1024          # 分页清单单页最多 2 万条，头部需放宽
-MAX_CHUNK = 1024 * 1024
+MAX_CHUNK = 4 * 1024 * 1024
 MAX_LIST = 5000
 WRITE_OPS = {"write", "mkdir", "move", "delete"}
 PART_SUFFIX = ".mozu-part"
@@ -533,6 +533,8 @@ def _send(conn: socket.socket, reply: dict, body: bytes = b"") -> bool:
 # ---------------------------------------------------------------- 客户端
 class FileshareClient:
     """复用一条隧道连接；断线自动重连一次。opener(peer) 返回已升级的 socket。"""
+
+    chunk = MAX_CHUNK
 
     def __init__(self, peer: dict, opener, timeout: float = 600.0):
         self.peer = peer

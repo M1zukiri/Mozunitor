@@ -32,6 +32,7 @@ FRAGMENT_BYTES = 512 * 1024
 MAX_RESULT_BYTES = 32 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 512 * 1024
 MAX_OP_BYTES = 2 * 1024 * 1024
+DEVICE_MAX_CHUNK = 1024 * 1024
 MAX_PENDING_OPS = 8
 FINISHED_TTL_S = 120.0
 OP_TIMEOUT_S = 90.0
@@ -330,7 +331,7 @@ class DeviceChannelHub:
                 decoded = base64.b64decode(raw_data.encode("ascii"), validate=True)
             except (ValueError, UnicodeEncodeError):
                 raise ChannelError(400, "E_SHAPE", "data 不是合法 base64") from None
-            if len(decoded) > MAX_CHUNK:
+            if len(decoded) > DEVICE_MAX_CHUNK:
                 raise ChannelError(413, "E_LIMIT", "op 数据块超过 1 MiB")
 
         op = Op(secrets.token_hex(12), method, params, time.time())
@@ -503,6 +504,8 @@ class DeviceFileshareClient:
     （``read`` 的二进制块）。通道级故障映射成 ``E_CONN``，让同步引擎进入等待，
     而不是把一次隧道抖动记成任务失败。
     """
+
+    chunk = DEVICE_MAX_CHUNK
 
     def __init__(self, peer: dict, hub: DeviceChannelHub | None = None,
                  timeout: float = 60.0):

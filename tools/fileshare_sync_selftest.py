@@ -88,6 +88,8 @@ class Ctl:
 class FlakyClient:
     """包装 FileshareClient：按 Ctl 在传输中途抛 OSError。"""
 
+    chunk = CHUNK
+
     def __init__(self, inner: FileshareClient, ctl: Ctl):
         self._inner = inner
         self._ctl = ctl
