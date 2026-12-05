@@ -3,7 +3,7 @@
 ## 基线
 
 - 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
-  当前顶提交 `a6a3231`。
+  当前顶提交 `6654e87`。
 - 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
 - 决策流：`decisions.tsv`（repo 根，不提交）。
 - 每个 PR 独立 worktree：`..\Mozunitor-pr<编号>`，分支 `pr/<编号>`，owner + 两个 verifier。
@@ -40,6 +40,9 @@
 | 117 | `..\Mozunitor-pr117` | `S:` | `owner-pr117` | 已合并（`eec62ee`）；diff 1 High（扫描窗口 3 s < 公告 10 s）+ 1 Medium 已修；gate 未回，模拟器注播全链路已验 |
 | 118 | `..\Mozunitor-pr118` | `T:` | `owner-pr118` | 已合并（`63b2840`）；diff 1 High（大文件复制撞 90 s）+ 2 Medium 已修（硬链接 + 64 MiB 阈值 + 随机临时名 + size 校验） |
 | 119 | `..\Mozunitor-pr119` | `U:` | `owner-pr119` | 已合并（`488a14f`）；diff 3 High 全是文档/注释未同步，已补；32 MiB 也改回帧 |
+| 120 | `..\Mozunitor-pr120` | `T:` | `owner-pr120` | 已合并（`020998f`）；diff PASS（1 Medium 注入缝已由 `0d0f0ad` 修）；真机两轮配对同 id |
+| 121 | `..\Mozunitor-pr121` | `U:` | `owner-pr121` | 已合并（`8918bf9`）；diff 2 High（残留名进清单、placed 后回滚）+ 3 Medium 已修（`25cd88b`） |
+| 122 | `..\Mozunitor-pr122` | `V:` | `owner-pr122` | 已合并（`9840ff7`）；清单缓存 TTL 30 s → 5 s |
 
 ## 环境
 
@@ -124,7 +127,7 @@
 - 后台长轮询耗电未测（mid）。
 - pr-114：切根后桌面 base 不重置会静默删本地文件（模拟器实测 4→3 文件；设备端切根只清自己的墓碑/快照，
   桌面无对应信号；建议 `manifest` 带共享根标识、变化时该轮只建基线不做删除）。
-- pr-114：删除后 30 s 内 `run` 是静默 no-op（清单缓存 TTL 30 s，`stats` 不变、无 error/`waiting_reason`）。
+- pr-114：删除后 5 秒内 `run` 仍可能读旧清单（pr-122 已把 TTL 从 30 s 缩到 5 s），`stats` 不变、无 error/`waiting_reason`；本地写走 `touch()` 立即清缓存。
 - pr-114：`limit=0` 实现当缺省 2000，契约写 1..5000 越界 `E_LIMIT`，需择一改一侧。
 - pr-114：真机端到端一轮已于 2026-11-29 14:29–14:33 补跑（`<phone>:<port>`）：删 `beta.txt` → `deletes:1` 且 `bytes_out` 不变、
   新增 `delta.txt` → `bytes_in:6`；切根复现删除得 `deletes:4`。方案已定 C（切根时询问是否搬运）。

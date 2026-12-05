@@ -1,17 +1,19 @@
 # Android 迁移状态
 
-更新时间：2026-12-04 22:10 +08:00
+更新时间：2026-12-05 14:30 +08:00
 
 - 契约：D1–D6 已批准（`decisions.tsv` 第一行）。
-- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `a6a3231`
-  （代码 `c4a20ad` + pr-109..115 + pr-116/119/118/117 + 两条测试稳定性修复）。
+- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `6654e87`
+  （代码 `c4a20ad` + pr-109..115 + pr-116/119/118/117 + pr-120/121 + 两条测试稳定性修复）。
 - 状态：**8 个单元 PR 与 12 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111/112/113/114/115/116/117/118/119），
   合并后 Python 两条 selftest 与 Android 构建均 exit 0（357 tests）；release 包（R8 + arm64-v8a，1.8 MB，含 SAF）
   已装上真机（Redmi 23054RA19C / Android 15）完成两轮功能验收：面板、登录、总览、服务入口、WebView、
   停止/重启/历史、配对、设备通道、吊销后令牌失效卡片、SAF 接收目录双向同步，全部通过。
   pr-114（桌面端 1.3.15 删除记忆同步到安卓端）已合并，端到端证据来自模拟器与 selftest，真机一轮已补跑（见下节）。
-  pr-115（切根询问 + 桌面重传 + 配对键盘）已合并，模拟器验了两个提交分支，真机 fresh 两轮待补（见缺口）。
-  pr-117（局域网发现 + 只读登录）在模拟器完成注播全链路；真机发现与空口令登录待补（见缺口）。
+  pr-115（切根询问 + 桌面重传 + 配对键盘）已合并，模拟器验了两个提交分支，真机 fresh 两轮与 carry 重传已通过（见下节）。
+  pr-117（局域网发现 + 只读登录）在模拟器完成注播全链路，真机发现与空口令登录 2026-12-05 通过（见下节）。
+  pr-120（设备身份稳定）与 pr-121（桌面 1.3.16 契约对齐：占用分类、归档边车、SAF 原子替换）已合并并合并后复验；
+  pr-122（清单缓存 30 s → 5 s）已合并，真机等 6 s 后 `run` 能拉回手机新增文件。
 
 ## 已合并
 
@@ -36,7 +38,10 @@
 | pr-116 | `c9a6176` | 启动器图标：`static/icon.svg` 离线重出自适应前景（432 px 图层 13 倍，bbox `(125,125)-(307,307)`，外接圆 64.3 dp）+ 五档 legacy 方图 + 圆版硬裁 | 328 tests；Gate 抽屉图标「黑底 + 青绿像素框 + 中央琥珀方块」、`am start -W` 4521 ms |
 | pr-118 | `63b2840` | 覆盖/删除/改名目标前归档到 `filesDir/share-archive/<日期>/<rel>`：同卷硬链接、SAF >64 MiB 跳过、30 天保留、失败不阻断 | 339 tests；65 MiB 硬链接 6 ms、SAF 超限跳过 9 ms、覆盖写端到端 139 ms |
 | pr-119 | `488a14f` | 通道边界：结果 >512 KiB 回 `E_LIMIT` 帧（32 MiB 同）、429 按 `Retry-After`（1–600 s）、普通 403 只重试不删令牌、只有 401 或 `E_DEVICE` 删令牌 | 334 tests（合入后全量 357）；`PAIRING.md`/`CHANNEL.md`/KDoc 同步 |
-| pr-117 | `eec62ee` | 局域网发现（方案 A）：UDP 38090 扫描 11 s（覆盖 10 s 公告周期）、`AnnounceCodec`/`AnnounceTable`/`LanDiscovery`（源地址过滤、30 s 过期、点选只预填）；只读登录（用户名 + 空口令 → `scope=read`） | 357 tests；模拟器 5556 注播全链路 + 空口令请求真实发出 |
+| pr-117 | `eec62ee` | 局域网发现（方案 A）：UDP 38090 扫描 11 s（覆盖 10 s 公告周期）、`AnnounceCodec`/`AnnounceTable`/`LanDiscovery`（源地址过滤、30 s 过期、点选只预填）；只读登录（用户名 + 空口令 → `scope=read`） | 357 tests；模拟器 5556 注播全链路 + 空口令请求真实发出；真机发现与空口令登录 2026-12-05 通过 |
+| pr-120 | `020998f` | 设备身份稳定：`device_key`（32 位 hex，普通 SharedPreferences）随 `pair/complete` 上送，`pairing.register` 同 key 复用 id 只换 token；`_public` 不泄 `token_hash`/`device_key` | 380 tests；`security_selftest` 202 PASS；真机两轮配对同 `dev_f55591d320bf`、`created` 不变、`rotated` 更新 |
+| pr-121 | `8918bf9` | 契约对齐：占用类错误 → `E_BUSY` 且保留 `.mozu-part`；归档边车 `.mozu-at`；SAF 原子替换（`.mozu-part`→改名→删旧，`.mozu-bak` 回滚仅限改名阶段）+ `isInternalName` 过滤 `.mozu-part`/`.mozu-bak`/`.mozu-move-` | 398 tests；`fileshare_sync_selftest` 112 PASS、`device_sync_selftest` 全通过 |
+| pr-122 | `6654e87` | 清单缓存 TTL 30 s → 5 s（`MANIFEST_TTL_MS = 5_000L`，键 `directory + epoch`，`clock` 可注入仅用于清单；`delete` 墓碑仍走墙钟） | 408 tests；真机等 6 s 后 `run` 拉回手机新增文件（`files_in` 0 → 6） |
 
 ## pr-115 切根语义与配对键盘（2026-11-29 15:00–16:05）
 
@@ -98,8 +103,9 @@
   后者挡掉删除后第二轮会把本地独有文件 push 到新根，等于把「静默删除」换成「静默搬运」，语义仍模糊。
   C 需要：`manifest` 响应带共享根标识（现无；`epoch` 是进程内 `private var`，重启归零，需改成持久指纹）；
   切根时由移动端弹出选择；桌面按用户选择决定该轮是「搬运」还是「只对齐新根、不动本地独有文件」。另开单元。
-- 删除后 30 s 内 `run` 是静默 no-op：`LocalOpExecutor.kt:344-362` 的清单缓存 TTL 30 s，`stats` 与上轮相同、无 error 无
-  `waiting_reason`，验收时容易误判「墓碑没生效」。可考虑 `run_now` 时失效缓存或缩短 TTL。
+- 清单缓存 TTL 已由 pr-122 从 30 s 缩到 5 s（`LocalOpExecutor.kt:527` `MANIFEST_TTL_MS = 5_000L`，缓存键仍是
+  `directory + epoch`，`LocalOpExecutor.kt:395-413`）；5 秒内手动 `run` 仍可能读到旧清单，`stats` 与上轮相同、
+  无 error 无 `waiting_reason`，验收时别误判「墓碑没生效」。本地写操作走 `touch()` 立即清缓存，不受 TTL 影响。
 - `limit=0` 实现里当缺省（2000），而契约写 1..5000 越界 `E_LIMIT`；单测按实现断言 → 契约与实现需择一并改一侧。
 - 墓碑 op 的 `cursor` 已钳到 `Int.MAX_VALUE`；`TombstoneStore.page()` 整读整解无缓存（20 万条约 365 ms，`record` 约 706 ms）。
 - 首轮只写快照、不追认历史删除；SAF provider 报 `size=0` 时墓碑大小不符会退回「推送+冲突」；单页只按条数不按字节预算。
@@ -234,10 +240,27 @@
 - 写 cmd 脚本不要把含中文的绝对路径硬编码进文件（UTF-8 写盘被 cmd 按 GBK 解码 → `cd` 失败、进程静默不启动）；
   用 `%~dp0` 推导，脚本存 ASCII。
 
+## 真机验收（2026-12-05，`<phone>:<port>`）
+
+- 包：`--rerun-tasks` 构建的 debug 包 13,618,721 B，SHA256 `940A20CA…2892`；`adb reverse tcp:18543` 后
+  面板地址用 `https://127.0.0.1:18543`（D3 只监听回环，发现给出的 `<panel>:18543` 在手机侧不可达）。
+- 局域网发现：打开「添加面板」后 11 s 内列出 `D3-Live`（`Mozunitor/1.3.15`、`<panel>:18543`、`85ADB9CE`）、
+  `m1zukiri`（1.3.16、`<peer>:8443`）、`<admin>`（1.3.16、`<panel>:8443`）；点选自动预填名称与地址，
+  再点「探测指纹」走真实 TLS 校验，结果与面板一致。
+- 空口令只读登录：用户名 `<admin>` + 口令留空 → 登录页提示「口令留空可只读查看」→ 进入总览；
+  面板卡显示 `已登录 · read`，操作页显示「只读」徽标与「当前会话是只读权限，不能停止或重启服务。」，
+  停止/重启按钮禁用，历史仍可读（16 条）。
+- 设备 id 稳定性（pr-120）：同一台手机连续配对两次（第二次先 `force-stop` 再启动，模拟重启丢内存令牌）→
+  第二次配对码 `6HULDMUA` 交换后 `/api/devices` 仍只有一条 `dev_f55591d320bf`，`created` 保持 `1796450691.5128715`、
+  `rotated` 更新为 `1796450713.5004628` ✓。现场为重建后的 D3（新指纹 `BF:C2:94:…:1E`），面板已删旧建新。
+- 发现列表 UI 缺陷（mid，待修）：候选行把版本号挤进窄列后逐字竖排（`M / o / z / u / n / i / t / o / r / 1.3.15`），
+  地址 `<panel>:18543` 被折成 `192.168.56.41:1` + `8543`，指纹 `85ADB9CE` 溢出到列外；
+  扫描窗口结束后顶部提示「未发现可添加的面板，可在下方手动输入地址」，但列表里仍有条目（文案与状态不符）。
+
 ## 卡点
 
-- 真机端到端（pr-114 删除记忆）待补：`adb connect <phone>:<port>` 在 2026-11-29 03:18 仍
-  `10061 actively refused`（mDNS 仍在广告旧端口）。手机重开无线调试后按「pr-114」小节的做法补跑一轮。
+- 真机端到端（pr-114 删除记忆、pr-115 切根 fresh/carry）已于 2026-11-29 补齐；局域网发现、空口令只读登录
+  与设备 id 稳定性（pr-120）已于 2026-12-05 补齐。剩余待办：发现列表 UI 缺陷。
 - 其余已验收部分无卡点。release 包（含 pr-112/113）已装上真机并完成两轮功能验收（见「真机验收」「pr-113 release 复验」）。
 - 遗留提醒：MIUI 装 release 包要用 `adb push` 到 `/data/local/tmp` 再 `pm install -r -i com.miui.packageinstaller`；
   debug → release 切换必须先 `adb uninstall`；发版构建用 `--rerun-tasks` 并用 `apkanalyzer` 抽查类。
