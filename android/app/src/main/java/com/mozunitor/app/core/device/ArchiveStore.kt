@@ -67,8 +67,15 @@ class ArchiveStore internal constructor(
                     }
                 }
             }
-            File(target.path + SIDECAR_SUFFIX).writeText(archivedAt.toString(), Charsets.US_ASCII)
-            pruneIfDue(archivedAt)
+            val sidecar = File(target.path + SIDECAR_SUFFIX)
+            try {
+                sidecar.writeText(archivedAt.toString(), Charsets.US_ASCII)
+            } catch (e: Exception) {
+                runCatching { Files.deleteIfExists(target.toPath()) }
+                runCatching { Files.deleteIfExists(sidecar.toPath()) }
+                throw e
+            }
+            pruneIfDue()
             true
         } catch (e: CancellationException) {
             throw e
@@ -164,14 +171,14 @@ class ArchiveStore internal constructor(
     private fun partFile(target: File): File =
         File(target.path + TEMP_SUFFIX + "-" + UUID.randomUUID().toString().take(8))
 
-    private fun pruneIfDue(nowEpochSeconds: Long) {
+    private fun pruneIfDue() {
         val now = clock.millis()
         synchronized(pruneLock) {
             val last = lastPruneAt
             if (last != null && now - last < PRUNE_INTERVAL_MS) return
             lastPruneAt = now
         }
-        prune(nowEpochSeconds)
+        prune(now / 1000)
     }
 
     private fun warn(message: String) {

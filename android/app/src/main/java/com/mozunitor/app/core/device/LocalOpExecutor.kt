@@ -12,6 +12,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.nio.file.AccessDeniedException
 import java.nio.file.FileSystemException
 import java.security.MessageDigest
 import java.util.Base64
@@ -47,15 +48,17 @@ internal fun pageManifest(
 internal const val MANIFEST_PAGE_BUDGET_BYTES = 384 * 1024
 
 /** rename/delete 步骤的占用：桌面端据此退避重试，写入空间的错误不走这里。 */
-internal fun isBusyError(error: Throwable): Boolean {
+internal fun isBusyError(error: Throwable, renameOrDelete: Boolean = false): Boolean {
     var current: Throwable? = error
     repeat(MAX_CAUSE_DEPTH) {
         val cause = current ?: return false
         when (cause) {
             is SecurityException -> return true
             is ErrnoException -> return isBusyErrno(cause.errno)
-            is FileSystemException ->
+            is FileSystemException -> {
+                if (renameOrDelete && cause is AccessDeniedException) return true
                 if (cause.reason?.contains("busy", ignoreCase = true) == true) return true
+            }
         }
         val message = cause.message
         if (message != null &&
@@ -245,7 +248,7 @@ class LocalOpExecutor(
         val empty = offset == 0L && total == 0L && body.isEmpty()
         val done = empty || (total > 0 && offset + body.size >= total)
         if (done) {
-            busyGuarded { backend.move(part, path) }
+            busyGuarded(renameOrDelete = true) { backend.move(part, path) }
             touch()
         }
         return ok {
@@ -269,7 +272,7 @@ class LocalOpExecutor(
         backend.checkPath(destination)
         if (!backend.isDirectory(parentOf(destination))) return fail("E_NOTFOUND", "目标目录不存在")
         if (backend.isFile(destination)) archiveBefore(destination)
-        busyGuarded { backend.move(source, destination) }
+        busyGuarded(renameOrDelete = true) { backend.move(source, destination) }
         touch()
         return ok()
     }
@@ -282,7 +285,7 @@ class LocalOpExecutor(
         val size = if (file) backend.size(path) ?: 0L else 0L
         val at = System.currentTimeMillis() / 1000
         if (file) archiveBefore(path, at)
-        if (!busyGuarded { backend.delete(path) }) return fail("E_IO", "删除失败（目录可能非空）")
+        if (!busyGuarded(renameOrDelete = true) { backend.delete(path) }) return fail("E_IO", "删除失败（目录可能非空）")
         if (file) tombstones?.record(path, at, size)
         touch()
         return ok()
@@ -434,13 +437,13 @@ class LocalOpExecutor(
         }
     }
 
-    private inline fun <T> busyGuarded(block: () -> T): T =
+    private inline fun <T> busyGuarded(renameOrDelete: Boolean, block: () -> T): T =
         try {
             block()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (isBusyError(e)) throw BusyFailure() else throw e
+            if (isBusyError(e, renameOrDelete)) throw BusyFailure() else throw e
         }
 
     private class BusyFailure : RuntimeException()

@@ -46,13 +46,13 @@ class SafAtomicReplaceTest {
     }
 
     @Test
-    fun `删除备份失败回滚旧目标`() {
+    fun `删除备份失败时保留新内容与备份`() {
         val tree = FakeTree(mapOf("target.txt" to "old", "tmp" to "new"))
         tree.deleteFails = { name -> name == "target.txt.mozu-bak" }
 
-        assertThrows(IOException::class.java) { tree.commit() }
+        tree.commit()
 
-        assertEquals(mapOf("target.txt" to "old"), tree.files)
+        assertEquals(mapOf("target.txt" to "new", "target.txt.mozu-bak" to "old"), tree.files)
     }
 
     @Test

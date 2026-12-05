@@ -5,6 +5,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -175,9 +176,12 @@ internal class FileShareBackend(private val root: File) : ShareBackend {
 
     override fun delete(relative: String): Boolean {
         val file = resolve(relative)
-        if (!file.exists()) return false
         if (file.isDirectory && file.listFiles()?.isNotEmpty() == true) return false
-        return file.delete()
+        return try {
+            Files.deleteIfExists(file.toPath())
+        } catch (e: DirectoryNotEmptyException) {
+            false
+        }
     }
 
     override fun hash(relative: String): Pair<String, Long>? {

@@ -130,7 +130,7 @@
 - 桥启动前校验 `persistedUriPermissions` 与 `DocumentFile.canRead/canWrite`：只有持久化授权确实不在时才清掉选择、提示「目录权限已失效，已回落默认接收目录」；授权还在但 provider 暂时查不到（SD 卡未挂载、provider 刚重启）只回落本次使用并保留选择，提示「所选目录暂时不可用」，等下次启动重试。
 - 切根用 `DeviceBridge.restart()` 停掉旧通道再起新通道：切换是低频动作，op 路径上不必每帧读 DataStore，清单缓存也随新根自然重建；未配对时 `restart()` 是空操作。代价是切换瞬间在途 op 失败，桌面重试即可。
 - 读写走 `ContentResolver.openFileDescriptor` + `ParcelFileDescriptor.AutoCloseInputStream/AutoCloseOutputStream`，按 1 MiB 分块，不整文件读入内存；数据流单一所有者，关闭流即关闭描述符（`truncate` 例外，立即 `close()`）。
-- 覆盖写（`write` 提交与 `move` 覆盖目标）按「临时件 → 旧目标改名 `<目标>.mozu-bak` → 临时件改名目标 → 删 `.mozu-bak`」替换；任一步失败把 `.mozu-bak` 改回目标名、删除临时件并抛出原异常，不在目标上就地截断。SAF 的 rename 与删除不是同一事务，极端断电可能留下 `.mozu-bak` 或 `.mozu-move-<随机>` 残留。
+- 覆盖写（`write` 提交与 `move` 覆盖目标）按「临时件 → 旧目标改名 `<目标>.mozu-bak` → 临时件改名目标 → 删 `.mozu-bak`」替换；改名阶段失败把 `.mozu-bak` 改回目标名、删除临时件并抛出原异常，不在目标上就地截断。删备份失败时新内容已就位，只记 `Log.w` 并留下 `.mozu-bak`。`.mozu-part`、`.mozu-bak`、`.mozu-move-<随机>` 都不出现在目录列表与清单里。SAF 的 rename 与删除不是同一事务，极端断电可能留下 `.mozu-bak` 或 `.mozu-move-<随机>` 残留。
 
 ### 路径校验
 
@@ -160,7 +160,7 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 | `E_SHAPE` | 参数类型不对、`data` 不是合法 base64 |
 | `E_NOTFOUND` | 路径或目标目录不存在 |
 | `E_LIMIT` | 读写长度、清单条数超限 |
-| `E_BUSY` | `write` 提交改名、`move`、`delete` 遇到目标被占用（`EACCES` 仅限改名/删除、`EBUSY`/`ETXTBSY`、`Device or resource busy`/`Text file busy`、SAF `SecurityException`）；暂存 `.mozu-part` 保留，桌面按 15 s→5 min 退避重试 |
+| `E_BUSY` | `write` 提交改名、`move`、`delete` 遇到目标被占用（`ErrnoException` 的 `EACCES`/`EBUSY`/`ETXTBSY`、本地 `AccessDeniedException`、`Device or resource busy`/`Text file busy`、SAF `SecurityException`）；暂存 `.mozu-part` 保留，桌面按 15 s→5 min 退避重试 |
 | `E_IO` | 权限、磁盘、`ENOSPC`/`EIO`、删除非空目录等 IO 失败；`mkdir` 的 `SecurityException` 也在这里 |
 | `E_OP` | 不在白名单内的 op |
 
@@ -183,7 +183,7 @@ op 执行失败不影响长轮询循环：执行器返回 `{ok:false, code, erro
 - 快照首次建立的那一轮只写快照，不产生墓碑；装包后第一次同步前删掉的文件不会被追认为删除。
 - 目录删除不单独记墓碑，目录里的文件在下一轮清单重算时按消失处理。
 - SAF 的 `mtime` 由 provider 上报，部分 provider 精度较低或恒为 0，清单会出现 mtime 抖动；同步侧仍按 size + mtime 判定候选。
-- `move` 优先用 `DocumentsContract.moveDocument`，provider 不支持时退化为流式复制后删除，大文件移动会多一次全量 IO。
-- SAF 侧覆盖写分三步（旧目标改名 `.mozu-bak`、临时件改名目标、删备份），rename 与删除不是同一事务；进程在两步之间终止会留下 `.mozu-bak`，改名失败也可能留下 `.mozu-move-<随机>` 残留，需要手动清理。
+- `move` 优先用 `DocumentsContract.moveDocument`（目标已存在且源是文件时不调用，直接走三步替换），provider 不支持时退化为流式复制后删除，大文件移动会多一次全量 IO。
+- SAF 侧覆盖写分三步（旧目标改名 `.mozu-bak`、临时件改名目标、删备份），rename 与删除不是同一事务；进程在改名阶段终止会留下 `.mozu-bak`，改名失败也可能留下 `.mozu-move-<随机>` 残留，清单与列表都会过滤这些名字，但残留文件需要手动清理。
 - 选择目录后不校验可用空间；空间不足在写入时以 `E_IO` 暴露。
 - 旧版本归档只在手机私有目录保留 30 天，没有恢复入口；过期即删。

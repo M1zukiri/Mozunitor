@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import java.io.IOException
 import java.security.MessageDigest
@@ -73,11 +74,16 @@ internal object SafPaths {
  */
 /** 覆盖写用的临时名；`.mozu-move-` 前缀便于识别失败后的残留。 */
 internal fun temporaryMoveName(target: String, nonce: Long = System.nanoTime()): String =
-    "$target.mozu-move-${nonce.toString(36)}"
+    "$target$MOVE_MARKER${nonce.toString(36)}"
+
+/** 覆盖替换的中间产物不出现在目录列表与清单里。 */
+internal fun isInternalName(name: String): Boolean =
+    name.endsWith(PART_SUFFIX) || name.endsWith(BACKUP_SUFFIX) || name.contains(MOVE_MARKER)
 
 /**
  * SAF 覆盖替换的三步：旧目标改名 `.mozu-bak` → 临时件改名目标 → 删备份。
- * 任一步失败把备份改回目标名并抛原异常；[discardTemp] 只对可丢的副本调用。
+ * 改名阶段失败把备份改回目标名并抛原异常；[discardTemp] 只对可丢的副本调用。
+ * 删备份失败时新内容已就位，只保留残留备份，不回滚。
  */
 internal object SafAtomicReplace {
 
@@ -99,9 +105,11 @@ internal object SafAtomicReplace {
             }
             if (!rename(temp, targetName)) throw IOException("无法替换目标文件")
             placed = true
-            if (backup != null && !delete(backup)) throw IOException("删除备份失败")
+            if (backup != null && !delete(backup)) {
+                runCatching { Log.w(TAG, "删除备份失败，保留残留 $backupName") }
+            }
         } catch (e: Exception) {
-            if (backedUp && backup != null) {
+            if (backedUp && backup != null && !placed) {
                 runCatching { if (!rename(backup, targetName)) throw IOException("回滚目标失败") }
                     .onFailure { e.addSuppressed(it) }
             }
@@ -144,6 +152,7 @@ internal class SafShareBackend(
             if (entries.size >= limit) break
             requireUnderTree(child)
             val name = child.name ?: continue
+            if (isInternalName(name)) continue
             val isDir = child.isDirectory
             entries += ShareEntry(
                 name = name,
@@ -319,13 +328,13 @@ internal class SafShareBackend(
             for (child in current.listFiles()) {
                 requireUnderTree(child)
                 val name = child.name ?: continue
+                if (isInternalName(name)) continue
                 val path = if (prefix.isEmpty()) name else "$prefix/$name"
                 if (child.isDirectory) {
                     if (name == SYNC_DIR) continue
                     rows += ManifestRow(path, true, 0, 0)
                     walk(child, path)
                 } else {
-                    if (name.endsWith(PART_SUFFIX)) continue
                     rows += ManifestRow(path, false, child.length(), child.lastModified() * NANOS_PER_MILLI)
                 }
             }
@@ -392,6 +401,9 @@ internal class SafShareBackend(
 
     companion object {
         private const val MIME_TYPE = "application/octet-stream"
-        private const val BACKUP_SUFFIX = ".mozu-bak"
     }
 }
+
+private const val TAG = "SafShareBackend"
+private const val BACKUP_SUFFIX = ".mozu-bak"
+private const val MOVE_MARKER = ".mozu-move-"

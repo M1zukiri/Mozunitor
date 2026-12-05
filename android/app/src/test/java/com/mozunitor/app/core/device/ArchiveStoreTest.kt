@@ -146,6 +146,18 @@ class ArchiveStoreTest {
     }
 
     @Test
+    fun `边车写入失败时归档失败并删除归档`() = runBlocking {
+        val store = ArchiveStore(archiveRoot, clock)
+        File(shareRoot, "a.txt").writeText("hello")
+        val dayDir = File(archiveRoot, "2026-12-04").apply { mkdirs() }
+        File(dayDir, "a.txt.mozu-at").mkdirs()
+
+        assertEquals(false, store.archive(FileShareBackend(shareRoot), "a.txt"))
+
+        assertFalse(File(dayDir, "a.txt").exists())
+    }
+
+    @Test
     fun `硬链接归档不改源 mtime`() = runBlocking {
         val store = ArchiveStore(archiveRoot, clock)
         val source = File(shareRoot, "a.txt").apply { writeText("hello") }

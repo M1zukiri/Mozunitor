@@ -22,6 +22,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.nio.file.AccessDeniedException
+import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Base64
@@ -663,6 +665,36 @@ class LocalOpExecutorTest {
     }
 
     @Test
+    fun `覆盖目标的 AccessDenied 回 E_BUSY`() = runBlocking {
+        val executor = busyExecutor(failMove = true) { AccessDeniedException("a.txt") }
+        File(tmp.root, "a.txt").writeText("old")
+
+        val reply = executor.execute("write", writeParams("a.txt", 0, 3, "new".toByteArray()))
+
+        assertFailure(reply, "E_BUSY")
+        assertEquals("old", File(tmp.root, "a.txt").readText())
+    }
+
+    @Test
+    fun `写入被拒绝仍是 E_IO`() = runBlocking {
+        val executor = busyExecutor(failWrite = true) { AccessDeniedException("a.txt") }
+
+        assertFailure(
+            executor.execute("write", writeParams("a.txt", 0, 3, "new".toByteArray())),
+            "E_IO",
+        )
+    }
+
+    @Test
+    fun `删除目标 AccessDenied 回 E_BUSY`() = runBlocking {
+        val executor = busyExecutor(failDelete = true) { AccessDeniedException("b.txt") }
+        File(tmp.root, "b.txt").writeText("b")
+
+        assertFailure(executor.execute("delete", params("b.txt")), "E_BUSY")
+        assertTrue(File(tmp.root, "b.txt").exists())
+    }
+
+    @Test
     fun `创建目录失败仍是 E_IO`() = runBlocking {
         val executor = busyExecutor(failMkdirs = true) { SecurityException("没有权限") }
 
@@ -670,16 +702,28 @@ class LocalOpExecutorTest {
     }
 
     @Test
-    fun `占用判定只认占用类错误`() {
-        assertTrue(isBusyErrno(13))
-        assertTrue(isBusyErrno(16))
-        assertTrue(isBusyErrno(26))
-        assertFalse(isBusyErrno(5))
-        assertFalse(isBusyErrno(28))
-        assertTrue(isBusyError(IOException("rename failed: Device or resource busy")))
-        assertTrue(isBusyError(IOException("rename failed: Text file busy")))
+    fun `占用判定认真实异常形态`() {
+        assertTrue(isBusyError(AccessDeniedException("a.txt"), renameOrDelete = true))
+        assertFalse(isBusyError(AccessDeniedException("a.txt"), renameOrDelete = false))
+        assertTrue(isBusyError(FileSystemException("a.txt", "a.txt", "Device or resource busy")))
+        assertTrue(isBusyError(FileSystemException("a.txt", "a.txt", "Text file busy")))
+        assertTrue(isBusyError(SecurityException("目标被占用")))
         assertFalse(isBusyError(IOException("write failed: No space left on device")))
         assertFalse(isBusyError(IOException("write failed: I/O error")))
+    }
+
+    @Test
+    fun `errno 映射只覆盖改名与占用类`() {
+        val eacces = 13
+        val ebusy = 16
+        val etxtbsy = 26
+        val eio = 5
+        val enospc = 28
+        assertTrue(isBusyErrno(eacces))
+        assertTrue(isBusyErrno(ebusy))
+        assertTrue(isBusyErrno(etxtbsy))
+        assertFalse(isBusyErrno(eio))
+        assertFalse(isBusyErrno(enospc))
     }
 
     private fun busyExecutor(
