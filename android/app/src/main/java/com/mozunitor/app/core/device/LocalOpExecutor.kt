@@ -94,6 +94,7 @@ class LocalOpExecutor(
     private val shareName: String = DEFAULT_SHARE_NAME,
     private val tombstones: TombstoneStore? = null,
     private val archive: ArchiveStore? = null,
+    private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
 
     /** 兼容应用私有目录的调用点与既有测试。 */
@@ -392,7 +393,7 @@ class LocalOpExecutor(
     }
 
     private suspend fun manifestRows(directory: String): List<ManifestRow> {
-        val now = System.currentTimeMillis()
+        val now = clock()
         val cached = manifestCache
         if (cached != null &&
             cached.directory == directory &&
@@ -523,7 +524,7 @@ class LocalOpExecutor(
         const val MANIFEST_LIMIT = 20000
         const val PAGE_LIMIT = 2000
 
-        private const val MANIFEST_TTL_MS = 30_000L
+        internal const val MANIFEST_TTL_MS = 5_000L
         private val EMPTY = ByteArray(0)
     }
 }
