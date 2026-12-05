@@ -18,7 +18,6 @@ import java.io.File
 import java.io.IOException
 import java.time.Clock
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.Base64
@@ -74,6 +73,9 @@ class ArchiveStoreTest {
 
     private fun archived(day: String, path: String): File = File(File(archiveRoot, day), path)
 
+    private fun archiveDayNow(): String =
+        Instant.ofEpochSecond(System.currentTimeMillis() / 1000).atZone(ZoneOffset.UTC).toLocalDate().toString()
+
     @Test
     fun `覆盖写先归档旧版本`() = runBlocking {
         val executor = executor()
@@ -94,7 +96,7 @@ class ArchiveStoreTest {
         assertEquals(true, executor.execute("delete", params("b.bin")).isOk())
 
         assertFalse(File(shareRoot, "b.bin").exists())
-        assertArrayEquals(byteArrayOf(0, 1, 2, 3), archived("2026-12-04", "b.bin").readBytes())
+        assertArrayEquals(byteArrayOf(0, 1, 2, 3), archived(archiveDayNow(), "b.bin").readBytes())
     }
 
     @Test
@@ -133,17 +135,101 @@ class ArchiveStoreTest {
     }
 
     @Test
-    fun `清理早于三十天的日期目录`() {
+    fun `归档写边车记录归档时刻`() = runBlocking {
+        val store = ArchiveStore(archiveRoot, clock)
+        File(shareRoot, "a.txt").writeText("hello")
+
+        assertEquals(true, store.archive(FileShareBackend(shareRoot), "a.txt"))
+
+        val sidecar = File(File(archiveRoot, "2026-12-04"), "a.txt.mozu-at")
+        assertEquals(clock.millis() / 1000, sidecar.readText().trim().toLong())
+    }
+
+    @Test
+    fun `边车写入失败时归档失败并删除归档`() = runBlocking {
+        val store = ArchiveStore(archiveRoot, clock)
+        File(shareRoot, "a.txt").writeText("hello")
+        val dayDir = File(archiveRoot, "2026-12-04").apply { mkdirs() }
+        File(dayDir, "a.txt.mozu-at").mkdirs()
+
+        assertEquals(false, store.archive(FileShareBackend(shareRoot), "a.txt"))
+
+        assertFalse(File(dayDir, "a.txt").exists())
+    }
+
+    @Test
+    fun `硬链接归档不改源 mtime`() = runBlocking {
+        val store = ArchiveStore(archiveRoot, clock)
+        val source = File(shareRoot, "a.txt").apply { writeText("hello") }
+        val fixed = 1_700_000_000_000L
+        assertTrue(source.setLastModified(fixed))
+
+        assertEquals(true, store.archive(FileShareBackend(shareRoot), "a.txt"))
+
+        assertEquals(fixed, source.lastModified())
+        assertEquals(fixed, archived("2026-12-04", "a.txt").lastModified())
+    }
+
+    @Test
+    fun `复制归档保留源 mtime`() = runBlocking {
+        val store = ArchiveStore(archiveRoot, clock)
+        val source = File(shareRoot, "a.txt").apply { writeText("hello") }
+        val fixed = 1_700_000_000_000L
+        assertTrue(source.setLastModified(fixed))
+
+        assertEquals(true, store.archive(CountingReadBackend(FileShareBackend(shareRoot)), "a.txt"))
+
+        assertEquals(fixed, archived("2026-12-04", "a.txt").lastModified())
+        assertEquals(fixed, source.lastModified())
+    }
+
+    @Test
+    fun `删除时边车与墓碑用同一时间`() = runBlocking {
+        val tombstones = TombstoneStore(File(shareRoot, ".sync/pr114-state"))
+        val executor = LocalOpExecutor(
+            backend = FileShareBackend(shareRoot),
+            nodeId = "dev_test000001",
+            nodeName = "测试节点",
+            tombstones = tombstones,
+            archive = ArchiveStore(archiveRoot, clock),
+        )
+        executor.execute("write", writeParams("d.txt", 0, 2, "dd".toByteArray()))
+
+        assertEquals(true, executor.execute("delete", params("d.txt")).isOk())
+
+        val at = tombstones.page(0.0, 0, 10).entries.single { it.path == "d.txt" }.at
+        val day = Instant.ofEpochSecond(at).atZone(ZoneOffset.UTC).toLocalDate().toString()
+        assertEquals(at.toString(), File(File(archiveRoot, day), "d.txt.mozu-at").readText())
+    }
+
+    @Test
+    fun `清理按边车时间删除过期归档`() {
+        val now = Instant.parse("2026-12-04T09:00:00Z").epochSecond
+        val day = 24L * 60 * 60
         val old = File(archiveRoot, "2026-11-03").apply { mkdirs() }
         File(old, "a.txt").writeText("old")
+        File(old, "a.txt.mozu-at").writeText((now - 31 * day).toString())
+        val oldDayFresh = File(archiveRoot, "2026-10-01").apply { mkdirs() }
+        File(oldDayFresh, "kept.txt").writeText("kept")
+        File(oldDayFresh, "kept.txt.mozu-at").writeText((now - day).toString())
+        File(oldDayFresh, "orphan.txt.mozu-at").writeText(now.toString())
         val edge = File(archiveRoot, "2026-11-04").apply { mkdirs() }
         File(edge, "b.txt").writeText("edge")
+        File(edge, "b.txt.mozu-at").writeText((now - 29 * day).toString())
+        val legacy = File(archiveRoot, "2026-11-01").apply { mkdirs() }
+        File(legacy, "legacy.txt").writeText("legacy")
+        File(legacy, "legacy.txt").setLastModified((now - 40 * day) * 1000)
         val notes = File(archiveRoot, "notes").apply { mkdirs() }
 
-        ArchiveStore(archiveRoot, clock).prune(LocalDate.parse("2026-12-04").toEpochDay())
+        ArchiveStore(archiveRoot, clock).prune(now)
 
-        assertFalse(old.exists())
+        assertFalse(File(old, "a.txt").exists())
+        assertFalse(File(old, "a.txt.mozu-at").exists())
+        assertFalse("空日期目录应删除", old.exists())
+        assertTrue(File(oldDayFresh, "kept.txt").exists())
+        assertFalse("孤儿边车应删除", File(oldDayFresh, "orphan.txt.mozu-at").exists())
         assertTrue(File(edge, "b.txt").exists())
+        assertFalse("无边车按文件 mtime 兜底", File(legacy, "legacy.txt").exists())
         assertTrue(notes.exists())
     }
 
