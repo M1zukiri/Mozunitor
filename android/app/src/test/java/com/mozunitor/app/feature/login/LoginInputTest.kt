@@ -14,6 +14,6 @@ class LoginInputTest {
 
     @Test
     fun `用户名非空且口令为空时允许提交`() {
-        assertNull(loginInputError("<admin>"))
+        assertNull(loginInputError("admin"))
     }
 }

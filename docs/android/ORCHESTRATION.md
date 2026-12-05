@@ -2,7 +2,7 @@
 
 ## 基线
 
-- 源仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
+- 源仓库：`<repo>`，分支 `feat/1.2-mesh`，起始提交 `5c12780`，
   当前顶提交 `6654e87`。
 - 计划：`docs/PLAN-ANDROID.md`（本地不提交），契约 D1–D6 已获用户批准（见 `decisions.tsv` 第一行）。
 - 决策流：`decisions.tsv`（repo 根，不提交）。
@@ -46,8 +46,8 @@
 
 ## 环境
 
-- JDK 21：`***REMOVED***\.jdks\jdk21.0.13_1`（Corretto 21.0.13.1）。
-- Android SDK：`***REMOVED***\AppData\Local\Android\Sdk`（build-tools 36.0.0、platforms 35/36）。
+- JDK 21：`<jdk21>`（Corretto 21.0.13.1）。
+- Android SDK：`<android-sdk>`（build-tools 36.0.0、platforms 35/36）。
 - emulator：37.3.10；system image `system-images;android-36;google_apis;x86_64` rev 7；AVD `mozu36`。
 - 下载源：腾讯镜像 `https://mirrors.cloud.tencent.com/AndroidSDK/`（dl.google.com 约 320 KB/s、api.adoptium.net 约 65 KB/s 均不可用）。
 - WHPX：`emulator -accel-check` 报 `WHPX(10.0.26100) is installed and usable`，无需重启。

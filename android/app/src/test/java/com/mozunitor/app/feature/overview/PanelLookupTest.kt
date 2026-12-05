@@ -10,7 +10,7 @@ class PanelLookupTest {
         id = "d3",
         name = "D3",
         baseUrl = "https://127.0.0.1:18543",
-        username = "<admin>",
+        username = "admin",
         certSha256 = "ab".repeat(32),
     )
 

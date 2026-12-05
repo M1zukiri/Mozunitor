@@ -17,8 +17,8 @@ junction 到纯 ASCII 路径（`New-Item -ItemType Junction -Path C:\mz117 -Targ
 再从 `C:\mz117` 构建；`subst` 盘符在部分机器上仍会被 Gradle 解析回物理路径。
 
 ```powershell
-$env:JAVA_HOME='***REMOVED***\.jdks\jdk21.0.13_1'
-$env:ANDROID_HOME='***REMOVED***\AppData\Local\Android\Sdk'
+$env:JAVA_HOME='<jdk21>'
+$env:ANDROID_HOME='<android-sdk>'
 ***REMOVED***\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
 ```
 

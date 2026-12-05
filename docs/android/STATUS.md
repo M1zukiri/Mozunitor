@@ -3,7 +3,7 @@
 更新时间：2026-12-05 15:04 +08:00
 
 - 契约：D1–D6 已批准（`decisions.tsv` 第一行）。
-- 主仓库：`***REMOVED***\Desktop\兴趣\Mozunitor`，分支 `feat/1.2-mesh`，顶提交 `6654e87`
+- 主仓库：`<repo>`，分支 `feat/1.2-mesh`，顶提交 `6654e87`
   （代码 `c4a20ad` + pr-109..115 + pr-116/119/118/117 + pr-120/121 + 两条测试稳定性修复）。
 - 状态：**8 个单元 PR 与 12 个补丁单元全部合并**（101/105/102/106/103/104/106b/107/108/109/110/111/112/113/114/115/116/117/118/119），
   合并后 Python 两条 selftest 与 Android 构建均 exit 0（357 tests）；release 包（R8 + arm64-v8a，1.8 MB，含 SAF）
@@ -214,7 +214,7 @@
 
 ## 环境
 
-- JDK 21：`***REMOVED***\.jdks\jdk21.0.13_1`；`ANDROID_HOME=***REMOVED***\AppData\Local\Android\Sdk`；
+- JDK 21：`<jdk21>`；`ANDROID_HOME=<android-sdk>`；
   emulator 37.3.10、system image `android-36;google_apis;x86_64` rev 7、AVD `mozu36`；WHPX 可用。
 - 模拟器 `emulator-5554`（API 36，无窗口）：同一时刻只给一个单元用；装包互相覆盖，不要 `pm clear`。
 - 真机 `<phone>:<port>`（无线调试，Redmi 23054RA19C / Android 15 / arm64-v8a / 1080x2460），
@@ -254,7 +254,7 @@
   第二次配对码 `6HULDMUA` 交换后 `/api/devices` 仍只有一条 `dev_f55591d320bf`，`created` 保持 `1796450691.5128715`、
   `rotated` 更新为 `1796450713.5004628` ✓。现场为重建后的 D3（新指纹 `BF:C2:94:…:1E`），面板已删旧建新。
 - 发现列表 UI 缺陷（mid，待修）：候选行把版本号挤进窄列后逐字竖排（`M / o / z / u / n / i / t / o / r / 1.3.15`），
-  地址 `<panel>:18543` 被折成 `192.168.56.41:1` + `8543`，指纹 `85ADB9CE` 溢出到列外；
+  地址 `<panel>:18543` 被折成 `<panel>:1` + `8543`，指纹 `85ADB9CE` 溢出到列外；
   扫描窗口结束后顶部提示「未发现可添加的面板，可在下方手动输入地址」，但列表里仍有条目（文案与状态不符）。
 
 ## 性能与可读性修补（2026-12-05）

@@ -61,8 +61,8 @@
 ## 测试
 
 ```powershell
-$env:JAVA_HOME='***REMOVED***\.jdks\jdk21.0.13_1'
-$env:ANDROID_HOME='***REMOVED***\AppData\Local\Android\Sdk'
+$env:JAVA_HOME='<jdk21>'
+$env:ANDROID_HOME='<android-sdk>'
 ***REMOVED***\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
 ```
 

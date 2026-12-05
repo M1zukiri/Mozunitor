@@ -38,7 +38,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 ## Android 客户端
 
 - `android/` 是 Kotlin（Compose M3 + Navigation + ViewModel/StateFlow）客户端，单 `app` 模块、包名 `com.mozunitor.app`，手写 `AppContainer` 注入，不引 Hilt/Koin。
-- 构建：`JAVA_HOME` 指向 JDK 21（`***REMOVED***\.jdks\jdk21.0.13_1`）、`ANDROID_HOME` 指向 SDK；**工程路径含中文时 Gradle 8.13 的 test worker 会 ClassNotFoundException**，一律 `subst <盘符>: <worktree>` 后从盘符的 `android` 目录构建。
+- 构建：`JAVA_HOME` 指向 JDK 21（`<jdk21>`）、`ANDROID_HOME` 指向 SDK；**工程路径含中文时 Gradle 8.13 的 test worker 会 ClassNotFoundException**，一律 `subst <盘符>: <worktree>` 后从盘符的 `android` 目录构建。
 - 每个面板一套 `OkHttpClient` + `CookieJar`；登录后非安全方法带 `X-Mozunitor-CSRF`；401 清会话、403 分 CSRF/权限、409 是重启锁。
 - TLS 只认 TOFU SHA-256 叶子指纹：`/api/security` 的指纹在 `network.tls_fingerprint`（**不是顶层**），首次确认后写 DataStore，指纹变化一律拒绝。
 - WebView 只允许「HTTPS + 与面板同 host」在主框架内导航（不看端口，`fwd_port` 转发页要用）；Basic Auth 与 SSL 放行按端口全等；退出页面清 Cookie 与 WebStorage。
@@ -133,3 +133,82 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 `docs/SPEC-FILESHARE.md` 管文件共享、WebDAV 映射与同步；
 `docs/SERVICE-INTERFACE.md` 管服务 interface 契约与示例；`docs/MESH-TUNNEL.md` 管 mesh 隧道使用与排查；
 `docs/MIGRATION-1.1.md` 管 1.0 → 1.1 升级；`NOTES.md` 按日期追加进度与历史；本文件管硬约束与坑。
+
+<!-- BEGIN inline: stacks/python.md#deps sha=c81709bc -->
+## 依赖
+
+- **标准库优先**。加第三方依赖前先问：这件事非得在依赖里做吗。能一个包解决就不要两个。
+- 依赖声明要么 `requirements.txt`，要么 `pyproject.toml`，不要两套并存。
+- 中文 Windows 上 `requirements.txt` 必须带 **UTF-8 BOM**：旧 pip 按 locale 的 GBK 解码，
+  中文注释会让 `pip install -r` 直接崩在 `UnicodeDecodeError`。
+- 依赖树小的项目，`requirements.txt` 里只写直接依赖与最低版本，不锁全量传递依赖。
+<!-- END inline: stacks/python.md#deps -->
+
+<!-- BEGIN inline: stacks/python.md#editable-install sha=9388827c -->
+## 可编辑安装与版本
+
+用 `src` 布局 + `pyproject.toml` 的项目，本地安装走可编辑模式：
+
+```bash
+pip install -e ".[dev]"
+```
+
+- 依赖分 `dependencies` 与 `[project.optional-dependencies].dev`，测试工具只进 dev 组。
+- 不要用 `pip install -e .` 省略 extras，否则 pytest 等开发依赖缺失。
+- 不要靠 `PYTHONPATH` 拼路径暴露开发入口。
+- Python 版本下限写进项目文档（如 `>= 3.11`），不要靠「本机能跑」。
+<!-- END inline: stacks/python.md#editable-install -->
+
+<!-- BEGIN inline: stacks/python.md#code-conventions sha=507ed624 -->
+## 代码约定
+
+- 路径一律 `pathlib.Path`，不要用字符串拼 `\`；读外部数据时用绝对路径。
+- 日志用 `logging.getLogger(__name__)`，不要 `print` 打生产路径。
+- 命名：函数与变量 `snake_case`、类 `PascalCase`、模块级常量 `UPPER_SNAKE_CASE`。
+- 数据结构默认 `@dataclass(frozen=True, slots=True)`；确需可变语义时才用普通 `@dataclass`。
+- 外部数据路径暴露为可覆盖的字段（构造参数或 dataclass 字段），测试通过覆盖路径注入，
+  不要在模块顶层写死。
+<!-- END inline: stacks/python.md#code-conventions -->
+
+<!-- BEGIN inline: stacks/python.md#error-handling sha=0ee13135 -->
+## 错误处理
+
+三档分明，不要混用：
+
+1. **解析器遇未知输入** → `warn` 并继续（容忍未知前缀、保留原始行），不要 crash。
+2. **运行时数据缺失** → 抛带明确信息的异常，不要返回 `None` 让调用方猜。
+3. **空输入** → 返回 `[]` 或空结构，不抛异常。
+<!-- END inline: stacks/python.md#error-handling -->
+
+<!-- BEGIN inline: stacks/python.md#docs sha=98461e28 -->
+## 文档
+
+- 对外 API 的 docstring 用 reStructuredText 风格（`:param:` / `:returns:` / `:raises:`），
+  可用英文书写（面向行业惯例）；面向本项目的代码注释仍用中文。这个分工要在项目文档里写明，
+  否则会被全局「注释用中文」一刀切。
+- 模块内用 `Responsibility` / `Implementation outline` / `Edge cases` 三段说明契约。
+<!-- END inline: stacks/python.md#docs -->
+
+<!-- BEGIN inline: stacks/python.md#format-test sha=3140882f -->
+## 格式化与测试
+
+- 格式化 `black` + `flake8`（或项目既有等价物）；不要两套风格并存。
+- 测试用 `pytest`，不要自造测试框架。
+- 有 `--test` 或 `--self-check` 类入口的，要能脱离主流程单独跑。
+<!-- END inline: stacks/python.md#format-test -->
+
+<!-- BEGIN inline: stacks/python.md#directml-dll sha=d8a1e29e -->
+## DirectML 与原生 DLL
+
+onnxruntime-directml 依赖仓库根目录或同级的 CUDA / cuDNN `*.dll`。换机器或重装环境后先确认 DLL 齐全，再排查推理报错。
+
+CPU 与 GPU 两条推理路径要同时维护：改识别参数或后处理时两边都验证。只测一条路径等于没测。
+<!-- END inline: stacks/python.md#directml-dll -->
+
+<!-- BEGIN inline: stacks/python.md#safe-print sha=04b59974 -->
+## 控制台输出的编码兜底
+
+Windows 下 Python 的 `sys.stdout.encoding` 默认是控制台代码页（如 cp936）。中文路径或非 GBK 字符会直接抛 `UnicodeEncodeError`。
+
+统一走一个 `safe_print` 封装，在进程启动时显式设置输出编码，不要在每处 `print` 前单独处理。
+<!-- END inline: stacks/python.md#safe-print -->
