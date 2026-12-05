@@ -874,3 +874,7 @@
 - 结果：`b1e7c4` 越过只读对象，`state=idle`、error 空、files=181,019、deletes=24,335。
 - 坑：M1K 面板启动期间看护进程会再拉起一份，出现 4 个 `Mozunitor` 进程（两组实例）；
   需等 8090 起来后按启动时间杀掉晚起的一组，否则两个实例都会跑同步引擎。
+- 清理镜像残留：删除本机 258 个冲突副本 + 8 个 `.mozu-part`（1.42 GB）、M1K 258 个冲突副本
+  （1.41 GB）；Unity 包里名字含 conflict 的 35 个正常文件保留（引擎命名正则只认 `.conflict-<名>-日期`）。
+- 收敛：base 115,043、本机 115,060（余下 17 个全是 `.sync` 元数据）、M1K 115,944（PowerShell 含
+  junction）、`base_not_local=0`，两端 conflicts=0，`b1e7c4` 在 idle/scanning 间巡检、无 error。
