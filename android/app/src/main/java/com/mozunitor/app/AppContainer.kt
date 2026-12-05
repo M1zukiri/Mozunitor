@@ -4,6 +4,7 @@ import android.content.Context
 import com.mozunitor.app.core.auth.CredentialStore
 import com.mozunitor.app.core.device.ArchiveStore
 import com.mozunitor.app.core.device.DeviceBridge
+import com.mozunitor.app.core.device.DeviceKeyStore
 import com.mozunitor.app.core.device.DeviceTokenStore
 import com.mozunitor.app.core.device.ShareRootStore
 import com.mozunitor.app.core.device.TombstoneStore
@@ -39,6 +40,9 @@ class AppContainer(context: Context) {
 
     /** 设备令牌存储；内部加密存储延迟到第一次读取时创建，创建发生在 IO 线程。 */
     val deviceTokens: DeviceTokenStore = DeviceTokenStore(appContext, json)
+
+    /** 长期设备标识：重复配对时让服务端复用同一设备 id。 */
+    val deviceKeys: DeviceKeyStore = DeviceKeyStore(appContext)
 
     /** 接收目录选择：默认应用私有目录，可由用户改成 SAF 文档树。 */
     val shareRoots: ShareRootStore = ShareRootStore(appContext)

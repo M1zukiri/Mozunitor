@@ -120,7 +120,8 @@ class PairViewModel(
 
         _ui.update { it.copy(pairing = true, error = null, message = null) }
         viewModelScope.launch {
-            val result = PairingClient(panel, container.json).pair(state.code, state.deviceName)
+            val result = PairingClient(panel, container.json, container.deviceKeys)
+                .pair(state.code, state.deviceName)
             when (result) {
                 is PairingResult.Success -> {
                     withContext(Dispatchers.IO) { store.save(result.credentials) }

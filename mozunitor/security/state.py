@@ -432,7 +432,8 @@ class SecurityState:
         return {"code": code, "expires_at": expires, "ttl_s": self.pair_codes.ttl_s}
 
     def complete_pairing(self, code: str, name: str, fingerprint: str = "",
-                         *, client_ip: str, ua: str = "") -> tuple[dict, str]:
+                         *, device_key: str = "", client_ip: str,
+                         ua: str = "") -> tuple[dict, str]:
         key = f"pair:{client_ip}"
         allowed, wait = self.limiter.allow(key)
         if not allowed:
@@ -441,7 +442,8 @@ class SecurityState:
             self.limiter.fail(key)
             self.audit.write("pair_failed", ip=client_ip, ua=ua)
             raise AuthError(403, "配对码不正确或已过期")
-        device, token = self.devices.register(name, fingerprint=fingerprint, scope="write")
+        device, token = self.devices.register(name, fingerprint=fingerprint, scope="write",
+                                              device_key=device_key)
         self.limiter.success(key)
         self.audit.write("pair_completed", ip=client_ip, ua=ua, device=device["id"])
         return device, token

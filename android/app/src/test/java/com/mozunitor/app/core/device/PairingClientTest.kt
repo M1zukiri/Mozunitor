@@ -6,6 +6,8 @@ import com.mozunitor.app.core.security.TlsFingerprint
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -77,7 +79,24 @@ class PairingClientTest {
         )
     }.toString()
 
-    private fun client(): PairingClient = PairingClient(panel, json)
+    private fun client(): PairingClient =
+        PairingClient(panel, json, DeviceKeySource { DEVICE_KEY })
+
+    @Test
+    fun `配对请求带 device_key 且多次调用保持不变`() = runBlocking {
+        val keys = DeviceKeySource { DEVICE_KEY }
+        server.enqueue(jsonResponse(completeBody()))
+        server.enqueue(jsonResponse(completeBody()))
+
+        val client = PairingClient(panel, json, keys)
+        client.pair("abcd2345", "测试机")
+        client.pair("abcd2345", "测试机")
+
+        val first = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        val second = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        assertEquals(DEVICE_KEY, first.getValue("device_key").jsonPrimitive.content)
+        assertEquals(first.getValue("device_key"), second.getValue("device_key"))
+    }
 
     @Test
     fun `配对码换令牌成功并发出 complete 请求`() = runBlocking {
@@ -140,7 +159,8 @@ class PairingClientTest {
     fun `服务端证书与固定指纹不一致时返回 PinMismatch`() = runBlocking {
         val wrong = panel.copy(certSha256 = "0".repeat(64))
 
-        val result = PairingClient(wrong, json).pair("abcd2345", "测试机")
+        val result = PairingClient(wrong, json, DeviceKeySource { DEVICE_KEY })
+            .pair("abcd2345", "测试机")
 
         assertTrue(result is PairingResult.Failure)
         val failure = result as PairingResult.Failure
@@ -195,5 +215,9 @@ class PairingClientTest {
 
         assertTrue(result is PairingResult.Failure)
         assertTrue((result as PairingResult.Failure).error is ApiError.Server)
+    }
+
+    private companion object {
+        const val DEVICE_KEY = "0123456789abcdef0123456789abcdef"
     }
 }

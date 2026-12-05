@@ -6,13 +6,13 @@
 
 - 面板已固定 TLS 指纹（`PanelConfig.certSha256`）。配对复用固定连接，不再做一次 TOFU；没有指纹的面板直接拒绝配对。
 - 手机不登录管理面、不保存管理员口令。配对码由管理员在桌面侧生成：文件共享页「配对设备」区块的「生成配对码」，显示配对码、面板地址与证书指纹；有效期 5 分钟、一次性使用。
-- 面板地址走 `PanelUrl` 的根路径规则。`pair/start` 要求 admin 会话与 CSRF，只由桌面调用；`pair/complete` 在服务端声明为 `listener=network`、不需要会话，手机从网络入口调用，body 只带 `code`、`name`、`fingerprint`。
+- 面板地址走 `PanelUrl` 的根路径规则。`pair/start` 要求 admin 会话与 CSRF，只由桌面调用；`pair/complete` 在服务端声明为 `listener=network`、不需要会话，手机从网络入口调用，body 只带 `code`、`name`、`fingerprint`、`device_key`。
 
 ## 配对流程
 
 | 步骤 | 请求 | 使用的响应字段 |
 | --- | --- | --- |
-| 完成 | `POST /api/pair/complete`，`{"code","name","fingerprint"}` | `device.id`、`device.name`、`token` |
+| 完成 | `POST /api/pair/complete`，`{"code","name","fingerprint","device_key"}` | `device.id`、`device.name`、`token` |
 
 `PairingClient` 用固定指纹新建一条无 Cookie 的短连接，完成配对后即丢弃。
 
@@ -23,6 +23,13 @@
 - 设备名去空白，空值回落到「Android 设备」。
 - 成功后先把 `DeviceCredentials` 写入令牌存储，再启动通道；界面提示「配对成功，设备令牌已加密保存」（Keystore 不可用时提示只能保存在内存中）。
 
+## 设备身份
+
+- `device_key` 是手机首次配对时生成的 32 位十六进制串，存在普通 `SharedPreferences`（文件名 `mozunitor_device_key`）；之后每次配对沿用同一个值。它不是秘密，也不是认证凭据。
+- 服务端把 `device_key` 截到 64 位、只接受 `[A-Za-z0-9_-]`，非法字符按空串处理。同一 `device_key` 命中未吊销记录时复用该 `dev_…`：更新令牌哈希、设备名、scope、`last_seen` 与 `rotated`，id 不变，令牌照旧每次轮换；命中多条取 `created` 最大的一条。没有 `device_key` 或值为空时每次配对新建设备记录，行为与旧客户端一致。
+- `device_key` 只存在于服务端设备记录与配对请求里，`GET /api/devices` 与配对响应都不返回它。
+- 老任务不迁移：历史任务的 `peer_id` 不会自动改绑到复用的设备 id，需要在桌面重建任务。
+- 同一台手机重装 App 会丢掉 `device_key`，重新配对得到新的设备 id，这是预期行为。
 
 ## 设备令牌
 
