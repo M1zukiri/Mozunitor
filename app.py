@@ -31,25 +31,26 @@ import pystray
 import webview
 
 from mozunitor import branding
+from mozunitor import paths
 from mozunitor import __version__ as VERSION
 from mozunitor import prefs as app_prefs
 from mozunitor.security import elevate as elevate_mod
 
-FROZEN = getattr(sys, "frozen", False)
-ROOT = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
-STATE_DIR = ROOT / ".state"
-LOG_DIR = ROOT / "logs"
+FROZEN = paths.FROZEN
+ROOT = paths.program_dir()
+STATE_DIR = paths.state_dir()
+LOG_DIR = paths.log_dir()
 IPC_FILE = STATE_DIR / "app-ipc.json"
 APP_LOG = LOG_DIR / "app.out"
 APP_LOG_MAX_BYTES = 4 * 1024 * 1024
 # WebView2 的缓存与本地存储不属于业务状态，别跟着备份/分发走。
-LOCAL_APPDATA = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-WEBVIEW_DIR = Path(LOCAL_APPDATA) / "Mozunitor" / "webview"
+WEBVIEW_DIR = paths.webview_dir()
 ICON_FILE = STATE_DIR / "mozunitor.ico"
 
 # 互斥量名可用 MOZU_MUTEX 覆盖：验收脚本要在真实应用正跑着的时候也能起隔离实例，
 # 否则它会撞上那个实例、走「唤起已有窗口」分支然后自己退出（实测就是这样假失败两项）。
-MUTEX_NAME = os.environ.get("MOZU_MUTEX") or "Local\\MozunitorApp"
+# 开发实例默认另用一把锁，避免挡住已安装版本。
+MUTEX_NAME = paths.mutex_name()
 ERROR_ALREADY_EXISTS = 183
 TITLE = "Mozunitor"
 # 开机自启带这个参数：只进托盘，且不抢已有实例的窗口。

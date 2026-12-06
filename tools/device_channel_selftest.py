@@ -565,6 +565,7 @@ def test_real_server(tmp: Path) -> None:
     env = dict(os.environ)
     env.update({
         "MOZU_CONFIG": str(cfg),
+        "MOZU_DATA_DIR": str(tmp),
         "MOZU_STATE_DIR": str(state),
         "MOZU_LAUNCH_TOKEN": "TESTLAUNCH",
         "MOZU_ACTION_LOG": str(tmp / "actions.jsonl"),
@@ -623,9 +624,9 @@ def test_real_server(tmp: Path) -> None:
               code == 200 and token.startswith("mozd_") and bool(device_id),
               f"{code} mozd_*** len={len(token)}")
         auth = {"Authorization": "Bearer " + token}
-        # 审计落 <ROOT>/logs/security.jsonl（RAM 只存哈希，事件不含令牌）；
+        # 审计落 <DATA_DIR>/logs/security.jsonl（RAM 只存哈希，事件不含令牌）；
         # 先记下偏移，只断言本轮通道请求写入的尾部。
-        audit_log = ROOT / "logs" / "security.jsonl"
+        audit_log = tmp / "logs" / "security.jsonl"
         audit_off = audit_log.stat().st_size if audit_log.is_file() else 0
 
         # 413 在读 body 之前就发出，客户端若还往已关闭的 socket 写体会被 RST；

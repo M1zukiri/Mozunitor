@@ -907,3 +907,38 @@
   `security_selftest` 在脱敏后的工作树上通过。
 - 随后把 main 快进到同一提交（3489c7e..80f785b，纯 fast-forward、无 merge commit），首页默认分支已显示 1.3.17 与安卓客户端。
 - 仍本地保留：`decisions.tsv`（编排决策日志）与 `docs/PLAN-ANDROID.md`（迁移计划），按约定不入库。
+
+## 2026-12-06 · 1.3.18：开发与生产分离
+
+- 目标：源码目录只放代码与测试；运行时数据、构建产物、生产安装互不混用。
+- 路径：新增 `mozunitor/paths.py`，统一 `program_dir()` / `data_dir()` / `state_dir()` / `log_dir()` /
+  `config_path()` / `webview_dir()` / `mutex_name()`。冻结运行 `DATA_DIR` = exe 目录；源码运行 =
+  `%LOCALAPPDATA%\Mozunitor\dev`；`MOZU_DATA_DIR` 可整体改根，`MOZU_STATE_DIR`/`MOZU_LOG_DIR`/
+  `MOZU_CONFIG`/`MOZU_WEBVIEW_DIR`/`MOZU_MUTEX` 单项覆盖。开发互斥量 `Local\MozunitorApp-dev`，
+  默认端口 8199，可与生产 8090 同时运行。
+- 安全状态：`SecurityState` 增加 `data_dir`，审计写 `DATA_DIR\logs\security.jsonl`；token、凭据、
+  会话密钥都按 `DATA_DIR` 解析；`fileshare/limit.py` 的状态目录判断委托 `paths`。
+- 迁移：把源码树的 `services.json`、`.state`、`logs` 复制到 `%LOCALAPPDATA%\Mozunitor\dev`，
+  删掉陈旧的 `app-ipc.json`，开发配置端口改 8199。开发实例启动后 8199 返回
+  `Mozunitor/1.3.18`，源码树的 `.state`/`logs`/`services.json` mtime 与大小不变。
+- 构建：新增 `tools/build.py`，产物 `..\Mozunitor-build\dist\Mozunitor-1.3.18.exe` 与 `sha256.txt`，
+  中间文件在 `work/`、`spec/`、`meta/`。首构建 **28,852,014 字节，SHA256
+  `CAB776C8CE0B8A85F1B6D7970FB5EA9808590F5E96B4C1EDD90F2549A1F04B99`**。
+- 部署：新增 `tools/deploy.py`，经 IPC 停实例、当前 exe 改名为 `Mozunitor-1.3.17.exe` 作回滚点、
+  复制并校验 SHA256、写 `VERSION.txt`；`--prune` 把其余 18 个历史 exe 移入 `archive\`。
+  本机生产已升到 1.3.18，8090 返回 `Mozunitor/1.3.18`；M1K 仍是 1.3.17。
+- 测试：`security_selftest`、`security_http_selftest`、`service_interface_selftest`、
+  `app_shell_selftest`、`paths_selftest`、`ui_fileshare_check`（74）、`fileshare_sync_selftest`（112）、
+  `fileshare_snapshot_selftest`（56）、`fileshare_webdav_selftest`（35）、`fileshare_handles_selftest`（24）、
+  `fileshare_conflict_selftest`、`device_channel_selftest`、`device_sync_api_selftest` 全部 exit 0。
+  `device_channel_selftest` 与 `device_sync_api_selftest` 原先读 `ROOT/logs/security.jsonl`，数据目录
+  改根后读不到，均已改为 `tmp/logs/security.jsonl`。
+- 清理：经用户确认后删除源码树的 `.state`、`logs`、`services.json`、`dist`、`build`、
+  `Mozunitor.spec`、`tempcheck_account_mesh.log` 与全部 `__pycache__`，以及整个 `temp/`
+  （2148 个文件 / 917.6 MB）。源码树现在只留代码、测试与文档；`decisions.tsv`、
+  `docs/PLAN-ANDROID.md` 保留。
+- 坑：本机 FlexNet 的 `bned.exe`（父进程 `lmgrd.exe`）长期占用 8341，`mesh_selftest` 与
+  `mesh_discovery_selftest` 会假失败（`WinError 10013` / 实例起不来）；用临时副本把端口改到
+  8741/8742 与 8751/8752 后两者均全 PASS。生产 mesh 隧道还会占 8091，开发端口因此选 8199。
+- 坑：新 exe 首次启动在 `prepare_state_dir` 收紧 ACL 时会等 `icacls` 超时 60 s（本机历史同样存在），
+  IPC 与 8090 会晚约 3 分钟就绪，不是启动失败。

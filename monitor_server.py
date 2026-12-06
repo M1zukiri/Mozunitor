@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from mozunitor import paths
 from mozunitor import tls as mtls
 from mozunitor.net.listeners import (NetworkConfig, NetworkConfigError, NetworkServer,
                                      default_bind, ensure_allowed, ip_in_cidrs,
@@ -54,10 +55,11 @@ from mozunitor.services import contract
 from pathlib import Path
 
 # 便携版（PyInstaller）里代码与静态资源在临时解包目录，可写状态要落在 exe 旁边。
-FROZEN = getattr(sys, "frozen", False)
+FROZEN = paths.FROZEN
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+APP_DIR = paths.program_dir()
 ROOT = APP_DIR
+DATA_DIR = paths.data_dir()
 TOOLS = BUNDLE_DIR / "tools"
 STATIC = BUNDLE_DIR / "static"
 
@@ -66,7 +68,7 @@ SSH = r"C:\WINDOWS\System32\OpenSSH\ssh.exe"
 
 # 配置路径可用 MOZU_CONFIG 覆盖：验收脚本要在隔离实例上把整个应用跑起来，
 # 不能拿真实 services.json 去改端口、更不能碰真实服务。
-CFG_PATH = Path(os.environ.get("MOZU_CONFIG") or (ROOT / "services.json"))
+CFG_PATH = paths.config_path()
 if not CFG_PATH.exists():
     _example = BUNDLE_DIR / "services.example.json"
     if _example.exists():
@@ -248,7 +250,7 @@ MESH_LOCK = threading.RLock()
 # 1.1.0 起 Handler 不再自己判“回环免鉴权”，一切经 SecurityState.authorize()。
 _SECURITY_CFG = CFG.get("security") or {}
 SECURITY = SecurityState(
-    ROOT, port=LOCAL_PORT, net_host=LOCAL_HOST, net_port=NETWORK_CFG.port,
+    ROOT, data_dir=DATA_DIR, port=LOCAL_PORT, net_host=LOCAL_HOST, net_port=NETWORK_CFG.port,
     network=NETWORK_CFG,
     ttl_s=int(_SECURITY_CFG.get("session_ttl_s", 1800)),
     max_age_s=int(_SECURITY_CFG.get("session_max_age_s", 2592000)),
@@ -257,7 +259,7 @@ SECURITY = SecurityState(
     lockout_s=int(_SECURITY_CFG.get("lockout_s", 300)),
 )
 MESH_PORTS_PATH = SECURITY.state_dir / "mesh" / "ports.json"
-SERVER_VERSION = "Mozunitor/1.3.17"
+SERVER_VERSION = "Mozunitor/1.3.18"
 
 # 1.3 文件共享：共享声明、本机 WebDAV 代理与盘符映射；隧道内协议见 mozunitor/fileshare。
 FILESHARE_DIR: Path = SECURITY.state_dir / "fileshare"
@@ -298,7 +300,7 @@ KEEP_CHOICES = ("5m", "30m", "1h", -1)   # -1 表示永久，直到手动卸载
 LLMDEPLOY = Path(os.environ.get("MOZU_LLMDEPLOY") or r"C:\LLMdeploy")
 RAG_SRC = LLMDEPLOY / "rag_server.py"
 RAG_URL = os.environ.get("MOZU_RAG_URL") or "http://127.0.0.1:8000"
-CALIB_OUT = ROOT / "logs" / "calibration.json"
+CALIB_OUT = paths.log_dir() / "calibration.json"
 RAG_STEPS = (
     ("阈值标定", r"tools\calibrate_thresholds.py", ("--url", RAG_URL, "--out", str(CALIB_OUT))),
     ("路由 check B", r"tools\route_check.py", ("--url", RAG_URL)),
@@ -784,7 +786,7 @@ STATE = State()
 _RESTART_LOCK = threading.Lock()          # 同一时刻只允许一个重启任务
 KEEPALIVE: dict[str, dict] = {}           # 各被保活服务的运行状态，见 keepalive_state()
 
-ACTION_LOG = Path(os.environ.get("MOZU_ACTION_LOG") or (ROOT / "logs" / "actions.jsonl"))
+ACTION_LOG = Path(os.environ.get("MOZU_ACTION_LOG") or (paths.log_dir() / "actions.jsonl"))
 
 
 class _JobIoCounters(ctypes.Structure):
@@ -4752,7 +4754,13 @@ def _verify_worker(svc: dict | None = None) -> None:
 # ---------------------------------------------------------------- 访问控制
 
 ACCESS = CFG.get("access") or {}
-TOKENS_FILE = ROOT / ACCESS.get("tokens_file", ".state/access-tokens.json")
+# 配置里的相对路径按可写数据根解析；没配时与安全状态同目录。
+if ACCESS.get("tokens_file"):
+    TOKENS_FILE = Path(ACCESS["tokens_file"])
+    if not TOKENS_FILE.is_absolute():
+        TOKENS_FILE = DATA_DIR / TOKENS_FILE
+else:
+    TOKENS_FILE = SECURITY.state_dir / "access-tokens.json"
 TOKEN_KINDS = ("lan", "tailscale", "mesh")
 AUTH_COOKIE = "mozunitor_token"
 
@@ -4802,8 +4810,8 @@ TOKENS: dict = {}
 # 匹配不上 —— 这是互认的前提，也决定了这个值的强度就等于密码本身。文件按 0600
 # 保存，与 access-tokens.json 同一级别。
 
-CRED_FILE = ROOT / ".state" / "credentials.json"
-SESSION_SECRET_FILE = ROOT / ".state" / "session-secret"
+CRED_FILE = SECURITY.state_dir / "credentials.json"
+SESSION_SECRET_FILE = SECURITY.state_dir / "session-secret"
 SESSION_COOKIE = "mozunitor_session"
 SESSION_MAX_AGE = 2592000          # 会话有效期(秒)，与旧 cookie 一致
 PEER_TIME_WINDOW = 60              # 节点间证明的时间戳容差(秒)

@@ -56,6 +56,7 @@ class AuthResult:
 @dataclass
 class SecurityState:
     root: Path
+    data_dir: Path | None = None
     port: int = 8090
     net_host: str = "127.0.0.1"
     net_port: int = 8443
@@ -83,8 +84,9 @@ class SecurityState:
 
     def __post_init__(self) -> None:
         self.root = Path(self.root)
+        self.data_dir = Path(self.data_dir or self.root)
         env_state = os.environ.get("MOZU_STATE_DIR")
-        self.state_dir = Path(env_state) if env_state else (self.root / ".state")
+        self.state_dir = Path(env_state) if env_state else (self.data_dir / ".state")
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.identity = NodeIdentity(self.state_dir).ensure()
         self.local_token = LocalToken(self.state_dir / "local-token")
@@ -104,7 +106,7 @@ class SecurityState:
         self.limiter = AttemptLimiter(window_s=self.login_window_s,
                                       max_failures=self.login_max_failures,
                                       lockout_s=self.lockout_s, clock=self.clock)
-        self.audit = AuditLog(self.root / "logs" / "security.jsonl")
+        self.audit = AuditLog(self.data_dir / "logs" / "security.jsonl")
         self._load_state()
         self.launch_token = os.environ.get("MOZU_LAUNCH_TOKEN") or random_token(32)
 

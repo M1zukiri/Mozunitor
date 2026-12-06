@@ -14,6 +14,8 @@ import sys
 import time
 from pathlib import Path
 
+from mozunitor import paths
+
 try:
     import winreg
 except ImportError:                      # 非 Windows 上只用于单测导入
@@ -111,9 +113,7 @@ def restart_webclient() -> tuple[bool, str]:
 
 # ---------------------------------------------------------------- 提权子进程
 def default_state_dir() -> Path:
-    frozen = getattr(sys, "frozen", False)
-    root = Path(sys.executable).resolve().parent if frozen else Path(__file__).resolve().parents[2]
-    return Path(os.environ.get("MOZU_STATE_DIR") or (root / ".state"))
+    return paths.state_dir()
 
 
 def status_path(state_dir: Path | None = None) -> Path:

@@ -89,7 +89,7 @@ class Client:
 
 
 def main() -> int:
-    print("=== security http selftest (1.3.17 check) ===")
+    print("=== security http selftest (1.3.18 check) ===")
     tmp = Path(tempfile.mkdtemp(prefix="mozu-p2-"))
     cfg = tmp / "services.json"
     state = tmp / "state"
@@ -97,6 +97,7 @@ def main() -> int:
     env = dict(os.environ)
     env.update({
         "MOZU_CONFIG": str(cfg),
+        "MOZU_DATA_DIR": str(tmp),
         "MOZU_STATE_DIR": str(state),
         "MOZU_LAUNCH_TOKEN": LAUNCH,
         "MOZU_ACTION_LOG": str(tmp / "actions.jsonl"),
@@ -418,7 +419,8 @@ def main() -> int:
                          encoding="utf-8")
         state_b = tmp_b / "state"
         env_b = dict(env)
-        env_b.update({"MOZU_CONFIG": str(cfg_b), "MOZU_STATE_DIR": str(state_b),
+        env_b.update({"MOZU_CONFIG": str(cfg_b), "MOZU_DATA_DIR": str(tmp_b),
+                      "MOZU_STATE_DIR": str(state_b),
                       "MOZU_LAUNCH_TOKEN": "BLAUNCH",
                       "MOZU_ACTION_LOG": str(tmp_b / "actions.jsonl")})
         proc_b = subprocess.Popen([sys.executable, "-u", str(ROOT / "monitor_server.py")],

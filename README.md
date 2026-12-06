@@ -16,6 +16,8 @@
   Agent 可按 `docs/SERVICE-INTERFACE.md` 直接改配置，不需要中间层。
 - **文件共享（1.3.0）**：共享目录经同一条 mesh 隧道映射成本机 `Z:` 盘，任意应用可直接选目录；
   支持双向同步（冲突副本、断点续传、离线自动等待）、共享级定时快照与归档，恢复前列完整名单。
+- **开发与生产隔离（1.3.18）**：便携版数据留在 exe 旁边；源码运行的数据落到
+  `%LOCALAPPDATA%\Mozunitor\dev`，构建产物落到仓库同级 `Mozunitor-build\`，源码树不再被运行时文件污染。
 - **机器 → 级别 → 服务**：`core` 异常红色横幅并自动展开，`normal` 只给组头计数，`optional`
   不统计在线、默认折叠。
 - **真操作**：重启 / 终止 / 打开服务入口 / 查看服务自己声明的面板；动作写入
@@ -39,6 +41,8 @@
 | --- | --- |
 | `Mozunitor-1.1.5-portable.exe` | 最近一版发布资产；1.2.0 与 1.3.0 从源码运行或按「构建」一节自行生成 |
 
+> 1.3.18 把开发与生产彻底分开：源码运行的数据移到 `%LOCALAPPDATA%\Mozunitor\dev`，构建与部署改走
+> `tools\build.py` / `tools\deploy.py`，产物落仓库同级 `Mozunitor-build`；便携版仍把数据放在 exe 旁边。
 > 1.3.17 重做冲突面板：按目录分组、搜索与筛选、带行号的着色 diff，并可在面板内「保留当前」
 > 或「用副本覆盖当前」（覆盖前归档当前文件）；任务行冲突数改为本机现存计数。
 > 1.3.16 是本仓库前一版源码：同步读取本地文件改为共享读句柄（Windows 下其它应用可同时改名/删除/写入），
@@ -60,11 +64,15 @@
 
 ```powershell
 python -m pip install -r requirements.txt
-copy services.example.json services.json   # 首次
 python app.py
 ```
 
-浏览器打开 <http://127.0.0.1:8090/>；托盘图标在任务栏溢出区，**双击**它才打开面板（单击不响应，
+首次运行会自动在 `%LOCALAPPDATA%\Mozunitor\dev` 生成 `services.json`（来自
+`services.example.json`）、`.state\` 与 `logs\`，不需要往仓库根复制配置。开发实例默认监听
+<http://127.0.0.1:8199/>，互斥量为 `Local\MozunitorApp-dev`，可与生产实例（8090）同时运行；
+源码目录里不会再出现 `.state\`、`logs\`、`services.json`。
+
+浏览器打开 <http://127.0.0.1:8199/>；托盘图标在任务栏溢出区，**双击**它才打开面板（单击不响应，
 避免误触），关窗口只是收进托盘，后端与对端互联继续工作。开机自启与「后台启动」在
 **设置 → 启动**：自启写成启动目录里的 `Mozunitor.lnk`，后台启动时只进托盘、不弹窗口。
 
@@ -73,6 +81,16 @@ python app.py
 ```powershell
 python monitor_server.py
 ```
+
+## 数据目录
+
+| 运行方式 | 数据目录 | 说明 |
+| --- | --- | --- |
+| 便携版 exe | exe 所在目录 | `services.json`、`.state\`、`logs\` 跟着 exe 走，换机复制整个目录即可 |
+| 源码运行 | `%LOCALAPPDATA%\Mozunitor\dev` | 与生产数据完全分离，默认端口 8199 |
+| 显式覆盖 | `MOZU_DATA_DIR` | 整体改根；`MOZU_STATE_DIR`、`MOZU_LOG_DIR`、`MOZU_CONFIG`、`MOZU_WEBVIEW_DIR`、`MOZU_MUTEX` 可单项覆盖 |
+
+`MOZU_ROOT` 仍表示程序根，只给 ops 脚本用；不要用 `MOZU_STATE_DIR` 拼配置路径。
 
 ## 配置
 
@@ -220,20 +238,25 @@ cd android
 
 ```powershell
 python -m pip install pyinstaller
-python tools\make_icon.py --ico temp\mozunitor.ico
-python tools\make_version_file.py temp\mozunitor_version.txt
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name Mozunitor `
-  --version-file "$PWD\temp\mozunitor_version.txt" `
-  --icon "$PWD\temp\mozunitor.ico" `
-  --add-data "$PWD\static;static" --add-data "$PWD\tools;tools" `
-  --add-data "$PWD\services.example.json;." app.py
+python tools\build.py
 ```
 
-完整命令（含体积优化用的 `--exclude-module`）与发布流程见 `AGENTS.md`。
+产物在仓库同级 `Mozunitor-build\dist\Mozunitor-<版本>.exe`，同目录的 `sha256.txt` 记录校验值；
+图标、版本文件与 PyInstaller 的中间产物都在 `Mozunitor-build\` 下，不会写回源码树。
 
-部署目录里保留 `Mozunitor-<版本>.exe` 作为回滚点，`VERSION.txt` 记录当前在跑的版本；
-exe 属性的 FileVersion 与面板「设置」标题都会显示版本，启动日志第一行也带版本号。
-回滚：停掉进程，把对应版本的 exe 改名为 `Mozunitor.exe` 再启动。
+部署到本机生产目录：
+
+```powershell
+python tools\deploy.py --dry-run --prune   # 先看停实例、回滚点与归档清单
+python tools\deploy.py --prune --start     # 停实例、保留回滚点、复制新 exe 并启动
+```
+
+部署目录默认 `Desktop\个人\Mozunitor-prod`（可用 `MOZU_DEPLOY_TARGET` 覆盖），保留当前
+`Mozunitor.exe` 与一个 `Mozunitor-<旧版本>.exe` 回滚点，其余历史 exe 移入 `archive\`；
+`VERSION.txt` 记录当前在跑的版本。exe 属性的 FileVersion 与面板「设置」标题都会显示版本，
+启动日志第一行也带版本号。回滚：停掉进程，把对应版本的 exe 改名为 `Mozunitor.exe` 再启动。
+
+完整发布流程见 `AGENTS.md`。
 
 ## 安全说明
 
@@ -253,8 +276,9 @@ exe 属性的 FileVersion 与面板「设置」标题都会显示版本，启动
 app.py                    托盘 + 内嵌窗口入口
 monitor_server.py         后端：采集、HTTP API、访问控制（仅标准库）
 static/                   前端（无构建，ES modules）
-mozunitor/                安全/TLS/网络 listener/账号与 mesh 子模块
-tools/                    采集脚本、ops 脚本、校验器与安全自检
+mozunitor/                安全/TLS/网络 listener/账号与 mesh 子模块；paths.py 统一程序/数据目录
+tools/                    构建、部署、采集脚本、ops 脚本、校验器与安全自检
+../Mozunitor-build/       构建产物与中间文件（仓库同级，不入库）
 docs/SPEC.md              安全架构与不变量
 docs/SPEC-1.2.md          1.2 节点互联与服务接入 SPEC
 docs/SERVICE-INTERFACE.md 服务 interface 契约（Agent 接入用）

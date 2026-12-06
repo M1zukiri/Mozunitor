@@ -310,6 +310,7 @@ def _run(tmp: Path) -> None:
     env = dict(os.environ)
     env.update({
         "MOZU_CONFIG": str(cfg),
+        "MOZU_DATA_DIR": str(tmp),
         "MOZU_STATE_DIR": str(state),
         "MOZU_LAUNCH_TOKEN": "TESTLAUNCH",
         "MOZU_ACTION_LOG": str(tmp / "actions.jsonl"),
@@ -462,7 +463,7 @@ def _run(tmp: Path) -> None:
         task_b = add_task("只读任务", local_b, READ_ID, "只读手机", "other")
         task_d = add_task("立即同步", local_d, WRITE_ID, "测试手机", "run")
 
-        audit_log = ROOT / "logs" / "security.jsonl"
+        audit_log = tmp / "logs" / "security.jsonl"
         audit_off = audit_log.stat().st_size if audit_log.is_file() else 0
 
         def get_tasks(client: Client, headers: dict) -> tuple[int, dict, list]:

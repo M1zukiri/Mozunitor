@@ -9,7 +9,7 @@ domains: -
 contexts: -
 -->
 
-Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.17**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）；1.3.15 修正远端删除被同步反复推回的问题，并加同步任务级排除规则；1.3.16 同步读取改为共享句柄、占用按文件退避、删除归档硬链接、暂停按节点对生效；1.3.17 冲突面板分组/筛选/着色 diff + 行内处置（保留当前 / 用副本覆盖当前，覆盖前归档）。
+Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端；每台机器各跑一份，节点用账号互相发现与认证，没有中心节点。公开仓库 `M1zukiri/Mozunitor`，当前 **1.3.18**（A=1 固定；A/B 只在用户要求升阶段时改，日常功能/修复走 C 位检查点）。1.3.0 新增：文件共享（WebDAV 映射、双向同步、共享快照与归档）；1.3.15 修正远端删除被同步反复推回的问题，并加同步任务级排除规则；1.3.16 同步读取改为共享句柄、占用按文件退避、删除归档硬链接、暂停按节点对生效；1.3.17 冲突面板分组/筛选/着色 diff + 行内处置（保留当前 / 用副本覆盖当前，覆盖前归档）；1.3.18 开发与生产数据/构建隔离（源码运行落 `%LOCALAPPDATA%\Mozunitor\dev`，构建落同级 `Mozunitor-build`）。
 
 全局基线见 `~/.dsh/AGENTS.md`（第 0 节 profile 取用协议）。本文件只记本项目硬约束与坑；使用说明见 `README.md`，设计依据与实测见 `docs/SPEC.md`，进度见 `NOTES.md`。
 
@@ -20,7 +20,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - mesh：`mozunitor/mesh/discovery.py` 负责 LAN UDP 广播（38090）+ Tailnet 枚举；`client.py` 做挑战应答与字节流隧道；`tunnel.py` 在 `127.0.0.1` 为对端 exposed 服务建本地端口并做映射持久化。
 - 入口 `app.py`：`pywebview` + `pystray` + `pillow`，后端同进程。Session 0 / SSH 等无交互桌面场景自动跳过窗口与托盘，只跑后端与对等互联（`has_interactive_desktop()` 的 `restype` 必须显式声明，否则判据静默失效）。
 - 前端无构建：`static/app.js` 入口，`static/js/` 按职责拆 ES modules（`mesh.js` 管账号与节点面板；服务图标在 `icons.js`，可被 `services.json` 的 `icon` 覆盖）；`theme.css` 是 industrial-pixel-ui 主题原样副本，不直接改；皮肤都由 `themes.css` 按 `html[data-theme]` 重映射 token（`themes.js` 管选择与本设备记忆），`style.css` 只写本页布局。
-- 部署形态：单文件 exe（PyInstaller onefile）。代码与静态资源在 `_MEIPASS`，可写状态（`services.json`、`.state/`、`logs/`）落 exe 旁边；`ROOT` 是安装目录，`BUNDLE_DIR` 是解包目录，两者不可混用。
+- 部署形态：单文件 exe（PyInstaller onefile）。代码与静态资源在 `_MEIPASS`；冻结运行时可写状态（`services.json`、`.state/`、`logs/`）落 exe 旁边，源码开发运行落 `%LOCALAPPDATA%\Mozunitor\dev`。`ROOT`/`APP_DIR` 是安装目录，`BUNDLE_DIR` 是解包目录，`DATA_DIR` 是可写数据目录，三者不可混用；路径解析统一走 `mozunitor/paths.py`。
 
 ## 安全（1.1 起）
 
@@ -74,7 +74,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 单实例：命名互斥量 + `.state/app-ipc.json` 的 IPC；重复启动只唤起已有窗口，带 `--background` 的重复启动只发 `ping`。
 - 托盘只认双击：pystray 在 win32 上**单击**（`WM_LBUTTONUP`，`_win32.py:200`）就调用默认项，所以默认项不能直接绑 `show_window`；`app.tray_double_click()` 按 `GetDoubleClickTime` 判定，`tools\app_shell_selftest.py` 守着这条。
 - 启动形态：`--background`（开机自启的 `Startup\Mozunitor.lnk` 里带）建隐藏窗口、不置前，也不给已有实例发 `show`；「开机时启动 / 后台启动」存 `.state/app-prefs.json`，快捷方式由 `mozunitor/startup.py` 写（`MOZU_NO_AUTOSTART=1` 时只拒绝写入）。
-- 生产部署：本机 `Mozunitor-prod\`（托盘 exe + `start-mozunitor.cmd` + 自启动快捷方式），M1K `***REMOVED***\`（计划任务 `Mozunitor` 指向同一启动脚本，`RunLevel=HighestAvailable`，脚本带 `--background`）。真实 `services.json` 与 `.state` 只存在部署目录。
+- 生产部署：本机 `Mozunitor-prod\`（1.3.18，回滚点 `Mozunitor-1.3.17.exe`，其余历史 exe 在 `archive\`），M1K `***REMOVED***\`（1.3.17 待升级；计划任务 `Mozunitor` 指向同一启动脚本，`RunLevel=HighestAvailable`，脚本带 `--background`）。真实 `services.json` 与 `.state` 只存在部署目录；源码开发数据在 `%LOCALAPPDATA%\Mozunitor\dev`，两边互不读写。
 - 同步读文件必须走 `sync._open_shared_read`：Windows 下 `CreateFileW` 要显式声明 `argtypes`/`restype` 并传 `FILE_SHARE_READ|WRITE|DELETE`，否则整段传输独占文件，其它应用改名/删除报 32。`_is_busy_error` 只认 `WinError 32/33` 与 `EBUSY/ETXTBSY`，别把 `EACCES` 一律当归类。
 - 暂停是「节点对」语义：`engine.set_enabled` 同时改 `sync_pause.json`，对端用 `sync_pause` 查；只改 `enabled` 会出现一侧停、另一侧继续写。`sync_pause.json` 必须原子写，删除任务走 `engine.remove_task` 才会清注册表。
 - 归档硬链接只用于删除路径（`archive_copy(..., link=True)`），归档时间写 `.mozu-at` 边车；`archive_entries`/`prune_archive` 读边车，`utime` 硬链接目标会改原文件 mtime。
@@ -92,8 +92,11 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 
 ## 构建与发布
 
-- exe：`python tools\make_icon.py --ico temp\mozunitor.ico`、`python tools\make_version_file.py temp\mozunitor_version.txt` 后用 `python -m PyInstaller --noconfirm --clean --onefile --windowed --name Mozunitor --version-file "<绝对路径>\temp\mozunitor_version.txt" --icon "<绝对路径>\temp\mozunitor.ico" --add-data "<绝对路径>\static;static" --add-data "<绝对路径>\tools;tools" --add-data "<绝对路径>\services.example.json;." --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module pygame --exclude-module tkinter --exclude-module matplotlib --exclude-module numpy --exclude-module pandas --exclude-module scipy app.py`。
-- 图标母版只有 `mozunitor/branding.py` 的 16×16 `PATTERN`：窗口/托盘 ICO 由它运行时生成到 `.state/`（每次启动重写），favicon `static/icon.svg` 由 `tools/make_icon.py` 同源生成，改图标只改母版再重跑工具。`static/icon.svg` 不要手改。
+- exe：`python tools\build.py`（可 `--out 目录`）。产物固定落源码仓库同级 `Mozunitor-build\dist\Mozunitor-<版本>.exe` 与 `sha256.txt`，中间文件在 `work\`、`spec\`、`meta\`；不要再手工在仓库根跑 PyInstaller，构建过程不得改写 `static/icon.svg`。
+- 部署：先 `python tools\deploy.py --dry-run --prune` 核对，再 `python tools\deploy.py --prune --start`。脚本经 IPC `quit` 停实例、把当前 exe 改名成 `Mozunitor-<旧版本>.exe` 作回滚点、复制并校验 SHA256、写 `VERSION.txt`，`--prune` 把其余历史 exe 移入 `archive\`。生产目录默认 `Desktop\个人\Mozunitor-prod`，可用 `MOZU_DEPLOY_TARGET` 覆盖。
+- 数据目录：冻结运行 `DATA_DIR` = exe 目录；源码运行 = `%LOCALAPPDATA%\Mozunitor\dev`。`MOZU_DATA_DIR` 可整体改根，`MOZU_STATE_DIR`/`MOZU_LOG_DIR`/`MOZU_CONFIG`/`MOZU_WEBVIEW_DIR`/`MOZU_MUTEX` 单项覆盖；`MOZU_ROOT` 仍指程序根（ops 脚本用）。开发实例默认端口 **8199**、互斥量 `Local\MozunitorApp-dev`，可与生产 8090 同时运行；生产侧的 mesh 隧道也会占 8091 等端口，开发端口不要选 8091。
+- 开发运行：`python app.py`，首次会自动在 dev 数据目录生成 `services.json`，**不要**再往仓库根复制 `services.json`。
+- 图标母版只有 `mozunitor/branding.py` 的 16×16 `PATTERN`：窗口/托盘 ICO 由它运行时生成到数据目录的 `.state/`（每次启动重写），favicon `static/icon.svg` 由 `tools/make_icon.py` 同源生成，改图标只改母版再重跑工具。`static/icon.svg` 不要手改。
 - `--add-data` 必须用绝对路径：配 `--specpath` 改了 cwd 后相对路径会找不到。排除大模块后体积从 70 MB 降到 28 MB 左右。
 - 发布：打 tag `vX.Y.Z` 并建 GitHub Release，资产只含 exe。当前网络下 `github.com:443` 不通，推送用 `ssh://git@ssh.github.com:443/M1zukiri/Mozunitor.git`（密钥 `~/.ssh/id_ed25519_github`）。
 - 版本号同步点：`monitor_server.py` 的 `SERVER_VERSION`、`mozunitor/__init__.py` 的 `__version__`、`tools\app_shell_selftest.py` / `tools\security_selftest.py` / `tools\security_http_selftest.py` 的横幅。
@@ -101,7 +104,8 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 ## 测试与验收
 
 - 提交前必跑（全部 exit 0）：`python tools\security_selftest.py`、`python tools\security_http_selftest.py`、
-  `python tools\mesh_selftest.py`、`python tools\mesh_discovery_selftest.py`、`python tools\service_interface_selftest.py`；
+  `python tools\paths_selftest.py`、`python tools\mesh_selftest.py`、`python tools\mesh_discovery_selftest.py`、
+  `python tools\service_interface_selftest.py`；
   改过 `app.py` 的托盘/IPC 再加 `python tools\app_shell_selftest.py`（不建窗口，桩测点击判定与参数解析）；
   1.3 文件共享再加 `python tools\fileshare_selftest.py`（双实例经隧道读写、WebDAV 语义、只读/越界拒绝、
   真实隧道下同步上传/拉取/删除/冲突）与 `python tools\fileshare_webdav_selftest.py`（假 peer 的代理方法集）、
@@ -116,8 +120,8 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 文件共享测试一律带 `MOZU_FILESHARE_NO_MOUNT=1`（禁用真实盘符）与独立 `MOZU_FILESHARE_WEBDAV_PORT`；
   UI 与前端的提权入口再加 `MOZU_FILESHARE_NO_ELEVATE=1`（不弹 UAC，POST 直接 409）；真实 `net use`
   与真实 UAC 只做人工验收，不进自动测试。
-- 回归用隔离实例：`MOZU_CONFIG` / `MOZU_STATE_DIR` / `MOZU_ACTION_LOG` 指向 `temp/`（已 gitignore），独立端口；不碰真实 `services.json`、不写真实运维日志。
-- mesh 双实例测试必须显式配不同 `mesh.discovery.port` 或关闭发现（同一 UDP 端口会冲突）。
+- 回归用隔离实例：`MOZU_DATA_DIR` / `MOZU_CONFIG` / `MOZU_STATE_DIR` / `MOZU_ACTION_LOG` 指向 `temp/`（已 gitignore），独立端口；不碰真实 `services.json`、不写真实运维日志。改过数据目录解析后，读审计的测试也要跟着读 `MOZU_DATA_DIR\logs\security.jsonl`。
+- mesh 双实例测试必须显式配不同 `mesh.discovery.port` 或关闭发现（同一 UDP 端口会冲突）。两个 mesh 测试硬编码 8341：本机 FlexNet license manager 的 `bned.exe` 会长期占用该端口，表现为 `WinError 10013` 或实例起不来；先 `Get-NetTCPConnection -LocalPort 8341` 确认，必要时用临时副本把端口改到 8741/8742 跑取证，不要改仓库里的固定端口。
 - 契约改动先跑 `python tools\validate_services.py --config services.example.json`，再跑两个 selftest。
 
 ## 平台坑

@@ -76,7 +76,7 @@ def background_checks() -> None:
 
 
 def main() -> int:
-    print("=== app shell selftest (1.3.17 check) ===")
+    print("=== app shell selftest (1.3.18 check) ===")
     tray_checks()
     background_checks()
     if FAILS:
