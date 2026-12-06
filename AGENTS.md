@@ -120,7 +120,7 @@ Windows 桌面监控面板：托盘应用 + 本机 HTTP 服务 + 无构建前端
 - 文件共享测试一律带 `MOZU_FILESHARE_NO_MOUNT=1`（禁用真实盘符）与独立 `MOZU_FILESHARE_WEBDAV_PORT`；
   UI 与前端的提权入口再加 `MOZU_FILESHARE_NO_ELEVATE=1`（不弹 UAC，POST 直接 409）；真实 `net use`
   与真实 UAC 只做人工验收，不进自动测试。
-- 回归用隔离实例：`MOZU_DATA_DIR` / `MOZU_CONFIG` / `MOZU_STATE_DIR` / `MOZU_ACTION_LOG` 指向 `temp/`（已 gitignore），独立端口；不碰真实 `services.json`、不写真实运维日志。改过数据目录解析后，读审计的测试也要跟着读 `MOZU_DATA_DIR\logs\security.jsonl`。
+- 回归用隔离实例：`MOZU_DATA_DIR` / `MOZU_CONFIG` / `MOZU_STATE_DIR` / `MOZU_ACTION_LOG` 指向系统临时目录（`tempfile`），独立端口；不碰真实 `services.json`、不写真实运维日志。改过数据目录解析后，读审计的测试也要跟着读 `MOZU_DATA_DIR\logs\security.jsonl`。
 - mesh 双实例测试必须显式配不同 `mesh.discovery.port` 或关闭发现（同一 UDP 端口会冲突）。两个 mesh 测试硬编码 8341：本机 FlexNet license manager 的 `bned.exe` 会长期占用该端口，表现为 `WinError 10013` 或实例起不来；先 `Get-NetTCPConnection -LocalPort 8341` 确认，必要时用临时副本把端口改到 8741/8742 跑取证，不要改仓库里的固定端口。
 - 契约改动先跑 `python tools\validate_services.py --config services.example.json`，再跑两个 selftest。
 
