@@ -942,3 +942,20 @@
   8741/8742 与 8751/8752 后两者均全 PASS。生产 mesh 隧道还会占 8091，开发端口因此选 8199。
 - 坑：新 exe 首次启动在 `prepare_state_dir` 收紧 ACL 时会等 `icacls` 超时 60 s（本机历史同样存在），
   IPC 与 8090 会晚约 3 分钟就绪，不是启动失败。
+## 2026-12-07
+
+- 1.3.18 推送 `origin/main`：远端 main 于 12-05 被另一台机器强制改写为脱敏历史
+  （`4a8e2bf`，私有路径/IP 替换为 `***REMOVED***`），与本地 `87f85d9` 树只差 5 个文档。
+  未 force push；用 `git rebase --onto origin/main 87f85d9 main` 重放本地两个提交，
+  解决 `AGENTS.md` 路径冲突后得到 `139e32c`/`693320f`，推送 `4a8e2bf..693320f`。
+  之后 `main` 以远端脱敏版为准。
+- 部署 M1K 1.3.18：停 IPC -> 回滚点 `Mozunitor-1.3.17.exe` -> 20 个历史 exe 移入
+  `archive\` -> scp + SHA256 校验 -> 写 VERSION -> 计划任务启动。8090 返回
+  `Mozunitor/1.3.18`，IPC 51569/pid 22384；启动日志的两次启动是计划任务拉起父进程与
+  子进程各记一次，第二次是后台 ping，不是双实例。
+- 同步任务 `b1e7c4` 部署后 `scanning`，files=181,240、conflicts=66、deletes=139,380
+  （累计）；`sync_pause.json` 为空。`deletes` 从 12-05 的 24,335 增至 139,380，当前
+  文件数未变，按长期累计理解。
+- 坑：SSH 到 Windows PowerShell 传 `-Command -` 多行脚本只会执行首行；改
+  `-EncodedCommand`（UTF-16LE base64）后稳定。
+- 坑：`git rebase --continue` 会等编辑器，非交互执行要设 `GIT_EDITOR=true`。
